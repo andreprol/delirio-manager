@@ -104,7 +104,8 @@ async function ensureTableExists(tableClient) {
   try {
     await tableClient.createTable();
   } catch (err) {
-    if (err && err.statusCode === 409) return;
+    const odataCode = err && err.details && err.details.odataError && err.details.odataError.code;
+    if (odataCode === 'TableAlreadyExists') return;
     throw err;
   }
 }

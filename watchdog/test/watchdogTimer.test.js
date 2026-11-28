@@ -171,8 +171,11 @@ describe('ensureTableExists (auto-criacao da tabela WatchdogState)', () => {
     expect(createTable).toHaveBeenCalledTimes(1);
   });
 
-  test('engole o erro quando a tabela ja existe (409)', async () => {
-    const createTable = jest.fn().mockRejectedValue({ statusCode: 409, message: 'TableAlreadyExists' });
+  test('engole o erro quando a tabela ja existe (odata TableAlreadyExists)', async () => {
+    const createTable = jest.fn().mockRejectedValue({
+      statusCode: 409,
+      details: { odataError: { code: 'TableAlreadyExists' } },
+    });
     const tableClient = { createTable };
 
     await expect(ensureTableExists(tableClient)).resolves.toBeUndefined();
@@ -184,5 +187,15 @@ describe('ensureTableExists (auto-criacao da tabela WatchdogState)', () => {
     const tableClient = { createTable };
 
     await expect(ensureTableExists(tableClient)).rejects.toMatchObject({ statusCode: 500 });
+  });
+
+  test('nao mascara um 409 diferente (ex: TableBeingDeleted), so o odata code certo', async () => {
+    const createTable = jest.fn().mockRejectedValue({
+      statusCode: 409,
+      details: { odataError: { code: 'TableBeingDeleted' } },
+    });
+    const tableClient = { createTable };
+
+    await expect(ensureTableExists(tableClient)).rejects.toMatchObject({ statusCode: 409 });
   });
 });
