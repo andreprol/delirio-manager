@@ -101,8 +101,50 @@ async function incrementTodayCount(tableClient, dateKey) {
   throw new Error(`aiCallCapStore: incrementTodayCount esgotou ${MAX_ATTEMPTS} tentativas pra ${dateKey}`);
 }
 
+// ATENCAO: este check isolado tem uma janela de corrida com incrementTodayCount --
+// entre o read daqui e o write de incrementTodayCount, outra invocacao sobreposta pode
+// fazer o mesmo read e tambem ver "sob o teto", e as duas prosseguirem (ex: as duas
+// chamarem a IA paga). Pra reservar uma chamada de IA de forma segura sob concorrencia,
+// usar tryReserveCall em vez de isUnderCap+incrementTodayCount separados.
 async function isUnderCap(tableClient, dateKey, cap) {
   return (await getTodayCount(tableClient, dateKey)) < cap;
 }
 
-module.exports = { getTodayCount, incrementTodayCount, isUnderCap };
+// Reserva atomica de uma chamada de IA: igual ao ciclo read-compute-write de
+// incrementTodayCount (mesma concorrencia otimista, mesmo MAX_ATTEMPTS), mas com a
+// checagem do teto feita DENTRO do proprio ciclo, usando o `count` recem-lido na mesma
+// iteracao -- nao um valor lido antes por outra chamada (isUnderCap) nem um valor stale
+// de uma iteracao anterior deste mesmo loop. Isso fecha a janela de corrida descrita no
+// comentario de isUnderCap: cada tentativa so decide com base no estado que ELA MESMA
+// acabou de ler.
+//
+// Retorna true se o contador estava sob o teto e foi incrementado (reserva concedida).
+// Retorna false se o contador ja estava no teto (reserva negada) -- nesse caso NADA e
+// escrito: um "nao" legitimo nao e um conflito, entao nao precisa (e nao deve) retry.
+async function tryReserveCall(tableClient, dateKey, cap) {
+  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+    const entity = await getEntityOrNull(tableClient, dateKey);
+    const currentCount = (entity && entity.count) || 0;
+
+    if (currentCount >= cap) {
+      return false;
+    }
+
+    try {
+      if (!entity) {
+        await createInitialEntity(tableClient, dateKey);
+      } else {
+        await updateEntityWithEtag(tableClient, dateKey, entity);
+      }
+      return true;
+    } catch (err) {
+      if (isRetryableConflict(err, attempt)) continue;
+      throw err;
+    }
+  }
+
+  // Inalcancavel: o loop sempre retorna ou lanca dentro de MAX_ATTEMPTS iteracoes.
+  throw new Error(`aiCallCapStore: tryReserveCall esgotou ${MAX_ATTEMPTS} tentativas pra ${dateKey}`);
+}
+
+module.exports = { getTodayCount, incrementTodayCount, isUnderCap, tryReserveCall };

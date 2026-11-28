@@ -1,6 +1,6 @@
 'use strict';
 
-const { getTodayCount, incrementTodayCount, isUnderCap } = require('../src/aiCallCapStore');
+const { getTodayCount, incrementTodayCount, isUnderCap, tryReserveCall } = require('../src/aiCallCapStore');
 
 // Fake @azure/data-tables TableClient -- mesma semantica do fake em debounceStore.test.js
 // (ver comentario la pra detalhes): createEntity rejeita com 409 se a entidade ja existe,
@@ -174,5 +174,67 @@ describe('aiCallCapStore', () => {
     // Nao pode retry infinito -- numero pequeno e limitado de tentativas.
     expect(updateCalls).toBeGreaterThan(0);
     expect(updateCalls).toBeLessThanOrEqual(3);
+  });
+
+  test('tryReserveCall incrementa e retorna true quando o contador esta sob o teto', async () => {
+    const client = makeFakeTableClient();
+
+    const firstReserved = await tryReserveCall(client, today, 5);
+    expect(firstReserved).toBe(true);
+    expect(await getTodayCount(client, today)).toBe(1);
+
+    const secondReserved = await tryReserveCall(client, today, 5);
+    expect(secondReserved).toBe(true);
+    expect(await getTodayCount(client, today)).toBe(2);
+  });
+
+  test('tryReserveCall nega e NAO escreve quando o contador ja esta no teto', async () => {
+    const client = makeFakeTableClient();
+    const cap = 5;
+    for (let i = 0; i < cap; i++) {
+      await incrementTodayCount(client, today);
+    }
+    expect(await getTodayCount(client, today)).toBe(cap);
+
+    // Snapshot profundo das linhas (inclui etag) pra provar que nenhuma escrita
+    // aconteceu -- nao so que o contador ficou igual, mas que a linha nem foi tocada.
+    const rowsSnapshotBefore = JSON.parse(JSON.stringify(client._rows));
+
+    const reserved = await tryReserveCall(client, today, cap);
+
+    expect(reserved).toBe(false);
+    expect(await getTodayCount(client, today)).toBe(cap);
+    expect(client._rows).toEqual(rowsSnapshotBefore);
+  });
+
+  test('tryReserveCall sob concorrencia real: com 1 vaga restante, exatamente UMA de 3 chamadas simultaneas ganha', async () => {
+    const client = makeFakeTableClient();
+    const cap = 3;
+
+    // Deixa o contador em cap-1 (uma vaga restante) antes da corrida.
+    for (let i = 0; i < cap - 1; i++) {
+      await incrementTodayCount(client, today);
+    }
+    expect(await getTodayCount(client, today)).toBe(cap - 1);
+
+    // Sem await entre as tres chamadas: as tres executam sincronamente ate o primeiro
+    // await (dentro de getEntityOrNull) antes de qualquer uma escrever -- reproduzindo
+    // 3 invocacoes sobrepostas reais vendo o MESMO contador (cap-1) ao mesmo tempo.
+    // Esse e o cenario que tryReserveCall existe pra fechar: sem a checagem de teto
+    // dentro do proprio ciclo read-compute-write, as 3 poderiam "ganhar".
+    const results = await Promise.all([
+      tryReserveCall(client, today, cap),
+      tryReserveCall(client, today, cap),
+      tryReserveCall(client, today, cap),
+    ]);
+
+    const wins = results.filter((r) => r === true);
+    const denials = results.filter((r) => r === false);
+
+    expect(wins.length).toBe(1);
+    expect(denials.length).toBe(2);
+    // Nem cap+1 (dupla reserva da ultima vaga) nem cap-1+1=cap-... o contador final
+    // tem que ser EXATAMENTE cap, nunca mais (overrun) nem menos (reserva perdida).
+    expect(await getTodayCount(client, today)).toBe(cap);
   });
 });
