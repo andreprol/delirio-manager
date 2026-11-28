@@ -12,7 +12,7 @@ function makeFakeComputeClient({ runCommandThrows, vmState = 'running' } = {}) {
         if (runCommandThrows) throw new Error('run command failed: ' + runCommandThrows);
         return { value: [{ message: 'ok' }] };
       },
-      async get(rg, vmName, opts) {
+      async get(rg, vmName, _opts) {
         calls.push({ action: 'get', vmName });
         return { instanceView: { statuses: [{ code: `PowerState/${vmState}` }] } };
       },

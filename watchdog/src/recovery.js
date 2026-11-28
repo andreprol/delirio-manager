@@ -25,10 +25,12 @@ async function tryRunCommand(computeClient, resourceGroup, vmName) {
       script: [RUN_COMMAND_SCRIPT],
     });
     return true;
-  } catch {
+  } catch (err) {
     // Run Command nao executou (ex: Guest Agent nao responde) -- escala pro nivel
-    // de VM. Erro intencionalmente engolido aqui: o caller so decide com base no
-    // healthCheck repetido depois, nao com o motivo exato da falha do Run Command.
+    // de VM. O caller so decide com base no healthCheck repetido depois, nao com o
+    // motivo exato da falha do Run Command -- mas o erro e sempre logado (nunca
+    // engolido silenciosamente).
+    console.error('[recovery] Run Command falhou', err && err.message ? err.message : err);
     return false;
   }
 }
