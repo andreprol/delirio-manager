@@ -83,4 +83,38 @@ describe('runCheck (orquestracao)', () => {
     expect(deps.diagnose).not.toHaveBeenCalled();
     expect(deps.sendIncidentEmail).toHaveBeenCalledWith(expect.objectContaining({ diagnosis: null }));
   });
+
+  test('falha na recuperacao/diagnostico depois do incidente confirmado nao impede o email', async () => {
+    const deps = makeDeps({
+      checkHealth: jest.fn().mockResolvedValue({ reachable: false, ok: false, db: false, leader: false, status: null }),
+      recordResult: jest.fn().mockResolvedValue(3),
+      recoverVm: jest.fn().mockRejectedValue(new Error('falha real na API do Azure')),
+    });
+    await runCheck(deps);
+    expect(deps.sendIncidentEmail).toHaveBeenCalledWith(
+      expect.objectContaining({
+        vmName: 'vm-dt-manager',
+        action: 'desconhecido (erro durante recuperacao/diagnostico)',
+        diagnosis: null,
+      })
+    );
+  });
+
+  test('excecao nao tratada numa VM (antes do incidente confirmado) nao impede o processamento da proxima VM no mesmo ciclo', async () => {
+    const vmA = { name: 'vm-a', healthUrl: 'http://10.0.0.4:3847/api/healthz' };
+    const vmB = { name: 'vm-b', healthUrl: 'http://10.0.0.5:3847/api/healthz' };
+    const recordResult = jest.fn()
+      .mockRejectedValueOnce(new Error('erro real no Azure Table Storage'))
+      .mockResolvedValueOnce(3);
+    const deps = makeDeps({
+      vms: [vmA, vmB],
+      checkHealth: jest.fn().mockResolvedValue({ reachable: false, ok: false, db: false, leader: false, status: null }),
+      recordResult,
+    });
+    await runCheck(deps);
+    expect(deps.recordResult).toHaveBeenCalledTimes(2);
+    expect(deps.sendIncidentEmail).toHaveBeenCalledWith(
+      expect.objectContaining({ vmName: 'vm-b' })
+    );
+  });
 });

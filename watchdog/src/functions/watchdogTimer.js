@@ -56,16 +56,35 @@ async function processVm(vm, deps) {
   const consecutive = await recordResult(tableClient, vm.name, result);
   if (result === 'ok' || consecutive < threshold) return;
 
-  // Incidente confirmado (N falhas seguidas, reachable:false)
-  const { action, diagText } = await performRecovery(autoRecover, deps, vm.name);
-  const diagnosis = await maybeDiagnose(deps, vm.name, diagText);
+  // Incidente confirmado (N falhas seguidas, reachable:false) -- a partir daqui
+  // nenhuma falha de recuperacao/diagnostico pode impedir o e-mail de sair, que e
+  // o unico sinal que realmente importa agora que ja sabemos que ha um incidente real.
+  const { action, diagnosis } = await recoverAndDiagnose(vm, deps, autoRecover);
 
   await sendIncidentEmail({ apiKey: emailApiKey, to: emailTo, vmName: vm.name, action, diagnosis });
 }
 
+// So chamada depois do incidente confirmado (debounce threshold atingido) -- por isso
+// pode engolir qualquer erro de recuperacao/diagnostico com seguranca: o caller so
+// precisa de uma acao+diagnostico pra montar o e-mail, nunca mais de abortar o ciclo.
+async function recoverAndDiagnose(vm, deps, autoRecover) {
+  try {
+    const recovery = await performRecovery(autoRecover, deps, vm.name);
+    const diagnosis = await maybeDiagnose(deps, vm.name, recovery.diagText);
+    return { action: recovery.action, diagnosis };
+  } catch (err) {
+    console.error(`[watchdogTimer] falha ao recuperar/diagnosticar ${vm.name}`, err && err.message ? err.message : err);
+    return { action: 'desconhecido (erro durante recuperacao/diagnostico)', diagnosis: null };
+  }
+}
+
 async function runCheck(deps) {
   for (const vm of deps.vms) {
-    await processVm(vm, deps);
+    try {
+      await processVm(vm, deps);
+    } catch (err) {
+      console.error(`[watchdogTimer] falha inesperada processando ${vm.name} -- pulando pro proximo alvo`, err && err.message ? err.message : err);
+    }
   }
 }
 

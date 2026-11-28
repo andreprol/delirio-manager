@@ -41,4 +41,34 @@ describe('sendIncidentEmail', () => {
     const body = JSON.parse(global.fetch.mock.calls[0][1].body);
     expect(body.html).toContain('diagnóstico de IA pausado por hoje');
   });
+
+  test('falha de rede no fetch retorna sent:false e loga o erro, sem lancar', async () => {
+    const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+    global.fetch = jest.fn().mockRejectedValue(new Error('ECONNRESET'));
+
+    const resultado = await sendIncidentEmail({
+      apiKey: 'fake-key',
+      to: TEST_RECIPIENT,
+      vmName: 'vm-dt-manager',
+      action: 'runCommand',
+      diagnosis: null,
+    });
+
+    expect(resultado).toEqual({ sent: false });
+    expect(consoleErrorSpy).toHaveBeenCalled();
+  });
+
+  test('resposta nao-ok do Resend (ex: 500) retorna sent:false', async () => {
+    global.fetch = jest.fn().mockResolvedValue({ ok: false, status: 500 });
+
+    const resultado = await sendIncidentEmail({
+      apiKey: 'fake-key',
+      to: TEST_RECIPIENT,
+      vmName: 'vm-dt-manager',
+      action: 'runCommand',
+      diagnosis: null,
+    });
+
+    expect(resultado).toEqual({ sent: false });
+  });
 });
