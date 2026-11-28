@@ -1,0 +1,116 @@
+'use strict';
+
+const { app } = require('@azure/functions');
+
+// Logica de UM alvo (VM) do ciclo de vigilancia e dividida em funcoes pequenas
+// (determineResult / performRecovery / maybeDiagnose / processVm) em vez de um unico
+// bloco em runCheck -- o bloco unico original passava de complexity:18 no eslint
+// (max:10), mesmo sem mudar nenhuma decisao, so a forma como ela e organizada.
+
+// null = degradado (app vivo, banco com problema) -- caller deve pular o alvo sem
+// chamar recordResult. 'ok'/'down' = resultado normal pro debounce.
+async function determineResult(vm, checkHealth) {
+  const health = await checkHealth(vm.healthUrl);
+  if (health.reachable && !health.ok) return null;
+  return health.reachable && health.ok ? 'ok' : 'down';
+}
+
+// Decide a acao de recuperacao (ou nenhuma, em modo observacao) e coleta o
+// diagnostico textual da VM -- so tenta as duas coisas quando autoRecover esta ligado,
+// igual o desenho original.
+async function performRecovery(autoRecover, deps, vmName) {
+  const { recoverVm, gatherDiagnostics, computeClient = {}, resourceGroup = '' } = deps;
+  if (!autoRecover) {
+    return { action: 'nenhuma (modo observacao)', diagText: '(modo observacao, diagnostico nao coletado)' };
+  }
+  const recovery = await recoverVm(computeClient, resourceGroup, vmName);
+  const diagText = await gatherDiagnostics(computeClient, resourceGroup, vmName);
+  return { action: recovery.action, diagText };
+}
+
+// Reserva uma chamada de IA sob o teto diario (tryReserveCall, atomico -- ver
+// aiCallCapStore.js) e so busca a base de conhecimento + chama a IA se a reserva foi
+// concedida. Retorna null (sem diagnostico de IA) quando o teto ja foi estourado hoje.
+async function maybeDiagnose(deps, vmName, diagText) {
+  const {
+    tryReserveCall, fetchIncidentDocs, diagnose,
+    tableClient = {}, anthropicClient = {}, aiCap, repo = '', branch = '',
+  } = deps;
+  const today = new Date().toISOString().slice(0, 10);
+  const reserved = await tryReserveCall(tableClient, today, aiCap);
+  if (!reserved) return null;
+
+  const docs = await fetchIncidentDocs(repo, branch);
+  return diagnose(anthropicClient, { vmName, diagnosticText: diagText, incidentDocs: docs });
+}
+
+async function processVm(vm, deps) {
+  const {
+    checkHealth, recordResult, sendIncidentEmail,
+    autoRecover, threshold, tableClient = {}, emailApiKey = '', emailTo = '',
+  } = deps;
+
+  const result = await determineResult(vm, checkHealth);
+  if (result === null) return; // degradado -- nunca reinicia, so alertas de banco ja existentes cuidam disso
+
+  const consecutive = await recordResult(tableClient, vm.name, result);
+  if (result === 'ok' || consecutive < threshold) return;
+
+  // Incidente confirmado (N falhas seguidas, reachable:false)
+  const { action, diagText } = await performRecovery(autoRecover, deps, vm.name);
+  const diagnosis = await maybeDiagnose(deps, vm.name, diagText);
+
+  await sendIncidentEmail({ apiKey: emailApiKey, to: emailTo, vmName: vm.name, action, diagnosis });
+}
+
+async function runCheck(deps) {
+  for (const vm of deps.vms) {
+    await processVm(vm, deps);
+  }
+}
+
+app.timer('watchdogTimer', {
+  schedule: '*/20 * * * * *',
+  handler: async (_timer, context) => {
+    const { TableClient } = require('@azure/data-tables');
+    const { ComputeManagementClient } = require('@azure/arm-compute');
+    const { DefaultAzureCredential } = require('@azure/identity');
+    const Anthropic = require('@anthropic-ai/sdk');
+    const { checkHealth } = require('../healthCheck');
+    const { recordResult } = require('../debounceStore');
+    const { recoverVm } = require('../recovery');
+    const { gatherDiagnostics } = require('../diagnosticGather');
+    const { fetchIncidentDocs } = require('../incidentKnowledgeBase');
+    const { tryReserveCall } = require('../aiCallCapStore');
+    const { diagnose } = require('../aiDiagnosis');
+    const { sendIncidentEmail } = require('../emailAlert');
+
+    const credential = new DefaultAzureCredential();
+    const tableClient = TableClient.fromConnectionString(
+      process.env.AzureWebJobsStorage, 'WatchdogState'
+    );
+    const computeClient = new ComputeManagementClient(credential, process.env.SUBSCRIPTION_ID);
+    const anthropicClient = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
+
+    await runCheck({
+      checkHealth, recordResult, recoverVm, gatherDiagnostics,
+      fetchIncidentDocs, tryReserveCall, diagnose, sendIncidentEmail,
+      tableClient, computeClient, anthropicClient,
+      autoRecover: process.env.WATCHDOG_AUTO_RECOVER === 'true',
+      threshold: Number(process.env.DEBOUNCE_THRESHOLD || 3),
+      aiCap: Number(process.env.AI_DAILY_CAP || 20),
+      resourceGroup: process.env.RESOURCE_GROUP,
+      repo: process.env.GITHUB_REPO,
+      branch: process.env.GITHUB_BRANCH,
+      emailApiKey: process.env.RESEND_API_KEY,
+      emailTo: process.env.ALERT_EMAIL_TO,
+      vms: [
+        { name: process.env.VM1_NAME, healthUrl: process.env.VM1_HEALTH_URL },
+        { name: process.env.VM2_NAME, healthUrl: process.env.VM2_HEALTH_URL },
+      ],
+    });
+    context.log('watchdogTimer: ciclo concluido');
+  },
+});
+
+module.exports = { runCheck };
