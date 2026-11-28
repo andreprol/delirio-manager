@@ -1,0 +1,22 @@
+{
+  "IsEncrypted": false,
+  "Values": {
+    "AzureWebJobsStorage": "<connection string da storage account, preenchido no deploy>",
+    "FUNCTIONS_WORKER_RUNTIME": "node",
+    "SUBSCRIPTION_ID": "c422b625-34dc-4fbd-8dde-a2203d2a23a1",
+    "RESOURCE_GROUP": "rg-dt-manager",
+    "LB_HEALTH_URL": "https://dt-manager.brazilsouth.cloudapp.azure.com/api/healthz",
+    "VM1_NAME": "vm-dt-manager",
+    "VM1_HEALTH_URL": "http://10.0.0.4:3847/api/healthz",
+    "VM2_NAME": "vm-dt-manager-2",
+    "VM2_HEALTH_URL": "http://10.0.0.6:3847/api/healthz",
+    "DEBOUNCE_THRESHOLD": "3",
+    "AI_DAILY_CAP": "20",
+    "GITHUB_REPO": "andreprol/delirio-manager",
+    "GITHUB_BRANCH": "master",
+    "ANTHROPIC_API_KEY": "<preencher no deploy, nunca commitar>",
+    "RESEND_API_KEY": "<preencher no deploy, nunca commitar>",
+    "ALERT_EMAIL_TO": "<preencher com o e-mail de destino dos alertas, nunca commitar>",
+    "WATCHDOG_AUTO_RECOVER": "false"
+  }
+}

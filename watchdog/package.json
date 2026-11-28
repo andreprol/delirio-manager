@@ -1,0 +1,21 @@
+{
+  "name": "dt-manager-watchdog",
+  "version": "1.0.0",
+  "private": true,
+  "main": "src/functions/watchdogTimer.js",
+  "scripts": {
+    "test": "jest",
+    "start": "func start"
+  },
+  "dependencies": {
+    "@azure/functions": "^4.5.1",
+    "@azure/data-tables": "^13.2.2",
+    "@azure/arm-compute": "^22.0.0",
+    "@azure/identity": "^4.4.1",
+    "@anthropic-ai/sdk": "^0.32.1"
+  },
+  "devDependencies": {
+    "jest": "^29.7.0",
+    "azure-functions-core-tools": "^4.0.6610"
+  }
+}
