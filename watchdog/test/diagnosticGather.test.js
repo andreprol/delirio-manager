@@ -77,4 +77,37 @@ describe('gatherDiagnostics', () => {
     const result = await gatherDiagnostics(client, 'rg-dt-manager', 'vm-dt-manager');
     expect(result).toBe('(nao foi possivel coletar diagnostico: falha crua sem .message)');
   });
+
+  // Coleta de diagnostico e best-effort e roda (no desenho da Task 7, ainda nao
+  // construida) DEPOIS do recoverVm e ANTES do diagnose/sendIncidentEmail, tudo dentro
+  // de UMA invocacao so da Azure Function (Consumption, timeout default ~5min, hard cap
+  // 10min). Se o Run Command travar (exatamente o cenario "VM nao responde no nivel do
+  // Guest Agent" que o catch block acima trata), sem um timeout proprio aqui a invocacao
+  // inteira pode ser matada pela plataforma antes do e-mail de incidente rodar -- o pior
+  // caso (VM de verdade travada) seria justo o que menos manda alerta. Por isso
+  // gatherDiagnostics precisa de timeout curto e proprio, nao pode depender do timeout
+  // da function inteira.
+  test('nao trava para sempre se o Run Command nunca resolver -- timeout proprio aborta e retorna placeholder', async () => {
+    let abortSignalSeen;
+    const client = {
+      virtualMachines: {
+        beginRunCommandAndWait(rg, vmName, params, options) {
+          abortSignalSeen = options && options.abortSignal;
+          // Nunca resolve nem rejeita por conta propria -- simula Guest Agent travado.
+          return new Promise(() => {});
+        },
+      },
+    };
+
+    const start = Date.now();
+    // Timeout curto (50ms) injetado via 4o parametro -- em produçao o default (60s) vale,
+    // mas o teste nao pode depender de esperar 60s reais.
+    const result = await gatherDiagnostics(client, 'rg-dt-manager', 'vm-dt-manager', 50);
+    const elapsedMs = Date.now() - start;
+
+    expect(elapsedMs).toBeLessThan(5000);
+    expect(result).toContain('nao foi possivel coletar diagnostico');
+    expect(abortSignalSeen).toBeDefined();
+    expect(abortSignalSeen.aborted).toBe(true);
+  }, 10000);
 });
