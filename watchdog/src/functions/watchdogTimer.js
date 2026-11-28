@@ -54,7 +54,15 @@ async function processVm(vm, deps) {
   if (result === null) return; // degradado -- nunca reinicia, so alertas de banco ja existentes cuidam disso
 
   const consecutive = await recordResult(tableClient, vm.name, result);
-  if (result === 'ok' || consecutive < threshold) return;
+  // So dispara no PRIMEIRO tick que cruza o threshold (consecutive === threshold), nao
+  // em todo tick em que o alvo continua fora (consecutive cresce 4, 5, 6... enquanto o
+  // incidente persiste). Sem o '===' exato (so '< threshold' como guarda), cada tick de
+  // 20s depois do 3o reenviaria recuperacao+diagnostico+email pro MESMO incidente -- um
+  // VM fora por 2min dispararia a pipeline 6x, queimando 6 das 20 chamadas de IA/dia e
+  // mandando 6 e-mails duplicados por um unico problema. Quando o alvo se recupera
+  // (result 'ok'), recordResult zera o contador (ver computeNext em debounceStore.js) --
+  // um incidente FUTURO volta a cruzar o threshold do zero e dispara a pipeline de novo.
+  if (result === 'ok' || consecutive !== threshold) return;
 
   // Incidente confirmado (N falhas seguidas, reachable:false) -- a partir daqui
   // nenhuma falha de recuperacao/diagnostico pode impedir o e-mail de sair, que e
@@ -75,6 +83,29 @@ async function recoverAndDiagnose(vm, deps, autoRecover) {
   } catch (err) {
     console.error(`[watchdogTimer] falha ao recuperar/diagnosticar ${vm.name}`, err && err.message ? err.message : err);
     return { action: 'desconhecido (erro durante recuperacao/diagnostico)', diagnosis: null };
+  }
+}
+
+// Garante que a tabela 'WatchdogState' existe antes do primeiro uso. Numa Storage
+// Account nova a tabela ainda nao existe: toda leitura (getEntityOrNull, em
+// debounceStore.js/aiCallCapStore.js) veria 404 (indistinguivel de "entidade nao
+// existe", caindo no caminho normal de "nunca visto"), mas a escrita seguinte
+// (createEntity) TAMBEM veria 404 (TableNotFound -- erro que isRetryableConflict nao
+// trata, so trata 409/412 de conflito), propagando pro try/catch por-VM do runCheck e
+// sendo engolido ali. Resultado: numa Storage Account nova o pipeline nunca passa de
+// recordResult, pra sempre, ate alguem criar a tabela manualmente. createTable() do
+// SDK instalado (@azure/data-tables 13.3.2) ja resolve sem erro quando a tabela ja
+// existe (TableAlreadyExists tratado dentro do proprio SDK, ver
+// node_modules/@azure/data-tables/.../utils/errorHelpers.js) -- o catch abaixo e
+// defesa extra pro caso de uma versao futura do SDK deixar de garantir isso, nunca
+// escondendo outro tipo de erro (ex: rede, auth, TableBeingDeleted, que tambem e 409
+// mas com outro odata code).
+async function ensureTableExists(tableClient) {
+  try {
+    await tableClient.createTable();
+  } catch (err) {
+    if (err && err.statusCode === 409) return;
+    throw err;
   }
 }
 
@@ -108,6 +139,7 @@ app.timer('watchdogTimer', {
     const tableClient = TableClient.fromConnectionString(
       process.env.AzureWebJobsStorage, 'WatchdogState'
     );
+    await ensureTableExists(tableClient);
     const computeClient = new ComputeManagementClient(credential, process.env.SUBSCRIPTION_ID);
     const anthropicClient = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 
@@ -132,4 +164,4 @@ app.timer('watchdogTimer', {
   },
 });
 
-module.exports = { runCheck };
+module.exports = { runCheck, ensureTableExists };

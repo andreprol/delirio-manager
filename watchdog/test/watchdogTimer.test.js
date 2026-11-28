@@ -1,6 +1,6 @@
 'use strict';
 
-const { runCheck } = require('../src/functions/watchdogTimer');
+const { runCheck, ensureTableExists } = require('../src/functions/watchdogTimer');
 
 describe('runCheck (orquestracao)', () => {
   function makeDeps(overrides = {}) {
@@ -116,5 +116,73 @@ describe('runCheck (orquestracao)', () => {
     expect(deps.sendIncidentEmail).toHaveBeenCalledWith(
       expect.objectContaining({ vmName: 'vm-b' })
     );
+  });
+
+  test('uma falha alem do threshold (consecutive = threshold+1) NAO redispara o pipeline', async () => {
+    const deps = makeDeps({
+      checkHealth: jest.fn().mockResolvedValue({ reachable: false, ok: false, db: false, leader: false, status: null }),
+      recordResult: jest.fn().mockResolvedValue(4), // threshold=3, 1 tick alem do primeiro cruzamento
+    });
+    await runCheck(deps);
+    expect(deps.recoverVm).not.toHaveBeenCalled();
+    expect(deps.diagnose).not.toHaveBeenCalled();
+    expect(deps.sendIncidentEmail).not.toHaveBeenCalled();
+  });
+
+  test('depois de recuperar (contador zera), um incidente NOVO (3 falhas frescas) dispara o pipeline de novo', async () => {
+    const down = { reachable: false, ok: false, db: false, leader: false, status: null };
+    const up = { reachable: true, ok: true, db: true, leader: false, status: 200 };
+
+    const checkHealth = jest.fn()
+      .mockResolvedValueOnce(down) // tick 1: cruza o threshold pela 1a vez -- deve disparar
+      .mockResolvedValueOnce(down) // tick 2: ainda fora, 1 tick alem -- suprimido
+      .mockResolvedValueOnce(up)   // tick 3: recuperou -- reseta
+      .mockResolvedValueOnce(down); // tick 4: incidente NOVO, 1a falha fresca de novo
+
+    const recordResult = jest.fn()
+      .mockResolvedValueOnce(3) // tick 1: exatamente no threshold
+      .mockResolvedValueOnce(4) // tick 2: 1 alem do threshold
+      .mockResolvedValueOnce(0) // tick 3: 'ok' zera o contador (ver computeNext)
+      .mockResolvedValueOnce(3); // tick 4: incidente novo cruza o threshold de novo
+
+    const deps = makeDeps({ checkHealth, recordResult });
+
+    await runCheck(deps); // tick 1 -- dispara
+    expect(deps.sendIncidentEmail).toHaveBeenCalledTimes(1);
+
+    await runCheck(deps); // tick 2 -- suprimido (incidente em andamento)
+    expect(deps.sendIncidentEmail).toHaveBeenCalledTimes(1);
+
+    await runCheck(deps); // tick 3 -- recuperou, sem disparo (e sucesso, nao incidente)
+    expect(deps.sendIncidentEmail).toHaveBeenCalledTimes(1);
+
+    await runCheck(deps); // tick 4 -- incidente novo cruza o threshold -- dispara de novo
+    expect(deps.sendIncidentEmail).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('ensureTableExists (auto-criacao da tabela WatchdogState)', () => {
+  test('cria a tabela quando createTable resolve normalmente (tabela nova)', async () => {
+    const createTable = jest.fn().mockResolvedValue(undefined);
+    const tableClient = { createTable };
+
+    await ensureTableExists(tableClient);
+
+    expect(createTable).toHaveBeenCalledTimes(1);
+  });
+
+  test('engole o erro quando a tabela ja existe (409)', async () => {
+    const createTable = jest.fn().mockRejectedValue({ statusCode: 409, message: 'TableAlreadyExists' });
+    const tableClient = { createTable };
+
+    await expect(ensureTableExists(tableClient)).resolves.toBeUndefined();
+    expect(createTable).toHaveBeenCalledTimes(1);
+  });
+
+  test('propaga qualquer outro erro (ex: falha de rede/auth), nunca mascara', async () => {
+    const createTable = jest.fn().mockRejectedValue({ statusCode: 500, message: 'erro de rede' });
+    const tableClient = { createTable };
+
+    await expect(ensureTableExists(tableClient)).rejects.toMatchObject({ statusCode: 500 });
   });
 });
