@@ -30,4 +30,25 @@ describe('checkHealth', () => {
     const r = await checkHealth('http://10.0.0.4:3847/api/healthz', { timeoutMs: 2000 });
     expect(r).toEqual({ reachable: false, ok: false, db: false, leader: false, status: null });
   });
+
+  test('retorna reachable=false (nao degradado) quando o fetch resolve mas o body trava e o timeout aborta no meio da leitura do json', async () => {
+    global.fetch = jest.fn().mockImplementation((_url, { signal }) =>
+      Promise.resolve({
+        ok: true,
+        status: 200,
+        // headers chegaram (fetch resolveu), mas o body nunca termina de chegar --
+        // json() so rejeita quando o AbortController estoura o timeout.
+        json: () =>
+          new Promise((_resolve, reject) => {
+            signal.addEventListener('abort', () => {
+              const err = new Error('The operation was aborted');
+              err.name = 'AbortError';
+              reject(err);
+            });
+          }),
+      })
+    );
+    const r = await checkHealth('http://10.0.0.4:3847/api/healthz', { timeoutMs: 50 });
+    expect(r).toEqual({ reachable: false, ok: false, db: false, leader: false, status: null });
+  });
 });

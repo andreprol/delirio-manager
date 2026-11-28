@@ -9,7 +9,16 @@ async function checkHealth(url, { timeoutMs = 2000 } = {}) {
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(url, { signal: controller.signal });
-    const body = await res.json().catch(() => ({}));
+    let body;
+    try {
+      body = await res.json();
+    } catch (err) {
+      // Timeout/abort estourou enquanto o body ainda estava sendo lido -- isso e um
+      // alvo morto/trancado (reachable:false), nao um JSON invalido (que so acontece
+      // sem abort e degrada com seguranca pra body={}).
+      if (controller.signal.aborted) throw err;
+      body = {};
+    }
     return {
       reachable: true,
       ok: body.ok === true,
@@ -17,7 +26,8 @@ async function checkHealth(url, { timeoutMs = 2000 } = {}) {
       leader: body.leader === true,
       status: res.status,
     };
-  } catch {
+  } catch (err) {
+    console.error('[healthCheck]', err && err.message ? err.message : err);
     return { reachable: false, ok: false, db: false, leader: false, status: null };
   } finally {
     clearTimeout(timer);
