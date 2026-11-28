@@ -5,7 +5,11 @@
   "main": "src/functions/watchdogTimer.js",
   "scripts": {
     "test": "jest",
+    "lint": "eslint .",
     "start": "func start"
+  },
+  "engines": {
+    "node": "20.x"
   },
   "dependencies": {
     "@azure/functions": "^4.5.1",
@@ -16,6 +20,9 @@
   },
   "devDependencies": {
     "jest": "^29.7.0",
+    "eslint": "^9.0.0",
+    "@eslint/js": "^9.0.0",
+    "globals": "^15.0.0",
     "azure-functions-core-tools": "^4.0.6610"
   }
 }
