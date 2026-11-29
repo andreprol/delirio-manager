@@ -1,6 +1,6 @@
 'use strict';
 
-const { diagnose, buildPrompt } = require('../src/aiDiagnosis');
+const { diagnose, buildPrompt, DEFAULT_TIMEOUT_MS, parseTimeoutEnv } = require('../src/aiDiagnosis');
 
 function makeFakeAnthropic(responseContent) {
   return {
@@ -85,6 +85,74 @@ describe('diagnose', () => {
     await expect(
       diagnose(fakeAnthropic, { vmName: 'vm-dt-manager', diagnosticText: 'algo', incidentDocs: [] })
     ).rejects.toThrow('rate limited');
+  });
+
+  // Bug real de 29/11/2026: a chamada anthropicClient.messages.create nao tinha timeout
+  // proprio -- se travasse (hipotese mais provavel pra um incidente real que nunca mandou
+  // e-mail), a invocacao inteira do watchdog ficava pendurada pra sempre, nenhum timeout
+  // na cadeia (recoverAndDiagnose/processVm/watchdogTimer) teria resgatado isso. O SDK
+  // (@anthropic-ai/sdk) aceita `timeout` como RequestOptions (2o argumento de .create),
+  // nao como campo do body -- por isso o teste confere o 2o argumento, nao o 1o.
+  test('passa timeout pro SDK via RequestOptions (2o argumento de .create), nao pendura a invocacao pra sempre', async () => {
+    const fakeAnthropic = makeFakeAnthropic([{ type: 'text', text: 'ok' }]);
+    await diagnose(fakeAnthropic, { vmName: 'vm-dt-manager', diagnosticText: 'algo', incidentDocs: [] });
+    const requestOptions = fakeAnthropic.messages.create.mock.calls[0][1];
+    expect(requestOptions.timeout).toBe(DEFAULT_TIMEOUT_MS);
+  });
+
+  test('timeoutMs customizado (4o parametro) e passado ao SDK em vez do default', async () => {
+    const fakeAnthropic = makeFakeAnthropic([{ type: 'text', text: 'ok' }]);
+    await diagnose(
+      fakeAnthropic,
+      { vmName: 'vm-dt-manager', diagnosticText: 'algo', incidentDocs: [] },
+      5000
+    );
+    const requestOptions = fakeAnthropic.messages.create.mock.calls[0][1];
+    expect(requestOptions.timeout).toBe(5000);
+  });
+
+  test('DEFAULT_TIMEOUT_MS tem teto curto -- chamada de 1024 max_tokens nunca deveria levar minutos', () => {
+    expect(DEFAULT_TIMEOUT_MS).toBeGreaterThanOrEqual(10_000);
+    expect(DEFAULT_TIMEOUT_MS).toBeLessThanOrEqual(120_000);
+  });
+
+  // code-reviewer (29/11/2026): o SDK retenta por padrao (maxRetries=2) ANTES de checar
+  // se o erro foi timeout (node_modules/@anthropic-ai/sdk/core.js:301-308) -- sem desligar
+  // isso aqui, o pior caso real vira ~3x timeoutMs + backoff entre tentativas, nao
+  // timeoutMs como o nome/comentario da constante sugere. Essa chamada e best-effort com
+  // orcamento de tempo fixo: retry so reintroduz o mesmo risco de atrasar o e-mail que
+  // este fix existe pra eliminar.
+  test('desliga retry do SDK (maxRetries:0) -- timeout nao pode voltar a ser ~3x maior por retry automatico', async () => {
+    const fakeAnthropic = makeFakeAnthropic([{ type: 'text', text: 'ok' }]);
+    await diagnose(fakeAnthropic, { vmName: 'vm-dt-manager', diagnosticText: 'algo', incidentDocs: [] });
+    const requestOptions = fakeAnthropic.messages.create.mock.calls[0][1];
+    expect(requestOptions.maxRetries).toBe(0);
+  });
+});
+
+describe('parseTimeoutEnv', () => {
+  // code-reviewer (29/11/2026): Number(envVarTypo) = NaN e Number("0") = 0 passavam direto
+  // pro SDK sem validacao -- NaN faz toda chamada lancar AnthropicError
+  // (validatePositiveInteger rejeita NaN), "0" aborta antes de qualquer resposta chegar --
+  // nos dois casos o diagnostico de IA fica desligado pra sempre, de forma silenciosa
+  // (engolido pelo try/catch de recoverAndDiagnose), ate alguem notar que o e-mail nunca
+  // mais traz diagnostico.
+  test('valor numerico valido (string ou number) e usado como esta', () => {
+    expect(parseTimeoutEnv('30000', 60_000)).toBe(30000);
+    expect(parseTimeoutEnv(30000, 60_000)).toBe(30000);
+  });
+
+  test('undefined (env var nao setada) usa o fallback', () => {
+    expect(parseTimeoutEnv(undefined, 60_000)).toBe(60_000);
+  });
+
+  test('string nao numerica (typo na env var) usa o fallback, nao propaga NaN', () => {
+    expect(parseTimeoutEnv('sessenta-mil', 60_000)).toBe(60_000);
+  });
+
+  test('"0" ou negativo usa o fallback, nao desliga a chamada silenciosamente', () => {
+    expect(parseTimeoutEnv('0', 60_000)).toBe(60_000);
+    expect(parseTimeoutEnv('-5000', 60_000)).toBe(60_000);
   });
 });
 
