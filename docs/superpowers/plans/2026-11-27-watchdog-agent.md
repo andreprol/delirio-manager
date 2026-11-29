@@ -1461,7 +1461,7 @@ Nenhum arquivo novo pra commitar nesta task (só comandos `az` e app settings).
 
 **Files:** nenhum arquivo novo, só deploy do que já existe em `watchdog/`.
 
-- [ ] **Step 1: Build/publish via Azure Functions Core Tools**
+- [x] **Step 1: Build/publish via Azure Functions Core Tools** — feito 28/11 (comando real: `azure functionapp publish`, não `func publish`)
 
 ```bash
 cd watchdog
@@ -1470,7 +1470,7 @@ npx azure-functions-core-tools@4 publish func-dt-manager-watchdog --javascript
 ```
 Expected: `Deployment successful`, função `watchdogTimer` listada no final do output.
 
-- [ ] **Step 2: Confirmar a função está rodando**
+- [x] **Step 2: Confirmar a função está rodando** — feito 28/11, `isDisabled: false` confirmado
 
 ```bash
 az functionapp function show -g rg-dt-manager -n func-dt-manager-watchdog \
@@ -1478,7 +1478,10 @@ az functionapp function show -g rg-dt-manager -n func-dt-manager-watchdog \
 ```
 Expected: `isDisabled: false`.
 
-- [ ] **Step 3: Checar os logs da primeira execução (espera até ~20s)**
+- [x] **Step 3: Checar os logs da primeira execução (espera até ~20s)** — feito 28/11. `az
+  functionapp log tail` não existe nesta versão da CLI (só `az functionapp log deployment`) —
+  usado `az monitor app-insights query` como fonte de verdade real dos logs em vez disso.
+  Ciclos limpos confirmados depois do fix do ufw (ver Task 9 nota abaixo).
 
 ```bash
 az functionapp log tail -g rg-dt-manager -n func-dt-manager-watchdog
@@ -1493,12 +1496,20 @@ Ctrl+C depois de confirmar 2-3 ciclos limpos.
 **Fase 6 do rollout da spec**: rodar em modo "só observa e avisa" antes de confiar na ação
 automática.
 
-- [ ] **Step 1: Confirmar logs limpos por pelo menos algumas horas antes de qualquer teste**
+- [ ] **PENDENTE — retomar amanhã**. **Step 1: Confirmar logs limpos por pelo menos algumas
+  horas antes de qualquer teste** — parcialmente feito 28/11 (ciclos limpos confirmados em
+  janelas curtas após cada fix, não por "algumas horas" seguidas ainda). André pediu pra deixar
+  rodando "uns dias" antes do Step 3/4 — isso cobre este step também, só falta reconfirmar
+  amanhã que seguiu limpo.
 
 Revisar `az functionapp log tail` outra vez depois de um tempo — zero exception, o ciclo
 completando sem erro em ambas as VMs saudáveis.
 
-- [ ] **Step 2: Simular um incidente com `WATCHDOG_AUTO_RECOVER=false` (modo observação)**
+- [x] **Step 2: Simular um incidente com `WATCHDOG_AUTO_RECOVER=false` (modo observação)** —
+  PASSOU 29/11, 00:06 UTC. 3 falhas consecutivas, e-mail "ação: nenhuma (modo observação)" com
+  diagnóstico de IA chegou certo. Achados e corrigidos no caminho: `ufw` bloqueando a
+  FunctionsSubnet (porta 3847) e `RESEND_API_KEY` nunca setado na Function App (ambos ver
+  `.claude/decision.log` e `project_delirio_manager_plano3_ha_watchdog.md` na memória).
 
 ```bash
 az vm run-command invoke -g rg-dt-manager -n vm-dt-manager --command-id RunShellScript \
@@ -1512,7 +1523,10 @@ az vm run-command invoke -g rg-dt-manager -n vm-dt-manager --command-id RunShell
   --scripts "pm2 start dt-manager" --query "value[0].message" -o tsv
 ```
 
-- [ ] **Step 3: Confirmar com o André antes de ligar `WATCHDOG_AUTO_RECOVER=true`**
+- [ ] **PENDENTE — retomar amanhã**. **Step 3: Confirmar com o André antes de ligar
+  `WATCHDOG_AUTO_RECOVER=true`** — perguntado 29/11, André escolheu "uns dias" de observação
+  limpa em vez de testar no mesmo dia. Sem data fixa definida — perguntar de novo quando for
+  retomar, não assumir que já passou tempo suficiente.
 
 Só depois de confirmar que o modo observação ficou rodando sem falso-positivo por um tempo
 razoável (a spec sugere uma semana — decidir com o André quanto tempo é aceitável antes de
@@ -1523,14 +1537,14 @@ az functionapp config appsettings set -g rg-dt-manager -n func-dt-manager-watchd
   --settings WATCHDOG_AUTO_RECOVER=true
 ```
 
-- [ ] **Step 4: Teste de incidente real com recuperação automática ligada**
+- [ ] **PENDENTE — depende do Step 3**. **Step 4: Teste de incidente real com recuperação automática ligada**
 
 Repetir o Step 2 (derrubar `pm2 stop dt-manager` na VM1) com `WATCHDOG_AUTO_RECOVER=true` agora.
 Confirmar: e-mail chega com `action: runCommand`, a VM1 volta sozinha (sem ninguém rodar
 `safe-restart.sh` manualmente), e o Load Balancer nunca para de responder (a VM2 cobre o
 tráfego, igual ao teste de failover do Plano 2).
 
-- [ ] **Step 5: Documentar o resultado**
+- [ ] **PENDENTE — depende do Step 4**. **Step 5: Documentar o resultado**
 
 Se tudo passou, atualizar a memória do projeto (`project_delirio_manager_plano2_ha_vpn_lb.md` ou
 um arquivo próprio pro Plano 3) com o resultado real — igual foi feito pro teste de falha do
