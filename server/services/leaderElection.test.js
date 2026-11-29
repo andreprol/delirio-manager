@@ -132,6 +132,12 @@ describe('leaderElection', () => {
     });
   });
 
+  // NOTA: fake.query mocka cada chamada de forma independente — um pg.Client
+  // real serializa queries numa única conexão (só manda a N+1 depois do
+  // readyForQuery da N). Os testes de "trava"/"pior caso" abaixo provam a
+  // lógica de timeout/descarte do módulo, não o comportamento do protocolo
+  // Postgres sob uma conexão real travada — isso precisaria de um teste de
+  // integração contra Postgres real/dockerizado, fora do escopo deste fix.
   describe('connect lento/pendurado (cenario 15-16/11)', () => {
     const RETRY_INTERVAL_MS  = 30000;
     const CONNECT_TIMEOUT_MS = 10000;
@@ -142,22 +148,140 @@ describe('leaderElection', () => {
       expect(Client).toHaveBeenCalledWith(expect.objectContaining({ connectionTimeoutMillis: CONNECT_TIMEOUT_MS }));
     });
 
-    it('nao dispara 2a tentativa (nem cria 2o Client) enquanto a 1a ainda esta pendente', async () => {
-      // query nunca volta: a tentativa fica em voo por mais de um ciclo de
-      // retry (connect resolve, então o timeout de connect não se aplica).
-      const fake = makeFakeClient();
+    it('liga keepalive TCP pra detectar conexao morta em minutos, nao horas (incidente 28/11)', () => {
+      Client.mockImplementation(() => makeFakeClient());
+      leaderElection.start();
+      expect(Client).toHaveBeenCalledWith(expect.objectContaining({
+        keepAlive: true,
+        keepAliveInitialDelayMillis: 10000,
+      }));
+    });
+
+    it('configura tcp_keepalives_* no lado do servidor, uma instrucao por vez, antes de disputar o lock (incidente 28/11: conexao orfa presa ~10h)', async () => {
+      const fake = makeFakeClient({ acquired: true });
+      Client.mockImplementation(() => fake);
+
+      leaderElection.start();
+      await flush();
+
+      expect(fake.query.mock.calls[0][0]).toBe('SET tcp_keepalives_idle = 10');
+      expect(fake.query.mock.calls[1][0]).toBe('SET tcp_keepalives_interval = 5');
+      expect(fake.query.mock.calls[2][0]).toBe('SET tcp_keepalives_count = 3');
+      expect(fake.query.mock.calls[3][0]).toContain('pg_try_advisory_lock');
+      expect(leaderElection.isLeader()).toBe(true);
+    });
+
+    it('segue disputando o lock mesmo se um SET de tcp_keepalives for recusado (best-effort por GUC, nao tudo-ou-nada)', async () => {
+      const fake = makeFakeClient({ acquired: true });
+      fake.query.mockRejectedValueOnce(new Error('permission denied to set parameter')); // só a 1a SET falha
+      Client.mockImplementation(() => fake);
+
+      leaderElection.start();
+      await flush();
+
+      expect(fake.query).toHaveBeenCalledTimes(4); // 3 SETs (1 falhou, 2 seguiram) + lock
+      expect(leaderElection.isLeader()).toBe(true);
+      expect(fake.end).not.toHaveBeenCalled(); // conexao nao foi descartada por causa do SET
+    });
+
+    it('SET de tcp_keepalives que trava nao bloqueia pra sempre — timeout aplica e segue pra disputa do lock', async () => {
+      const fake = makeFakeClient({ acquired: true });
+      fake.query.mockReturnValueOnce(new Promise(() => {})); // 1a SET (tcp_keepalives_idle) trava
+      Client.mockImplementation(() => fake);
+
+      leaderElection.start();
+      await flush();
+      expect(fake.query).toHaveBeenCalledTimes(1); // travado na 1a SET
+
+      jest.advanceTimersByTime(3000); // SET_QUERY_TIMEOUT_MS
+      await flush();
+
+      expect(fake.query).toHaveBeenCalledTimes(4); // 3 SETs + disputa do lock, nenhuma pendurou
+      expect(leaderElection.isLeader()).toBe(true);
+    });
+
+    it('query de disputa do lock que trava descarta a conexao e o retry seguinte cria uma nova (nao prende "acquiring" pra sempre)', async () => {
+      const hungLock = makeFakeClient({ acquired: true });
+      hungLock.query.mockImplementation((text) => {
+        if (typeof text === 'string' && text.includes('pg_try_advisory_lock')) {
+          return new Promise(() => {}); // só a disputa do lock trava, SETs resolvem normal
+        }
+        return Promise.resolve({ rows: [{ acquired: true }] });
+      });
+      const good = makeFakeClient({ acquired: true });
+      Client.mockImplementationOnce(() => hungLock).mockImplementation(() => good);
+
+      leaderElection.start();
+      await flush();
+
+      jest.advanceTimersByTime(5000); // LOCK_QUERY_TIMEOUT_MS
+      await flush();
+
+      expect(hungLock.end).toHaveBeenCalled();
+      expect(leaderElection.isLeader()).toBe(false);
+
+      jest.advanceTimersByTime(30000); // RETRY_INTERVAL_MS
+      await flush();
+
+      expect(Client).toHaveBeenCalledTimes(2);
+      expect(leaderElection.isLeader()).toBe(true);
+    });
+
+    it('erro de conexao enquanto a disputa do lock esta em voo nao lanca TypeError (race com o error handler)', async () => {
+      // O 'error' handler zera `client` ENQUANTO o await da disputa do lock
+      // ainda está pendente — simula a conexão morrendo no meio da query.
+      // Sem capturar `client` numa variável local antes do await, reler
+      // `client` no catch pegaria null e null.end() quebraria com TypeError.
+      const fake = makeFakeClient({ acquired: true });
+      fake.query.mockImplementation((text) => {
+        if (typeof text === 'string' && text.includes('pg_try_advisory_lock')) {
+          queueMicrotask(() => fake._emit('error', new Error('socket hang up')));
+          return new Promise(() => {}); // nunca resolve, só o timeout decide
+        }
+        return Promise.resolve({ rows: [{ acquired: true }] });
+      });
+      Client.mockImplementation(() => fake);
+
+      leaderElection.start();
+      await flush();
+      expect(leaderElection.isLeader()).toBe(false); // error handler ja zerou client/leaderFlag
+
+      jest.advanceTimersByTime(5000); // LOCK_QUERY_TIMEOUT_MS
+      await flush(); // nao deve lancar (TypeError de null.end() seria nao-tratado aqui)
+
+      expect(fake.end).toHaveBeenCalled(); // conexao real ainda foi fechada, mesmo com client() ja null
+      expect(leaderElection.isLeader()).toBe(false);
+    });
+
+    it('pior caso (todo estagio pendura) ainda termina antes do proximo retry, sem Client duplicado nem acquiring presa pra sempre', async () => {
+      // Toda query trava — cada withTimeout tem que expirar pra avançar.
+      // Pior caso: 3*SET_QUERY_TIMEOUT_MS (3000 cada) + LOCK_QUERY_TIMEOUT_MS
+      // (5000) = 14s, bem abaixo de RETRY_INTERVAL_MS (30s) — a 1a tentativa
+      // sempre acaba (descartando a conexão) antes do retry seguinte disparar.
+      const fake = makeFakeClient({ acquired: true });
       fake.query.mockReturnValue(new Promise(() => {}));
       Client.mockImplementation(() => fake);
 
       leaderElection.start();
       await flush();
-      expect(fake.query).toHaveBeenCalledTimes(1);
+      expect(fake.query).toHaveBeenCalledTimes(1); // parada na 1a SET
 
-      jest.advanceTimersByTime(RETRY_INTERVAL_MS * 3);
+      // Avança um estagio por vez — cada timeout so e agendado depois que o
+      // anterior expira e o catch/loop roda (microtask), nao da pra saltar
+      // os 14s de uma vez so.
+      jest.advanceTimersByTime(3000); await flush(); // 1a SET expira
+      jest.advanceTimersByTime(3000); await flush(); // 2a SET expira
+      jest.advanceTimersByTime(3000); await flush(); // 3a SET expira
+      jest.advanceTimersByTime(5000); await flush(); // disputa do lock expira
+
+      expect(leaderElection.isLeader()).toBe(false);
+      expect(fake.end).toHaveBeenCalled(); // conexao travada foi descartada
+      expect(Client).toHaveBeenCalledTimes(1); // nenhum Client duplicado enquanto a 1a estava em voo
+
+      jest.advanceTimersByTime(RETRY_INTERVAL_MS - 14000);
       await flush();
 
-      expect(Client).toHaveBeenCalledTimes(1);
-      expect(fake.query).toHaveBeenCalledTimes(1);
+      expect(Client).toHaveBeenCalledTimes(2); // retry seguinte cria uma conexao nova, nao presa
     });
 
     it('connect que nunca resolve estoura o timeout, descarta o Client e libera nova tentativa', async () => {
