@@ -1,6 +1,13 @@
 'use strict';
 
-const { gatherDiagnostics, DIAG_SCRIPT, DEFAULT_TIMEOUT_MS } = require('../src/diagnosticGather');
+const { spawnSync } = require('child_process');
+const { gatherDiagnostics, DIAG_SCRIPT, DEFAULT_TIMEOUT_MS, PM2_LOG_LOOKUP_JS } = require('../src/diagnosticGather');
+
+function runPm2LogLookup(input) {
+  const result = spawnSync(process.execPath, ['-e', PM2_LOG_LOOKUP_JS], { input, encoding: 'utf8' });
+  const lines = result.stdout.split('\n');
+  return { outLog: lines[0], errLog: lines[1], stderr: result.stderr };
+}
 
 function makeFakeComputeClient({ runCommandThrows, message } = {}) {
   const calls = [];
@@ -42,12 +49,117 @@ describe('gatherDiagnostics', () => {
   });
 
   // feedback_pm2_logs_no_stream.md: 'pm2 logs' (mesmo com --nostream) ja travou a VM por
-  // 60+ min em producao (04/07/2026) -- nunca deve aparecer aqui de novo. Lê-se o arquivo
-  // de log direto (paths reais de server/ecosystem.config.js: error_file/out_file).
+  // 60+ min em producao (04/07/2026) -- nunca deve aparecer aqui de novo.
   test('nunca usa "pm2 logs" (streaming) -- le os arquivos de log do PM2 direto via tail', () => {
     expect(DIAG_SCRIPT).not.toContain('pm2 logs');
-    expect(DIAG_SCRIPT).toContain('tail -n 40 /opt/dt-manager/logs/out.log');
-    expect(DIAG_SCRIPT).toContain('tail -n 40 /opt/dt-manager/logs/error.log');
+    expect(DIAG_SCRIPT).toContain('tail -n 40 "$OUT_LOG"');
+    expect(DIAG_SCRIPT).toContain('tail -n 40 "$ERR_LOG"');
+  });
+
+  // Regressao do bug real achado pela IA no 4o teste (29/11/2026): paths fixos
+  // (/opt/dt-manager/logs/out.log|error.log) nunca bateram com o arquivo real do PM2
+  // (sufixo do pm_id, ex: out-15.log) -- 4 coletas de diagnostico nunca leram log de
+  // aplicacao de verdade. Trava a leitura dinamica via pm2 jlist pra nao regredir.
+  test('le o path real do log via pm2 jlist (pm_out_log_path/pm_err_log_path) em vez de path fixo', () => {
+    expect(DIAG_SCRIPT).toContain('pm2 jlist');
+    expect(DIAG_SCRIPT).toContain('pm_out_log_path');
+    expect(DIAG_SCRIPT).toContain('pm_err_log_path');
+    expect(DIAG_SCRIPT).not.toContain('/opt/dt-manager/logs/out.log');
+    expect(DIAG_SCRIPT).not.toContain('/opt/dt-manager/logs/error.log');
+  });
+
+  // code-reviewer (29/11/2026): .find() ingenuo pegaria o PRIMEIRO 'dt-manager' do pm2
+  // jlist -- CLAUDE.md raiz documenta ghosts de 'pm2 restart' duplicando esse processo em
+  // producao. PM2_LOG_LOOKUP_JS roda via spawnSync (node -e de verdade, sem shell) contra
+  // fixtures de pm2 jlist pra travar que a extracao funciona, inclusive com ghost.
+  describe('PM2_LOG_LOOKUP_JS (extracao do path de log, executada de verdade)', () => {
+    test('um unico processo online -- retorna os paths dele', () => {
+      const { outLog, errLog, stderr } = runPm2LogLookup(
+        JSON.stringify([
+          {
+            name: 'dt-manager',
+            pm_id: 15,
+            pm2_env: {
+              status: 'online',
+              pm_out_log_path: '/opt/dt-manager/logs/out-15.log',
+              pm_err_log_path: '/opt/dt-manager/logs/error-15.log',
+            },
+          },
+        ])
+      );
+      expect(outLog).toBe('/opt/dt-manager/logs/out-15.log');
+      expect(errLog).toBe('/opt/dt-manager/logs/error-15.log');
+      expect(stderr).toBe('');
+    });
+
+    test('ghost parado com pm_id MAIOR que o processo online -- escolhe o online, nao o maior pm_id', () => {
+      const { outLog, errLog, stderr } = runPm2LogLookup(
+        JSON.stringify([
+          {
+            name: 'dt-manager',
+            pm_id: 20,
+            pm2_env: {
+              status: 'stopped',
+              pm_out_log_path: '/opt/dt-manager/logs/out-20.log',
+              pm_err_log_path: '/opt/dt-manager/logs/error-20.log',
+            },
+          },
+          {
+            name: 'dt-manager',
+            pm_id: 15,
+            pm2_env: {
+              status: 'online',
+              pm_out_log_path: '/opt/dt-manager/logs/out-15.log',
+              pm_err_log_path: '/opt/dt-manager/logs/error-15.log',
+            },
+          },
+        ])
+      );
+      expect(outLog).toBe('/opt/dt-manager/logs/out-15.log');
+      expect(errLog).toBe('/opt/dt-manager/logs/error-15.log');
+      expect(stderr).toContain('2 processos dt-manager');
+    });
+
+    test('nenhum processo online -- cai pro de maior pm_id entre os parados, sem lancar', () => {
+      const { outLog, errLog } = runPm2LogLookup(
+        JSON.stringify([
+          {
+            name: 'dt-manager',
+            pm_id: 5,
+            pm2_env: {
+              status: 'stopped',
+              pm_out_log_path: '/opt/dt-manager/logs/out-5.log',
+              pm_err_log_path: '/opt/dt-manager/logs/error-5.log',
+            },
+          },
+          {
+            name: 'dt-manager',
+            pm_id: 9,
+            pm2_env: {
+              status: 'stopped',
+              pm_out_log_path: '/opt/dt-manager/logs/out-9.log',
+              pm_err_log_path: '/opt/dt-manager/logs/error-9.log',
+            },
+          },
+        ])
+      );
+      expect(outLog).toBe('/opt/dt-manager/logs/out-9.log');
+      expect(errLog).toBe('/opt/dt-manager/logs/error-9.log');
+    });
+
+    test('nenhum processo "dt-manager" no jlist -- retorna as duas linhas vazias, sem lancar', () => {
+      const { outLog, errLog } = runPm2LogLookup(
+        JSON.stringify([{ name: 'portal-mm-solutions', pm_id: 0, pm2_env: { status: 'online' } }])
+      );
+      expect(outLog).toBe('');
+      expect(errLog).toBe('');
+    });
+
+    test('entrada que nao e JSON valido (pm2 jlist falhou/vazio) -- nao lanca, retorna vazio', () => {
+      const { outLog, errLog } = runPm2LogLookup('nao e json');
+      expect(outLog).toBe('');
+      expect(errLog).toBe('');
+    });
   });
 
   // feedback_azure_vm_runcommand.md: "sempre timeout 30 envolvendo qualquer chamada PM2".
