@@ -1,6 +1,6 @@
 'use strict';
 
-const { diagnose, buildPrompt, DEFAULT_TIMEOUT_MS, parseTimeoutEnv } = require('../src/aiDiagnosis');
+const { diagnose, buildPrompt, DEFAULT_TIMEOUT_MS, parseTimeoutEnv, THINKING_CONFIG } = require('../src/aiDiagnosis');
 
 function makeFakeAnthropic(responseContent) {
   return {
@@ -76,6 +76,25 @@ describe('diagnose', () => {
     expect(result).toBe('(sem resposta da IA)');
   });
 
+  // code-reviewer: sem log nesse fallback, a mesma falta de visibilidade que exigiu 2
+  // incidentes reais + probe manual na API pra achar a causa raiz se repete em silencio
+  // na proxima vez que a API responder sem bloco de texto por outro motivo.
+  test('loga stop_reason e tipos de bloco quando cai no fallback (sem bloco de texto)', async () => {
+    const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+    const fakeAnthropic = {
+      messages: {
+        create: jest.fn().mockResolvedValue({
+          stop_reason: 'max_tokens',
+          content: [{ type: 'thinking', thinking: 'so isso' }],
+        }),
+      },
+    };
+    await diagnose(fakeAnthropic, { vmName: 'vm-dt-manager', diagnosticText: 'algo', incidentDocs: [] });
+    expect(consoleErrorSpy).toHaveBeenCalledWith(expect.stringContaining('max_tokens'));
+    expect(consoleErrorSpy).toHaveBeenCalledWith(expect.stringContaining('thinking'));
+    consoleErrorSpy.mockRestore();
+  });
+
   test('propaga o erro se a chamada a API falhar (nao engole silenciosamente)', async () => {
     const fakeAnthropic = {
       messages: {
@@ -127,6 +146,16 @@ describe('diagnose', () => {
     await diagnose(fakeAnthropic, { vmName: 'vm-dt-manager', diagnosticText: 'algo', incidentDocs: [] });
     const requestOptions = fakeAnthropic.messages.create.mock.calls[0][1];
     expect(requestOptions.maxRetries).toBe(0);
+  });
+
+  // Causa raiz real do "(sem resposta da IA)" em producao (nao era timeout): o modelo
+  // pensa por padrao e o thinking consome o mesmo orcamento de max_tokens que o texto.
+  // Ver THINKING_CONFIG em src/aiDiagnosis.js e historico completo no commit.
+  test('desliga thinking (between_tools) -- thinking nao pode mais consumir o max_tokens inteiro e deixar sem bloco de texto', async () => {
+    const fakeAnthropic = makeFakeAnthropic([{ type: 'text', text: 'ok' }]);
+    await diagnose(fakeAnthropic, { vmName: 'vm-dt-manager', diagnosticText: 'algo', incidentDocs: [] });
+    const callArgs = fakeAnthropic.messages.create.mock.calls[0][0];
+    expect(callArgs.thinking).toEqual(THINKING_CONFIG);
   });
 });
 

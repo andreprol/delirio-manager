@@ -1,22 +1,10 @@
 'use strict';
 
-// Bug real de 29/11/2026: diagnose() nao tinha timeout proprio na chamada
-// anthropicClient.messages.create -- um incidente real ficou sem e-mail porque essa
-// chamada travou (hipotese mais provavel, nao comprovada por log -- Application Insights
-// nao configurado) e a invocacao nunca chegou em sendIncidentEmail. Diferente do Run
-// Command em diagnosticGather.js (que pode legitimamente levar minutos), uma chamada de
-// 1024 max_tokens a API da Anthropic nunca deveria levar isso -- por isso o default aqui e
-// bem mais curto. O SDK (@anthropic-ai/sdk ^0.32.1) aceita `timeout` como RequestOptions
-// (2o argumento de .create()) e lanca erro (nao trava a Promise) quando estoura --
-// propaga pro caller igual qualquer outro erro de API (rate limit, chave invalida etc.),
-// mesmo contrato que o comentario de diagnose() ja documentava.
-//
-// code-reviewer achou (confirmado lendo node_modules/@anthropic-ai/sdk/core.js:301-308):
-// o SDK trata timeout como qualquer erro de fetch e RETENTA antes de checar se foi
-// AbortError (default maxRetries=2 -- 3 tentativas de ate timeoutMs cada + backoff entre
-// elas = pior caso real ~3x o valor configurado, nao o valor em si). Por isso maxRetries:0
-// abaixo -- essa chamada e best-effort com orcamento de tempo fixo, retry so reintroduziria
-// o mesmo risco de travar o e-mail que este fix existe pra eliminar.
+// Timeout proprio pra chamada anthropicClient.messages.create -- best-effort com
+// orcamento de tempo fixo. maxRetries:0 abaixo porque o SDK (@anthropic-ai/sdk) retenta
+// por padrao ANTES de checar se o erro foi timeout (node_modules/@anthropic-ai/sdk/
+// core.js:301-308) -- sem isso o pior caso real vira ~3x timeoutMs + backoff, nao
+// timeoutMs como o nome sugere. Historico completo (incidentes, horarios) no commit.
 const DEFAULT_TIMEOUT_MS = parseTimeoutEnv(process.env.AI_DIAGNOSIS_TIMEOUT_MS, 60_000);
 
 function parseTimeoutEnv(raw, fallbackMs) {
@@ -45,20 +33,37 @@ bater; 2) um fix proposto em texto, pra uma sessão de desenvolvimento aplicar d
 código, só a análise e a direção do fix.`;
 }
 
+// claude-sonnet-5-5 "pensa" por padrao mesmo sem tool_use no pedido, e o thinking
+// consome tokens do MESMO orcamento de max_tokens que o texto final -- sem desligar
+// isso, response.content pode ficar so com bloco "thinking", sem "text" (causa real
+// do "(sem resposta da IA)", ver commit que introduziu esta linha). {type:'disabled'}
+// e rejeitado com 400 pela API neste modelo -- {type:'between_tools'} e a forma
+// documentada (pela propria mensagem de erro da API) de zerar thinking_tokens.
+// INVARIANTE: so zera thinking_tokens porque este request nao usa `tools`. Se `tools`
+// for adicionado aqui no futuro, reavaliar thinking/max_tokens -- "between tools" pode
+// voltar a consumir orcamento entre chamadas de tool.
+const THINKING_CONFIG = { type: 'between_tools' };
+
 async function diagnose(anthropicClient, { vmName, diagnosticText, incidentDocs }, timeoutMs = DEFAULT_TIMEOUT_MS) {
-  // Erros da API (rate limit, timeout, chave invalida) propagam pro caller -- um
-  // diagnostico de IA que falhou nao deve ser confundido com "(sem resposta da IA)",
-  // que e reservado pro caso em que a API respondeu mas sem nenhum bloco de texto.
   const response = await anthropicClient.messages.create(
     {
       model: 'claude-sonnet-5-5',
       max_tokens: 1024,
+      thinking: THINKING_CONFIG,
       messages: [{ role: 'user', content: buildPrompt({ vmName, diagnosticText, incidentDocs }) }],
     },
     { timeout: timeoutMs, maxRetries: 0 }
   );
   const textBlock = response.content.find(b => b.type === 'text');
+  if (!textBlock) {
+    // Mesma falta de visibilidade que exigiu 2 incidentes reais + probe manual na API
+    // pra achar a causa raiz da vez anterior -- logar o suficiente pra nao repetir isso.
+    console.error(
+      `[aiDiagnosis] resposta sem bloco de texto -- stop_reason=${response.stop_reason}, ` +
+        `blocos=${response.content.map(b => b.type).join(',')}`
+    );
+  }
   return textBlock ? textBlock.text : '(sem resposta da IA)';
 }
 
-module.exports = { diagnose, buildPrompt, DEFAULT_TIMEOUT_MS, parseTimeoutEnv };
+module.exports = { diagnose, buildPrompt, DEFAULT_TIMEOUT_MS, parseTimeoutEnv, THINKING_CONFIG };
