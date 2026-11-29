@@ -18,15 +18,29 @@ const DIAG_SCRIPT = [
 
 // Coleta de diagnostico e read-only/best-effort e roda (desenho da Task 7) dentro da
 // MESMA invocacao da Azure Function que ja fez recoverVm e ainda vai fazer
-// diagnose/sendIncidentEmail (Consumption plan, timeout default ~5min, hard cap 10min).
-// Por isso tem timeout PROPRIO, bem mais curto que o da function inteira: se o Run
-// Command travar (Guest Agent nao responde -- exatamente o cenario que o catch abaixo
-// trata), falhar rapido aqui e deixar o resto do pipeline (sobretudo o e-mail de
-// incidente) rodar e MELHOR do que arriscar a function inteira ser matada pela
-// plataforma antes do e-mail sair. Diferente de recovery.js (acao mutante, onde abortar
-// client-side nao libera o lock da VM no nivel do Azure -- esperar sem guarda e
-// intencional la): aqui so estamos lendo, entao abortar e seguro.
-const DEFAULT_TIMEOUT_MS = 60_000;
+// diagnose/sendIncidentEmail. Function App roda em App Service S1 Linux (nao
+// Consumption -- VNet Integration regional exige isso, ver spec seção D) -- sem o teto
+// de ~5-10min do plano Consumption, host.json `functionTimeout` e ilimitado por padrao
+// aqui. Ainda assim tem timeout PROPRIO: se o Run Command travar (Guest Agent nao
+// responde -- exatamente o cenario que o catch abaixo trata), falhar aqui e deixar o
+// resto do pipeline (sobretudo o e-mail de incidente) rodar e MELHOR do que esperar
+// pra sempre por um diagnostico que pode nunca vir. Diferente de recovery.js (acao
+// mutante, onde abortar client-side nao libera o lock da VM no nivel do Azure --
+// esperar sem guarda e intencional la): aqui so estamos lendo, entao abortar e seguro.
+//
+// 🚨 60s (valor original) e curto demais pra `vm-dt-manager`: essa VM tem agente Azure
+// desatualizado e `az vm run-command`/`beginRunCommandAndWait` leva **3-8 minutos** por
+// chamada, mesmo pra comandos triviais (confirmado repetidas vezes na sessao de
+// 29/11/2026 -- Fases 1/2/3 do teste de cert+watchdog, todas levaram minutos). Com 60s,
+// o timeout quase sempre estourava ANTES do Run Command real responder, entao
+// gatherDiagnostics nunca coletava nada de verdade nessa VM -- so o texto de timeout,
+// que ia pro prompt da IA no lugar do diagnostico real. 480s dá margem sobre o pior caso
+// observado (8min) PRA ESTA ETAPA -- nao cobre o pipeline inteiro: `recovery.js` roda
+// antes, sem nenhum timeout proprio (de proposito, ver comentario la), e pode em teoria
+// segurar a invocacao por mais tempo que isso antes de gatherDiagnostics nem comecar.
+// Configuravel via env var (mesmo padrao de DEBOUNCE_THRESHOLD/AI_DAILY_CAP em
+// watchdogTimer.js) pra poder re-tunar em produção sem build+deploy.
+const DEFAULT_TIMEOUT_MS = Number(process.env.DIAG_TIMEOUT_MS || 480_000);
 
 async function gatherDiagnostics(computeClient, resourceGroup, vmName, timeoutMs = DEFAULT_TIMEOUT_MS) {
   const abortSignal = AbortSignal.timeout(timeoutMs);

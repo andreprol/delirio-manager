@@ -1,6 +1,6 @@
 'use strict';
 
-const { gatherDiagnostics, DIAG_SCRIPT } = require('../src/diagnosticGather');
+const { gatherDiagnostics, DIAG_SCRIPT, DEFAULT_TIMEOUT_MS } = require('../src/diagnosticGather');
 
 function makeFakeComputeClient({ runCommandThrows, message } = {}) {
   const calls = [];
@@ -31,6 +31,14 @@ describe('gatherDiagnostics', () => {
     expect(DIAG_SCRIPT).toContain('ps aux');
     expect(DIAG_SCRIPT).toContain('df -h /');
     expect(DIAG_SCRIPT).toContain('ipsec');
+  });
+
+  // Regressão do bug real de 29/11/2026: o default original (60s) estourava quase sempre
+  // em `vm-dt-manager` (Run Command leva 3-8min nessa VM), fazendo o diagnostico de IA
+  // nunca receber dados reais. Trava esse valor pra um typo/reversao futura quebrar aqui
+  // em vez de silenciosamente repetir o incidente.
+  test('DEFAULT_TIMEOUT_MS tem margem sobre o pior caso observado (8min) nesta VM', () => {
+    expect(DEFAULT_TIMEOUT_MS).toBeGreaterThanOrEqual(480_000);
   });
 
   // feedback_pm2_logs_no_stream.md: 'pm2 logs' (mesmo com --nostream) ja travou a VM por
@@ -78,15 +86,15 @@ describe('gatherDiagnostics', () => {
     expect(result).toBe('(nao foi possivel coletar diagnostico: falha crua sem .message)');
   });
 
-  // Coleta de diagnostico e best-effort e roda (no desenho da Task 7, ainda nao
-  // construida) DEPOIS do recoverVm e ANTES do diagnose/sendIncidentEmail, tudo dentro
-  // de UMA invocacao so da Azure Function (Consumption, timeout default ~5min, hard cap
-  // 10min). Se o Run Command travar (exatamente o cenario "VM nao responde no nivel do
-  // Guest Agent" que o catch block acima trata), sem um timeout proprio aqui a invocacao
-  // inteira pode ser matada pela plataforma antes do e-mail de incidente rodar -- o pior
-  // caso (VM de verdade travada) seria justo o que menos manda alerta. Por isso
-  // gatherDiagnostics precisa de timeout curto e proprio, nao pode depender do timeout
-  // da function inteira.
+  // Coleta de diagnostico e best-effort e roda DEPOIS do recoverVm e ANTES do
+  // diagnose/sendIncidentEmail, tudo dentro de UMA invocacao so da Azure Function. Function
+  // App roda em App Service S1 Linux (nao Consumption), sem o teto de timeout do plano
+  // Consumption -- mas ainda assim, se o Run Command travar (exatamente o cenario "VM nao
+  // responde no nivel do Guest Agent" que o catch block acima trata), sem um timeout
+  // proprio aqui gatherDiagnostics esperaria pra sempre por um diagnostico que pode nunca
+  // vir, atrasando o e-mail de incidente indefinidamente -- o pior caso (VM de verdade
+  // travada) seria justo o que menos manda alerta. Por isso gatherDiagnostics precisa de
+  // timeout proprio, nao pode depender do timeout (ou falta dele) da function inteira.
   test('nao trava para sempre se o Run Command nunca resolver -- timeout proprio aborta e retorna placeholder', async () => {
     let abortSignalSeen;
     const client = {
