@@ -10,20 +10,32 @@ set -e
 # Aborta ANTES de mexer em qualquer processo se as vars não estiverem no arquivo que será usado.
 ECOSYSTEM_FILE="/opt/dt-manager/ecosystem.config.js"
 if [ -f "$ECOSYSTEM_FILE" ]; then
-  if ! grep -qE "CLOCK_PROXY_TOKEN:\s*['\"]" "$ECOSYSTEM_FILE"; then
-    echo "[safe-restart] ABORTADO: CLOCK_PROXY_TOKEN ausente em $ECOSYSTEM_FILE — Módulo RH ficaria fora do ar." >&2
+  # Cada check exige valor NÃO VAZIO entre aspas e exclui linha comentada (//) --
+  # "CHAVE:''" ou "// CHAVE: 'x'" batiam no grep antigo (\s*['"] sem exigir
+  # conteúdo) e passavam como "presente", o mesmo buraco que estes guardrails
+  # existem pra fechar (achado pelo code-reviewer, 01/12/2026).
+  if ! grep -E "^[[:space:]]*CLOCK_PROXY_TOKEN:[[:space:]]*['\"][^'\"]+['\"]" "$ECOSYSTEM_FILE" | grep -qvE "^[[:space:]]*//"; then
+    echo "[safe-restart] ABORTADO: CLOCK_PROXY_TOKEN ausente/vazio/comentado em $ECOSYSTEM_FILE — Módulo RH ficaria fora do ar." >&2
     echo "[safe-restart] Corrija o ecosystem.config.js antes de reiniciar (ver project_delirio_manager.md)." >&2
     exit 1
   fi
-  if ! grep -qE "CLOCK_PROXY_URL:\s*['\"]" "$ECOSYSTEM_FILE"; then
-    echo "[safe-restart] ABORTADO: CLOCK_PROXY_URL ausente em $ECOSYSTEM_FILE — Módulo RH ficaria fora do ar." >&2
+  if ! grep -E "^[[:space:]]*CLOCK_PROXY_URL:[[:space:]]*['\"][^'\"]+['\"]" "$ECOSYSTEM_FILE" | grep -qvE "^[[:space:]]*//"; then
+    echo "[safe-restart] ABORTADO: CLOCK_PROXY_URL ausente/vazio/comentado em $ECOSYSTEM_FILE — Módulo RH ficaria fora do ar." >&2
     exit 1
   fi
   if ! grep -qE "exec_mode:\s*['\"]fork['\"]" "$ECOSYSTEM_FILE"; then
     echo "[safe-restart] ABORTADO: exec_mode:'fork' ausente em $ECOSYSTEM_FILE — PM2 assume cluster quando 'instances' está presente sem exec_mode explícito, e SQLite single-writer + WebSocket com clients em memória quebram com múltiplos workers (EADDRINUSE crash loop, incidente 23/10/2026)." >&2
     exit 1
   fi
+  if ! grep -E "^[[:space:]]*ADMIN_SECRET:[[:space:]]*['\"][^'\"]+['\"]" "$ECOSYSTEM_FILE" | grep -qvE "^[[:space:]]*//"; then
+    echo "[safe-restart] ABORTADO: ADMIN_SECRET ausente/vazio/comentado em $ECOSYSTEM_FILE — Acesso Remoto e todo endpoint admin (X-Admin-Secret) ficariam 401 em silêncio pra todas as máquinas (incidente 01/12/2026)." >&2
+    exit 1
+  fi
 fi
+
+# NOTA: a lista de vars críticas acima é mantida em paralelo a REQUIRED_VARS em
+# server/services/ecosystemConfigMonitor.js — se adicionar/remover uma var
+# crítica aqui, espelhar lá também (e vice-versa).
 
 echo "[safe-restart] Matando ghost 'pm2 restart dt-manager'..."
 pkill -f 'pm2 restart dt-manager' 2>/dev/null || true

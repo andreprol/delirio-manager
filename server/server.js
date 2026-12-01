@@ -20,6 +20,8 @@ const dbSizeMonitor       = require('./services/dbSizeMonitor');
 const longTransactionMonitor = require('./services/longTransactionMonitor');
 const leaderElection      = require('./services/leaderElection');
 const machineRekeyWorker  = require('./services/machineRekeyWorker');
+const ecosystemConfigMonitor = require('./services/ecosystemConfigMonitor');
+const { loadAdminSecret } = require('./middleware/adminAuth');
 
 const PORT = process.env.PORT || 3847;
 
@@ -48,6 +50,27 @@ if (!process.env.CLOCK_PROXY_TOKEN) {
   }).catch(e => logger.error('[Boot] Falha ao enviar alerta de CLOCK_PROXY_TOKEN ausente', { error: e.message }));
 }
 
+// Nota (achado pelo code-reviewer): esta checagem, igual a de CLOCK_PROXY_TOKEN
+// acima, NÃO é leader-gated -- leaderElection.start() só roda dentro de
+// server.listen(), ainda não deu tempo de eleger líder neste ponto do boot. Num
+// restart simultâneo das duas VMs do HA com a var ausente, as duas mandam o
+// alerta (nenhuma suprime a outra) -- aceitável: falso positivo duplicado é bem
+// menos grave que o silêncio que esta checagem existe pra evitar.
+//
+// Mesmo padrão acima, pro incidente de 01/12/2026: ecosystem.config.js perdeu
+// ADMIN_SECRET numa edição manual, e um restart seguinte (safe-restart.sh)
+// persistiu o estado quebrado — Acesso Remoto e todo endpoint admin (X-Admin-Secret)
+// voltaram 401 em silêncio pras ~130 máquinas, só notado quando alguém tentou usar.
+if (!loadAdminSecret()) {
+  logger.error('ADMIN_SECRET ausente no ambiente e no config.json — todo endpoint admin (Acesso Remoto, update/publish/broadcast) vai rejeitar com 401');
+  sendAlert({
+    source:      'Delirio Manager',
+    stage:       'Boot sem ADMIN_SECRET',
+    detail:      'Servidor subiu sem ADMIN_SECRET no ambiente nem no config.json — Acesso Remoto e endpoints admin vão retornar 401 pra todas as máquinas. Verifique o ecosystem.config.js da VM.',
+    cooldownKey: 'admin:secret-missing',
+  }).catch(e => logger.error('[Boot] Falha ao enviar alerta de ADMIN_SECRET ausente', { error: e.message }));
+}
+
 server.listen(PORT, async () => {
   logger.info('Delirio Manager Server iniciado', {
     version: '1.0.0',
@@ -70,6 +93,8 @@ server.listen(PORT, async () => {
   _scheduleHourlyMetricsMonitor();
   rhHealthMonitor.start(PORT);
   logger.info('RH health monitor iniciado', { interval: '5min' });
+  ecosystemConfigMonitor.start();
+  logger.info('Ecosystem config drift monitor iniciado', { interval: '30min' });
   machineRekeyWorker.start();
   logger.info('Machine rekey worker iniciado (Fase B assincrona)', { interval: '10s' });
 
@@ -312,6 +337,7 @@ process.on('SIGTERM', async () => {
   alertEngine.stop();
   insightEngine.stop();
   rhHealthMonitor.stop();
+  ecosystemConfigMonitor.stop();
   activityRetention.stop();
   dbSizeMonitor.stop();
   machineRekeyWorker.stop();
