@@ -2,10 +2,13 @@
 # infra/load-secrets-from-keyvault.sh
 #
 # Busca os segredos listados em infra/required-secrets.json no Azure Key Vault
-# (via Managed Identity da própria VM -- nenhuma credencial armazenada em
-# lugar nenhum) e escreve /opt/dt-manager/.env.production (permissão 600,
-# nunca versionado), que o safe-restart.sh carrega (source) antes de subir
-# o PM2.
+# via Managed Identity da própria VM (nenhuma credencial armazenada em lugar
+# nenhum) e escreve /opt/dt-manager/.env.production (permissão 600, nunca
+# versionado), que o safe-restart.sh carrega (source) antes de subir o PM2.
+#
+# Usa a API REST do Key Vault direto (token do endpoint IMDS + curl), não o
+# Azure CLI -- az não está instalado nas VMs (confirmado em 01/12/2026, o
+# plano original assumia que estaria). curl e node já existem nas duas.
 #
 # Elimina a classe de incidente de 01/12/2026 (ADMIN_SECRET sumiu do
 # ecosystem.config.js numa edição manual, sem sync entre as duas VMs do HA):
@@ -26,6 +29,7 @@ set -e
 umask 077
 
 KEYVAULT_NAME="${DT_MANAGER_KEYVAULT:-kv-dt-manager}"
+KEYVAULT_URL="https://${KEYVAULT_NAME}.vault.azure.net"
 SECRETS_JSON="/opt/dt-manager/infra/required-secrets.json"
 ENV_FILE="/opt/dt-manager/.env.production"
 CACHE_FILE="/opt/dt-manager/.env.production.cache"
@@ -42,26 +46,32 @@ TMP_ENV=$(mktemp)
 TMP_LIST=$(mktemp)
 trap 'rm -f "$TMP_ENV" "$TMP_LIST"' EXIT
 
-node -e "require('$SECRETS_JSON').forEach(s => console.log(s.envVar + '|' + s.keyVaultName))" > "$TMP_LIST"
+fetch_from_keyvault() {
+  local TOKEN
+  TOKEN=$(curl -s -f -H "Metadata:true" "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https%3A%2F%2Fvault.azure.net" \
+    | node -e "let d='';process.stdin.on('data',c=>d+=c);process.stdin.on('end',()=>{try{console.log(JSON.parse(d).access_token||'')}catch{console.log('')}})") || return 1
+  if [ -z "$TOKEN" ]; then return 1; fi
 
-FETCH_OK=1
-: > "$TMP_ENV"
-while IFS='|' read -r ENV_VAR KV_NAME; do
-  VALUE=$(az keyvault secret show --vault-name "$KEYVAULT_NAME" --name "$KV_NAME" --query value -o tsv 2>/dev/null) || { FETCH_OK=0; break; }
-  if [ -z "$VALUE" ]; then
-    echo "[load-secrets] $KV_NAME vazio no Key Vault $KEYVAULT_NAME." >&2
-    FETCH_OK=0
-    break
-  fi
-  # printf '%q' gera uma representação shell-quoted segura do valor (lida com
-  # aspas simples/duplas, cifrão, backtick, etc.) -- sem isso, um segredo
-  # contendo aspas simples (plausível em DATABASE_URL com senha gerada)
-  # quebrava a citação e injetava shell arbitrário no 'source' do
-  # safe-restart.sh (CRÍTICO achado pelo code-reviewer).
-  printf 'export %s=%q\n' "$ENV_VAR" "$VALUE" >> "$TMP_ENV"
-done < "$TMP_LIST"
+  node -e "require('$SECRETS_JSON').forEach(s => console.log(s.envVar + '|' + s.keyVaultName))" > "$TMP_LIST"
 
-if [ "$FETCH_OK" != "1" ] || [ ! -s "$TMP_ENV" ]; then
+  : > "$TMP_ENV"
+  while IFS='|' read -r ENV_VAR KV_NAME; do
+    VALUE=$(curl -s -f -H "Authorization: Bearer $TOKEN" "$KEYVAULT_URL/secrets/$KV_NAME?api-version=7.4" \
+      | node -e "let d='';process.stdin.on('data',c=>d+=c);process.stdin.on('end',()=>{try{console.log(JSON.parse(d).value||'')}catch{console.log('')}})") || return 1
+    if [ -z "$VALUE" ]; then
+      echo "[load-secrets] $KV_NAME vazio/inacessível no Key Vault $KEYVAULT_NAME." >&2
+      return 1
+    fi
+    # printf '%q' gera uma representação shell-quoted segura do valor (lida com
+    # aspas simples/duplas, cifrão, backtick, etc.) -- sem isso, um segredo
+    # contendo aspas simples (plausível em DATABASE_URL com senha gerada)
+    # quebrava a citação e injetava shell arbitrário no 'source' do
+    # safe-restart.sh (CRÍTICO achado pelo code-reviewer).
+    printf 'export %s=%q\n' "$ENV_VAR" "$VALUE" >> "$TMP_ENV"
+  done < "$TMP_LIST"
+}
+
+if ! fetch_from_keyvault || [ ! -s "$TMP_ENV" ]; then
   echo "[load-secrets] Key Vault $KEYVAULT_NAME inacessível ou incompleto." >&2
   if [ -f "$CACHE_FILE" ] && [ -f "$CACHE_META" ]; then
     CACHE_TS=$(cat "$CACHE_META")

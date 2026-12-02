@@ -1,0 +1,40 @@
+# infra/pm2-root.service — unit systemd que reinicia o dt-manager no boot da VM.
+#
+# Achado em 01/12/2026, investigando as VMs reais durante a migração pro
+# Azure Key Vault: a versão original tinha ExecStart=pm2 resurrect, que
+# carrega o snapshot congelado do último 'pm2 save' (dump.pm2) -- bypassa
+# completamente o bootstrap do Key Vault e qualquer guardrail de segredo.
+# Um reboot da VM (patching Azure, crash) subiria o processo com os env
+# vars antigos, sem nunca reconsultar a fonte de verdade.
+#
+# Troca o ExecStart pra rodar via safe-restart.sh, que já faz tudo isso
+# corretamente (bootstrap do Key Vault, guardrails, pm2 start do zero).
+[Unit]
+Description=PM2 process manager
+Documentation=https://pm2.keymetrics.io/
+After=network.target
+
+[Service]
+# Type=oneshot + RemainAfterExit=yes em vez do Type=forking original: o
+# ExecStart agora é um script bash que roda sincronamente até o fim (busca
+# Key Vault, guardrails, pm2 start, sleeps, pm2 save) e termina -- não é o
+# próprio processo que faz fork/daemoniza como o 'pm2 resurrect' original
+# fazia. O daemon PM2 em si (iniciado dentro do script via 'pm2 start')
+# continua rodando por trás, gerenciado pela infra própria do PM2, não pelo
+# systemd diretamente -- por isso sem PIDFile aqui.
+Type=oneshot
+RemainAfterExit=yes
+User=root
+LimitNOFILE=infinity
+LimitNPROC=infinity
+LimitCORE=infinity
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin:/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
+Environment=PM2_HOME=/root/.pm2
+Restart=on-failure
+
+ExecStart=/bin/bash /opt/dt-manager/infra/safe-restart.sh
+ExecReload=/usr/lib/node_modules/pm2/bin/pm2 reload all
+ExecStop=/usr/lib/node_modules/pm2/bin/pm2 kill
+
+[Install]
+WantedBy=multi-user.target
