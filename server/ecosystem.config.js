@@ -1,3 +1,26 @@
+// server/ecosystem.config.js — versionado no git, DELIBERADAMENTE sem nenhum
+// segredo. Os segredos (ADMIN_SECRET, CLOCK_PROXY_TOKEN, CLOCK_PROXY_URL,
+// DATABASE_URL) vêm do Azure Key Vault via infra/load-secrets-from-keyvault.sh
+// + safe-restart.sh (source /opt/dt-manager/.env.production ANTES de rodar
+// 'pm2 start'), e chegam aqui como process.env já setado pelo shell pai.
+//
+// Incidente 01/12/2026: a versão anterior deste arquivo vivia só na VM, fora
+// do git, editada manualmente -- uma edição em 29/11 apagou ADMIN_SECRET sem
+// ninguém notar (sem histórico, sem revisão) e derrubou Acesso Remoto em
+// silêncio por 2 dias. Versionar a ESTRUTURA (sem segredo) elimina essa classe
+// de erro: o deploy pode sobrescrever este arquivo à vontade, não tem nada
+// sensível pra perder.
+// Guard clause (achado pelo code-reviewer): se alguém rodar 'pm2 start
+// ecosystem.config.js' direto, sem passar pelo safe-restart.sh (que faz
+// source do .env.production ANTES), os 4 segredos ficam undefined e o
+// processo sobe quebrado em SILÊNCIO -- reabrindo a mesma classe do
+// incidente de 01/12/2026 por outro caminho. Falha alto e cedo em vez disso.
+['ADMIN_SECRET', 'CLOCK_PROXY_TOKEN', 'CLOCK_PROXY_URL', 'DATABASE_URL'].forEach((k) => {
+  if (!process.env[k]) {
+    throw new Error(`ecosystem.config.js: segredo ${k} ausente em process.env -- rode via infra/safe-restart.sh (nunca 'pm2 start ecosystem.config.js' direto).`);
+  }
+});
+
 module.exports = {
   apps: [{
     name:         'dt-manager',
@@ -7,13 +30,21 @@ module.exports = {
     exec_mode:    'fork',
     autorestart:  true,
     watch:        false,
-    max_memory_restart: '256M',
+    max_memory_restart: '1024M',
     kill_timeout:  5000,
     wait_ready:    false,
     env: {
       NODE_ENV: 'production',
+      FEATURE_LIVE_ACCESS: 'true',
+      FEATURE_PONTO_REMOTO: 'true',
       PORT:     3847,
       DB_PATH:  '/opt/dt-manager/data/dt-manager.db',
+      NCR_MONITOR_ENABLED: 'false',
+      // Segredos -- vêm do Key Vault, propagados via process.env (ver nota acima).
+      ADMIN_SECRET:       process.env.ADMIN_SECRET,
+      CLOCK_PROXY_TOKEN:  process.env.CLOCK_PROXY_TOKEN,
+      CLOCK_PROXY_URL:    process.env.CLOCK_PROXY_URL,
+      DATABASE_URL:       process.env.DATABASE_URL,
     },
     error_file: '/opt/dt-manager/logs/error.log',
     out_file:   '/opt/dt-manager/logs/out.log',

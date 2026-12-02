@@ -3,12 +3,16 @@
 describe('ecosystemConfigMonitor', () => {
   let monitor;
   let sendAlert;
-  let readFileSyncMock;
+  let getSecretMock;
+  const ORIGINAL_ENV = { ...process.env };
 
   beforeEach(() => {
     jest.resetModules();
-    readFileSyncMock = jest.fn();
-    jest.doMock('fs', () => ({ readFileSync: (...args) => readFileSyncMock(...args) }));
+    getSecretMock = jest.fn();
+    jest.doMock('@azure/keyvault-secrets', () => ({
+      SecretClient: jest.fn().mockImplementation(() => ({ getSecret: getSecretMock })),
+    }));
+    jest.doMock('@azure/identity', () => ({ DefaultAzureCredential: jest.fn() }));
     jest.doMock('./resendAlert', () => ({ sendAlert: jest.fn().mockResolvedValue({ sent: true }) }));
     jest.doMock('./leaderElection', () => ({ isLeader: () => true }));
     monitor = require('./ecosystemConfigMonitor');
@@ -17,89 +21,108 @@ describe('ecosystemConfigMonitor', () => {
 
   afterEach(() => {
     monitor.stop();
+    process.env = { ...ORIGINAL_ENV };
   });
 
-  const FULL_CONFIG = `
-    env: {
-      ADMIN_SECRET:      'abc123',
-      CLOCK_PROXY_TOKEN: 'def456',
-      CLOCK_PROXY_URL:   'http://192.168.14.1:4321',
-    },
-  `;
+  function valueFor(kvName) {
+    const values = {
+      'ADMIN-SECRET':      'admin-secret-value',
+      'CLOCK-PROXY-TOKEN': 'clock-token-value',
+      'CLOCK-PROXY-URL':   'http://192.168.14.1:4321',
+      'DATABASE-URL':      'postgresql://fake',
+    };
+    return values[kvName];
+  }
 
-  it('todas as vars presentes -- não dispara alerta', () => {
-    readFileSyncMock.mockReturnValue(FULL_CONFIG);
+  it('tudo presente no Key Vault E igual na memória do processo -- não alerta', async () => {
+    process.env.ADMIN_SECRET      = 'admin-secret-value';
+    process.env.CLOCK_PROXY_TOKEN = 'clock-token-value';
+    process.env.CLOCK_PROXY_URL   = 'http://192.168.14.1:4321';
+    process.env.DATABASE_URL      = 'postgresql://fake';
+    getSecretMock.mockImplementation((name) => Promise.resolve({ value: valueFor(name) }));
 
-    monitor.checkOnce();
+    await monitor.checkOnce();
 
     expect(sendAlert).not.toHaveBeenCalled();
   });
 
-  it('ADMIN_SECRET ausente -- alerta imediato com cooldownKey próprio', () => {
-    const withoutAdminSecret = FULL_CONFIG.replace(/ADMIN_SECRET:\s*'abc123',\n/, '');
-    readFileSyncMock.mockReturnValue(withoutAdminSecret);
+  it('secret correto no Key Vault mas AUSENTE da memória do processo -- alerta "not-propagated" (achado pelo code-reviewer: 1ª versão classificava isso como "ok")', async () => {
+    // process.env.ADMIN_SECRET nunca setado -- simula ecosystem.config.js
+    // editado sem passar pelo bootstrap, ou pm2 resurrect com estado antigo.
+    getSecretMock.mockImplementation((name) => Promise.resolve({ value: valueFor(name) }));
 
-    monitor.checkOnce();
-
-    expect(sendAlert).toHaveBeenCalledTimes(1);
-    expect(sendAlert).toHaveBeenCalledWith(expect.objectContaining({
-      stage:       'ecosystem.config.js com variável crítica ausente',
-      cooldownKey: 'ecosystem-drift:ADMIN_SECRET',
-      detail:      expect.stringContaining('ADMIN_SECRET'),
-    }));
-  });
-
-  it('várias vars ausentes -- um alerta só, cooldownKey combinado e ordenado', () => {
-    readFileSyncMock.mockReturnValue('env: { PORT: 3847 },');
-
-    monitor.checkOnce();
+    await monitor.checkOnce();
 
     expect(sendAlert).toHaveBeenCalledTimes(1);
     expect(sendAlert).toHaveBeenCalledWith(expect.objectContaining({
-      cooldownKey: 'ecosystem-drift:ADMIN_SECRET,CLOCK_PROXY_TOKEN,CLOCK_PROXY_URL',
+      stage:       'Segredo correto no Key Vault, ausente no processo em execução',
+      cooldownKey: expect.stringContaining('ecosystem-drift:not-propagated:'),
     }));
   });
 
-  it('ADMIN_SECRET com valor vazio -- tratado como ausente (buraco achado pelo code-reviewer)', () => {
-    const emptyValue = FULL_CONFIG.replace("ADMIN_SECRET:      'abc123',", "ADMIN_SECRET:      '',");
-    readFileSyncMock.mockReturnValue(emptyValue);
+  // As 4 vars de CLOCK_PROXY_TOKEN/URL e DATABASE_URL são setadas em
+  // process.env nos 2 testes abaixo pra isolar o cenário em teste (ADMIN_SECRET)
+  // -- sem isso, elas apareceriam como "not-propagated" também (nenhum valor
+  // em memória), disparando um 2º alerta inesperado.
+  function setOtherSecretsInMemory() {
+    process.env.CLOCK_PROXY_TOKEN = valueFor('CLOCK-PROXY-TOKEN');
+    process.env.CLOCK_PROXY_URL   = valueFor('CLOCK-PROXY-URL');
+    process.env.DATABASE_URL      = valueFor('DATABASE-URL');
+  }
 
-    monitor.checkOnce();
+  it('ADMIN_SECRET ausente/vazio no Key Vault -- alerta "missing"', async () => {
+    setOtherSecretsInMemory();
+    getSecretMock.mockImplementation((name) => {
+      if (name === 'ADMIN-SECRET') return Promise.resolve({ value: '' });
+      return Promise.resolve({ value: valueFor(name) });
+    });
 
+    await monitor.checkOnce();
+
+    expect(sendAlert).toHaveBeenCalledTimes(1);
     expect(sendAlert).toHaveBeenCalledWith(expect.objectContaining({
-      cooldownKey: 'ecosystem-drift:ADMIN_SECRET',
+      stage:       'Key Vault com segredo crítico ausente',
+      cooldownKey: 'ecosystem-drift:missing:ADMIN_SECRET',
     }));
   });
 
-  it('ADMIN_SECRET comentado -- tratado como ausente (buraco achado pelo code-reviewer)', () => {
-    const commented = FULL_CONFIG.replace("ADMIN_SECRET:      'abc123',", "// ADMIN_SECRET:      'abc123',");
-    readFileSyncMock.mockReturnValue(commented);
+  it('secret rotacionado no Key Vault, processo ainda com valor antigo em memória -- alerta "rotated"', async () => {
+    setOtherSecretsInMemory();
+    process.env.ADMIN_SECRET = 'valor-antigo-em-memoria';
+    getSecretMock.mockImplementation((name) => Promise.resolve({ value: valueFor(name) }));
 
-    monitor.checkOnce();
+    await monitor.checkOnce();
 
+    expect(sendAlert).toHaveBeenCalledTimes(1);
     expect(sendAlert).toHaveBeenCalledWith(expect.objectContaining({
-      cooldownKey: 'ecosystem-drift:ADMIN_SECRET',
+      stage:       'Segredo rotacionado no Key Vault, processo não reiniciado',
+      cooldownKey: 'ecosystem-drift:rotated:ADMIN_SECRET',
     }));
   });
 
-  it('arquivo ilegível (ENOENT) -- não crasha e não alerta', () => {
-    readFileSyncMock.mockImplementation(() => { throw new Error('ENOENT: no such file or directory'); });
 
-    expect(() => monitor.checkOnce()).not.toThrow();
+  it('falha ao ler do Key Vault (rede/indisponível) -- não trata como ausente, não alerta', async () => {
+    getSecretMock.mockRejectedValue(new Error('ETIMEDOUT'));
+
+    await expect(monitor.checkOnce()).resolves.not.toThrow();
+
     expect(sendAlert).not.toHaveBeenCalled();
   });
 
-  it('não é o líder -- não lê o arquivo nem alerta', () => {
+  it('não é o líder -- não consulta o Key Vault nem alerta', async () => {
     jest.doMock('./leaderElection', () => ({ isLeader: () => false }));
     jest.resetModules();
-    jest.doMock('fs', () => ({ readFileSync: (...args) => readFileSyncMock(...args) }));
+    jest.doMock('@azure/keyvault-secrets', () => ({
+      SecretClient: jest.fn().mockImplementation(() => ({ getSecret: getSecretMock })),
+    }));
+    jest.doMock('@azure/identity', () => ({ DefaultAzureCredential: jest.fn() }));
     jest.doMock('./resendAlert', () => ({ sendAlert: jest.fn().mockResolvedValue({ sent: true }) }));
     const freshMonitor = require('./ecosystemConfigMonitor');
     const sendAlertFresh = require('./resendAlert').sendAlert;
 
-    freshMonitor.checkOnce();
+    await freshMonitor.checkOnce();
 
-    expect(readFileSyncMock).not.toHaveBeenCalled();
+    expect(getSecretMock).not.toHaveBeenCalled();
     expect(sendAlertFresh).not.toHaveBeenCalled();
     freshMonitor.stop();
   });

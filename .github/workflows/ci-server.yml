@@ -97,10 +97,28 @@ jobs:
           "
 
   deploy:
-    name: Deploy to Azure VM
+    name: Deploy to ${{ matrix.vm }}
     needs: test
     runs-on: ubuntu-latest
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    strategy:
+      # fail-fast: false -- as duas VMs do HA tentam deployar independente;
+      # se uma falhar, queremos saber o status da outra também, não cancelar
+      # tudo no meio. O job inteiro falha (visível) se qualquer uma falhar --
+      # nunca "sucesso parcial" silencioso, que foi o jeito como a VM2 ficou
+      # desincronizada da VM1 antes de 01/12/2026 (deploy nunca a cobria).
+      fail-fast: false
+      matrix:
+        vm: [vm-dt-manager, vm-dt-manager-2]
+
+    # Achado pelo code-reviewer: sem isso, dois pushes rápidos ao master
+    # disparam dois 'az vm run-command' quase simultâneos na mesma VM, com
+    # risco de dois 'pm2 delete'/'pm2 start' se cruzarem no tempo. Enfileira
+    # por VM em vez de cancelar (nunca queremos cancelar um deploy a meio
+    # caminho de um restart de produção).
+    concurrency:
+      group: deploy-${{ matrix.vm }}
+      cancel-in-progress: false
 
     steps:
       - uses: actions/checkout@v4
@@ -117,34 +135,37 @@ jobs:
           cd /tmp && rm -rf dt-deploy
           git clone --depth=1 "https://github.com/andreprol/delirio-manager.git" dt-deploy 2>&1 | tail -3
 
-          # ecosystem.config.js da VM tem env vars injetadas manualmente e nunca
-          # commitadas no repo (CLOCK_PROXY_TOKEN/CLOCK_PROXY_URL do clock-proxy).
-          # Incidente 2026-09-10: o cp -r abaixo sobrescrevia esse arquivo com a
-          # versão do repo (sem as vars), derrubando o Módulo RH em produção.
-          # Preserva o arquivo da VM em vez de deixar o repo sobrescrevê-lo.
-          if [ -f /opt/dt-manager/ecosystem.config.js ]; then
-            cp /opt/dt-manager/ecosystem.config.js /tmp/ecosystem.config.js.vm-backup
-          fi
-
+          # ecosystem.config.js agora é versionado no git SEM segredo nenhum
+          # dentro (os segredos vêm do Azure Key Vault, ver
+          # infra/load-secrets-from-keyvault.sh) -- pode sobrescrever à
+          # vontade, não tem nada sensível pra perder. Nenhum hack de
+          # preservar arquivo da VM necessário (incidente 01/12/2026: essa
+          # separação é exatamente o que elimina a classe de erro de uma
+          # edição manual apagar um segredo sem ninguém notar).
           cp -r dt-deploy/server/. /opt/dt-manager/
-
-          if [ -f /tmp/ecosystem.config.js.vm-backup ]; then
-            cp /tmp/ecosystem.config.js.vm-backup /opt/dt-manager/ecosystem.config.js
-          fi
-
           cp -r dt-deploy/infra/. /opt/dt-manager/infra/
           cd /opt/dt-manager
           npm install --production 2>&1 | tail -5
-          bash /opt/dt-manager/infra/safe-restart.sh 2>&1 | tail -20
-          rm -rf /tmp/dt-deploy /tmp/ecosystem.config.js.vm-backup
+          bash /opt/dt-manager/infra/safe-restart.sh 2>&1 | tail -25
+          rm -rf /tmp/dt-deploy
           echo DEPLOY_OK
           HEREDOC
 
       - name: Deploy server files + restart
         run: |
-          az vm run-command invoke \
+          OUTPUT=$(az vm run-command invoke \
             --resource-group rg-dt-manager \
-            --name vm-dt-manager \
+            --name ${{ matrix.vm }} \
             --command-id RunShellScript \
             --scripts @/tmp/deploy-server.sh \
-            --query "value[0].message" -o tsv
+            --query "value[0].message" -o tsv)
+          echo "$OUTPUT"
+          # az vm run-command invoke retorna sucesso mesmo quando o script
+          # DENTRO da VM aborta (ex: guardrail de segredo ausente) -- "Enable
+          # succeeded" é sobre a extensão rodar, não sobre o script interno
+          # ter dado certo. Sem este check, um deploy abortado no meio (sem
+          # reiniciar o processo) passava como job verde no GitHub Actions.
+          if ! echo "$OUTPUT" | grep -q "DEPLOY_OK"; then
+            echo "::error::Deploy script não chegou a DEPLOY_OK -- abortou no meio (ver saída acima)."
+            exit 1
+          fi

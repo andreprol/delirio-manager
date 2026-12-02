@@ -1,85 +1,140 @@
 // server/services/ecosystemConfigMonitor.js
-// Monitor de drift do ecosystem.config.js — incidente de 01/12/2026: uma edição
-// manual apagou ADMIN_SECRET do arquivo em disco, mas o processo dt-manager já
-// rodando continuou com a env var antiga em MEMÓRIA por 2 dias, mascarando o
-// problema — só estourou (401 em Acesso Remoto pras ~130 máquinas) quando um
-// restart seguinte releu o arquivo quebrado do disco.
+// Monitor de drift de segredos -- incidente de 01/12/2026: uma edição manual
+// apagou ADMIN_SECRET do ecosystem.config.js (arquivo fora do git, só na VM),
+// e o processo já rodando continuou com a env var antiga em MEMÓRIA por 2
+// dias, mascarando o problema -- só estourou quando um restart seguinte
+// releu o arquivo quebrado do disco.
 //
-// A checagem de boot (server.js) e o guardrail do safe-restart.sh só pegam o
-// momento do restart. Este monitor lê o ARQUIVO periodicamente, em paralelo ao
-// processo vivo, pra avisar ANTES do próximo restart expor o drift.
+// Fix definitivo: segredos saíram do ecosystem.config.js e vêm do Azure Key
+// Vault (infra/load-secrets-from-keyvault.sh), fonte única lida pelas duas
+// VMs do HA. Este monitor lê o Key Vault PERIODICAMENTE e compara com o que
+// o processo atual tem em memória (process.env) -- cobre três cenários:
+//   1. O secret sumiu/ficou vazio no Key Vault (mesma classe do incidente).
+//   2. O secret foi ROTACIONADO no Key Vault mas o processo atual ainda
+//      roda com o valor antigo em memória (precisa de restart pra pegar).
+//   3. O secret está CERTO no Key Vault mas ausente da memória do processo
+//      atual -- a mesma classe do incidente de 01/12, só que por outra via
+//      (ecosystem.config.js editado sem passar pelo bootstrap, pm2 resurrect
+//      com estado antigo, etc). Achado pelo code-reviewer: a 1ª versão deste
+//      monitor classificava esse caso como "ok" silenciosamente, anulando o
+//      propósito inteiro do monitor pra exatamente esse cenário.
 'use strict';
 
-const fs     = require('fs');
-const path   = require('path');
 const logger = require('./logger');
 const { sendAlert } = require('./resendAlert');
 const leaderElection = require('./leaderElection');
+const REQUIRED_SECRETS = require('../../infra/required-secrets.json');
 
 const POLL_INTERVAL_MS  = 30 * 60 * 1000; // 30 min -- drift é lento, não precisa da cadência do rhHealthMonitor
-const ALERT_COOLDOWN_MS = 60 * 60 * 1000; // 1h entre alertas da mesma var ausente
+const ALERT_COOLDOWN_MS = 60 * 60 * 1000; // 1h entre alertas do mesmo tipo
 
-const ECOSYSTEM_PATH = path.join(__dirname, '..', '..', 'ecosystem.config.js');
+const KEYVAULT_NAME = process.env.DT_MANAGER_KEYVAULT || 'kv-dt-manager';
+const KEYVAULT_URL  = `https://${KEYVAULT_NAME}.vault.azure.net`;
 
-// Mesmas vars críticas que o safe-restart.sh já guarda -- lista única teria que
-// viver em bash e Node ao mesmo tempo; duplicar a MENÇÃO aqui é aceitável, mas
-// se a lista do safe-restart.sh mudar, atualizar aqui também.
-// Cada pattern exige valor NÃO VAZIO entre aspas e exclui linha comentada (//) --
-// "NOME:''" ou "// NOME: 'x'" batiam no pattern antigo (\s*['"] sem exigir
-// conteúdo) e passavam como "presente", o mesmo buraco que este monitor existe
-// pra pegar (achado pelo code-reviewer, 01/12/2026).
-function presentPattern(varName) {
-  return new RegExp(`^(?!\\s*//).*${varName}:\\s*['"][^'"]+['"]`, 'm');
+let _client = null;
+// Import tardio -- evita custo de inicializar credencial Azure (DefaultAzureCredential
+// tenta várias fontes em cadeia) em processos que nunca chamam checkOnce(), como
+// testes de outros módulos que só dão require('./server.js') de passagem.
+function getClient() {
+  if (_client) return _client;
+  const { SecretClient } = require('@azure/keyvault-secrets');
+  const { DefaultAzureCredential } = require('@azure/identity');
+  _client = new SecretClient(KEYVAULT_URL, new DefaultAzureCredential());
+  return _client;
 }
-
-const REQUIRED_VARS = [
-  { name: 'ADMIN_SECRET',      pattern: presentPattern('ADMIN_SECRET'), impact: 'Acesso Remoto e endpoints admin (X-Admin-Secret) vão virar 401 em todas as máquinas' },
-  { name: 'CLOCK_PROXY_TOKEN', pattern: presentPattern('CLOCK_PROXY_TOKEN'), impact: 'Módulo RH (relógios Henry Hexa) vai falhar em todas as rotas' },
-  { name: 'CLOCK_PROXY_URL',   pattern: presentPattern('CLOCK_PROXY_URL'), impact: 'Módulo RH (relógios Henry Hexa) vai falhar em todas as rotas' },
-];
 
 const state = { timer: null, stopped: true };
 
-function checkOnce() {
+// Classifica um secret contra o Key Vault: 'error' (indisponibilidade, não é
+// o mesmo problema que "ausente" -- só loga), 'missing' (ausente/vazio no KV),
+// 'not-propagated' (KV correto, mas o processo atual não tem o valor em
+// memória -- ver nota no topo do arquivo), 'drifted' (KV tem valor diferente
+// do que o processo tem em memória) ou 'ok'. Extraído do loop principal pra
+// manter a complexidade de checkOnce dentro do limite do lint.
+async function classifySecret(client, s) {
+  let kvValue;
+  try {
+    const secret = await client.getSecret(s.keyVaultName);
+    kvValue = secret.value;
+  } catch (e) {
+    logger.error(`[ECOSYSTEM-DRIFT] Falha ao ler ${s.keyVaultName} do Key Vault: ${e.message}`);
+    return 'error';
+  }
+  if (!kvValue) return 'missing';
+  const memValue = process.env[s.envVar];
+  if (!memValue) return 'not-propagated';
+  if (memValue !== kvValue) return 'drifted';
+  return 'ok';
+}
+
+async function alertMissing(missing) {
+  for (const s of missing) {
+    logger.error(`[ECOSYSTEM-DRIFT] ${s.envVar} ausente/vazio no Key Vault -- ${s.impact}`);
+  }
+  await sendAlert({
+    source:      'Delirio Manager',
+    stage:       'Key Vault com segredo crítico ausente',
+    detail:      `${missing.map(s => s.envVar).join(', ')} ausente(s) no Key Vault ${KEYVAULT_NAME}. Impacto: ${missing.map(s => s.impact).join(' | ')}.`,
+    cooldownKey: 'ecosystem-drift:missing:' + missing.map(s => s.envVar).sort().join(','),
+    cooldownMs:  ALERT_COOLDOWN_MS,
+  }).catch(e => logger.error('[ECOSYSTEM-DRIFT] Falha ao enviar alerta (missing)', { error: e.message }));
+}
+
+async function alertDrifted(drifted) {
+  for (const s of drifted) {
+    logger.error(`[ECOSYSTEM-DRIFT] ${s.envVar} foi rotacionado no Key Vault mas o processo atual ainda roda com o valor antigo -- rode safe-restart.sh.`);
+  }
+  await sendAlert({
+    source:      'Delirio Manager',
+    stage:       'Segredo rotacionado no Key Vault, processo não reiniciado',
+    detail:      `${drifted.map(s => s.envVar).join(', ')} tem valor diferente entre o Key Vault ${KEYVAULT_NAME} e a memória do processo atual -- rode safe-restart.sh pra pegar o valor novo.`,
+    cooldownKey: 'ecosystem-drift:rotated:' + drifted.map(s => s.envVar).sort().join(','),
+    cooldownMs:  ALERT_COOLDOWN_MS,
+  }).catch(e => logger.error('[ECOSYSTEM-DRIFT] Falha ao enviar alerta (rotated)', { error: e.message }));
+}
+
+async function alertNotPropagated(notPropagated) {
+  for (const s of notPropagated) {
+    logger.error(`[ECOSYSTEM-DRIFT] ${s.envVar} está correto no Key Vault mas AUSENTE da memória do processo atual -- ${s.impact}. Rode safe-restart.sh.`);
+  }
+  await sendAlert({
+    source:      'Delirio Manager',
+    stage:       'Segredo correto no Key Vault, ausente no processo em execução',
+    detail:      `${notPropagated.map(s => s.envVar).join(', ')} está presente no Key Vault ${KEYVAULT_NAME} mas o processo dt-manager atual não tem esse valor em memória -- mesma classe do incidente de 01/12/2026, por outra via (ecosystem.config.js editado sem passar pelo bootstrap, pm2 resurrect com estado antigo no boot, etc). Impacto: ${notPropagated.map(s => s.impact).join(' | ')}. Rode safe-restart.sh.`,
+    cooldownKey: 'ecosystem-drift:not-propagated:' + notPropagated.map(s => s.envVar).sort().join(','),
+    cooldownMs:  ALERT_COOLDOWN_MS,
+  }).catch(e => logger.error('[ECOSYSTEM-DRIFT] Falha ao enviar alerta (not-propagated)', { error: e.message }));
+}
+
+async function checkOnce() {
   if (!leaderElection.isLeader()) return;
 
-  let content;
-  try {
-    content = fs.readFileSync(ECOSYSTEM_PATH, 'utf8');
-  } catch (e) {
-    // arquivo pode não existir em dev local -- não é o escopo deste monitor
-    logger.error(`[ECOSYSTEM-DRIFT] Não consegui ler ${ECOSYSTEM_PATH}: ${e.message}`);
-    return;
+  const client = getClient();
+  const byStatus = { missing: [], drifted: [], 'not-propagated': [] };
+
+  for (const s of REQUIRED_SECRETS) {
+    const status = await classifySecret(client, s);
+    if (byStatus[status]) byStatus[status].push(s);
   }
 
-  const missing = REQUIRED_VARS.filter(v => !v.pattern.test(content));
-  if (missing.length === 0) return;
-
-  for (const v of missing) {
-    logger.error(`[ECOSYSTEM-DRIFT] ${v.name} ausente em ecosystem.config.js (arquivo em disco) -- processo atual pode ainda estar rodando com a env antiga em memória; próximo restart vai quebrar.`);
-  }
-
-  sendAlert({
-    source:      'Delirio Manager',
-    stage:       'ecosystem.config.js com variável crítica ausente',
-    detail:      `${missing.map(v => v.name).join(', ')} ausente(s) no arquivo em disco (${ECOSYSTEM_PATH}). O processo atual pode continuar funcionando com a env antiga em memória -- isso só vai quebrar no próximo restart/deploy, em silêncio. Impacto: ${missing.map(v => v.impact).join(' | ')}.`,
-    cooldownKey: 'ecosystem-drift:' + missing.map(v => v.name).sort().join(','),
-    cooldownMs:  ALERT_COOLDOWN_MS,
-  }).catch(e => logger.error('[ECOSYSTEM-DRIFT] Falha ao enviar alerta', { error: e.message }));
+  if (byStatus.missing.length > 0) await alertMissing(byStatus.missing);
+  if (byStatus.drifted.length > 0) await alertDrifted(byStatus.drifted);
+  if (byStatus['not-propagated'].length > 0) await alertNotPropagated(byStatus['not-propagated']);
 }
 
 function scheduleNext() {
   if (state.stopped) return;
   state.timer = setTimeout(() => {
-    try { checkOnce(); } catch (e) { logger.error(`[ECOSYSTEM-DRIFT] check erro: ${e.message}`); }
-    scheduleNext();
+    checkOnce()
+      .catch(e => logger.error(`[ECOSYSTEM-DRIFT] check erro: ${e.message}`))
+      .finally(scheduleNext);
   }, POLL_INTERVAL_MS);
   state.timer.unref();
 }
 
 function start() {
   state.stopped = false;
-  try { checkOnce(); } catch (e) { logger.error(`[ECOSYSTEM-DRIFT] check inicial erro: ${e.message}`); }
+  checkOnce().catch(e => logger.error(`[ECOSYSTEM-DRIFT] check inicial erro: ${e.message}`));
   scheduleNext();
 }
 
@@ -91,4 +146,4 @@ function stop() {
   }
 }
 
-module.exports = { start, stop, checkOnce, REQUIRED_VARS, ECOSYSTEM_PATH };
+module.exports = { start, stop, checkOnce, REQUIRED_SECRETS, KEYVAULT_URL };

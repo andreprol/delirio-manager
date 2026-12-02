@@ -5,37 +5,36 @@
 
 set -e
 
-# Guardrail — incidente 2026-09-10: um restart anterior sobrescreveu o ecosystem.config.js
-# sem CLOCK_PROXY_TOKEN/CLOCK_PROXY_URL, derrubando o Módulo RH em silêncio.
-# Aborta ANTES de mexer em qualquer processo se as vars não estiverem no arquivo que será usado.
 ECOSYSTEM_FILE="/opt/dt-manager/ecosystem.config.js"
+ENV_FILE="/opt/dt-manager/.env.production"
+
+# Guardrail de segredos (ADMIN_SECRET, CLOCK_PROXY_TOKEN, CLOCK_PROXY_URL,
+# DATABASE_URL) -- incidente 01/12/2026: edição manual do ecosystem.config.js
+# apagou ADMIN_SECRET, derrubando Acesso Remoto em silêncio por 2 dias. Fix
+# definitivo: os segredos saíram do ecosystem.config.js (agora versionado no
+# git, sem segredo nenhum dentro) e vêm do Azure Key Vault -- fonte única,
+# lida pelas duas VMs do HA, elimina a possibilidade de divergência entre
+# elas. Aborta ANTES de mexer em qualquer processo se o bootstrap falhar.
+echo "[safe-restart] Carregando segredos do Key Vault..."
+bash /opt/dt-manager/infra/load-secrets-from-keyvault.sh
+
+if [ ! -s "$ENV_FILE" ]; then
+  echo "[safe-restart] ABORTADO: $ENV_FILE ausente/vazio após o bootstrap -- não prossigo sem os segredos." >&2
+  exit 1
+fi
+source "$ENV_FILE"
+
+# Guardrail de config estrutural -- incidente 2026-09-10/23-10: exec_mode
+# errado faz PM2 assumir cluster (SQLite single-writer + WebSocket com
+# clients em memória quebram com múltiplos workers, EADDRINUSE crash loop).
+# Isso continua no ecosystem.config.js (versionado, sem segredo) -- não
+# precisa de Key Vault pra isso, é config fixa.
 if [ -f "$ECOSYSTEM_FILE" ]; then
-  # Cada check exige valor NÃO VAZIO entre aspas e exclui linha comentada (//) --
-  # "CHAVE:''" ou "// CHAVE: 'x'" batiam no grep antigo (\s*['"] sem exigir
-  # conteúdo) e passavam como "presente", o mesmo buraco que estes guardrails
-  # existem pra fechar (achado pelo code-reviewer, 01/12/2026).
-  if ! grep -E "^[[:space:]]*CLOCK_PROXY_TOKEN:[[:space:]]*['\"][^'\"]+['\"]" "$ECOSYSTEM_FILE" | grep -qvE "^[[:space:]]*//"; then
-    echo "[safe-restart] ABORTADO: CLOCK_PROXY_TOKEN ausente/vazio/comentado em $ECOSYSTEM_FILE — Módulo RH ficaria fora do ar." >&2
-    echo "[safe-restart] Corrija o ecosystem.config.js antes de reiniciar (ver project_delirio_manager.md)." >&2
-    exit 1
-  fi
-  if ! grep -E "^[[:space:]]*CLOCK_PROXY_URL:[[:space:]]*['\"][^'\"]+['\"]" "$ECOSYSTEM_FILE" | grep -qvE "^[[:space:]]*//"; then
-    echo "[safe-restart] ABORTADO: CLOCK_PROXY_URL ausente/vazio/comentado em $ECOSYSTEM_FILE — Módulo RH ficaria fora do ar." >&2
-    exit 1
-  fi
   if ! grep -qE "exec_mode:\s*['\"]fork['\"]" "$ECOSYSTEM_FILE"; then
-    echo "[safe-restart] ABORTADO: exec_mode:'fork' ausente em $ECOSYSTEM_FILE — PM2 assume cluster quando 'instances' está presente sem exec_mode explícito, e SQLite single-writer + WebSocket com clients em memória quebram com múltiplos workers (EADDRINUSE crash loop, incidente 23/10/2026)." >&2
-    exit 1
-  fi
-  if ! grep -E "^[[:space:]]*ADMIN_SECRET:[[:space:]]*['\"][^'\"]+['\"]" "$ECOSYSTEM_FILE" | grep -qvE "^[[:space:]]*//"; then
-    echo "[safe-restart] ABORTADO: ADMIN_SECRET ausente/vazio/comentado em $ECOSYSTEM_FILE — Acesso Remoto e todo endpoint admin (X-Admin-Secret) ficariam 401 em silêncio pra todas as máquinas (incidente 01/12/2026)." >&2
+    echo "[safe-restart] ABORTADO: exec_mode:'fork' ausente em $ECOSYSTEM_FILE." >&2
     exit 1
   fi
 fi
-
-# NOTA: a lista de vars críticas acima é mantida em paralelo a REQUIRED_VARS em
-# server/services/ecosystemConfigMonitor.js — se adicionar/remover uma var
-# crítica aqui, espelhar lá também (e vice-versa).
 
 echo "[safe-restart] Matando ghost 'pm2 restart dt-manager'..."
 pkill -f 'pm2 restart dt-manager' 2>/dev/null || true
@@ -63,6 +62,14 @@ if [ "$REAL_MODE" != "fork_mode" ]; then
   exit 1
 fi
 echo "[safe-restart] exec_mode confirmado: fork_mode"
+
+echo "[safe-restart] Verificando ADMIN_SECRET chegou no processo..."
+REAL_HAS_SECRET=$(pm2 jlist | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); const p=d.find(x=>x.name==='dt-manager'); console.log(!!(p&&p.pm2_env&&p.pm2_env.env&&p.pm2_env.env.ADMIN_SECRET))")
+if [ "$REAL_HAS_SECRET" != "true" ]; then
+  echo "[safe-restart] ABORTADO: dt-manager subiu sem ADMIN_SECRET no processo real, apesar do bootstrap ter funcionado -- investigar (ecosystem.config.js não está propagando process.env?)." >&2
+  exit 1
+fi
+echo "[safe-restart] ADMIN_SECRET confirmado no processo."
 
 pm2 save
 
