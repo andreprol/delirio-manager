@@ -30,7 +30,10 @@ umask 077
 
 KEYVAULT_NAME="${DT_MANAGER_KEYVAULT:-kv-dt-manager}"
 KEYVAULT_URL="https://${KEYVAULT_NAME}.vault.azure.net"
-SECRETS_JSON="/opt/dt-manager/infra/required-secrets.json"
+# required-secrets.json fica em server/ no repo (nao infra/) -- deploy achata
+# server/ pra /opt/dt-manager/ direto, entao o arquivo cai aqui. Ver nota em
+# server/services/ecosystemConfigMonitor.js pro porque (incidente 02/12/2026).
+SECRETS_JSON="/opt/dt-manager/required-secrets.json"
 ENV_FILE="/opt/dt-manager/.env.production"
 CACHE_FILE="/opt/dt-manager/.env.production.cache"
 CACHE_META="/opt/dt-manager/.env.production.cache.meta"

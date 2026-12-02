@@ -23,7 +23,14 @@
 const logger = require('./logger');
 const { sendAlert } = require('./resendAlert');
 const leaderElection = require('./leaderElection');
-const REQUIRED_SECRETS = require('../../infra/required-secrets.json');
+// Fica em server/ (não infra/) de propósito: dentro da VM, o deploy achata
+// server/ pra /opt/dt-manager/ direto (cp -r dt-deploy/server/. /opt/dt-manager/),
+// então services/ e este arquivo ficam sempre 1 nível abaixo um do outro --
+// tanto no repo quanto em produção. Um path relativo contando níveis a partir
+// de infra/ (irmã de server/ no repo, mas NÃO existente dentro de /opt/dt-manager/
+// como pai comum) quebrava em produção -- incidente real, 02/12/2026: server.js
+// inteiro falhava no boot (MODULE_NOT_FOUND), derrubando as duas VMs.
+const REQUIRED_SECRETS = require('../required-secrets.json');
 
 const POLL_INTERVAL_MS  = 30 * 60 * 1000; // 30 min -- drift é lento, não precisa da cadência do rhHealthMonitor
 const ALERT_COOLDOWN_MS = 60 * 60 * 1000; // 1h entre alertas do mesmo tipo
