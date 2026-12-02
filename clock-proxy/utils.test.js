@@ -1,6 +1,6 @@
 'use strict';
 
-const { formatCpf, buildMasterCache } = require('./utils');
+const { formatCpf, buildMasterCache, pad2, hexaDateStr, monthRangeStrs, pontoFilename, looksLikeValidAfd } = require('./utils');
 
 // ── formatCpf ─────────────────────────────────────────────────────────────────
 
@@ -193,5 +193,100 @@ describe('buildMasterCache', () => {
   it('timestamp presente no retorno', () => {
     const result = buildMasterCache([], []);
     expect(result.timestamp).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+  });
+});
+
+// ── pad2 ──────────────────────────────────────────────────────────────────────
+
+describe('pad2', () => {
+  it('número de 1 dígito → zero à esquerda', () => {
+    expect(pad2(1)).toBe('01');
+  });
+
+  it('número de 2 dígitos → inalterado', () => {
+    expect(pad2(12)).toBe('12');
+  });
+
+  it('zero → "00"', () => {
+    expect(pad2(0)).toBe('00');
+  });
+});
+
+// ── hexaDateStr ───────────────────────────────────────────────────────────────
+
+describe('hexaDateStr', () => {
+  it('formata no padrão DD/MM/AA HH:mm aceito pelo Henry Hexa', () => {
+    expect(hexaDateStr(2026, 6, 1, 0, 0)).toBe('01/06/26 00:00');
+  });
+
+  it('usa só os 2 últimos dígitos do ano', () => {
+    expect(hexaDateStr(2027, 1, 1, 0, 0)).toBe('01/01/27 00:00');
+  });
+
+  it('dia/mês/hora/minuto de 1 dígito recebem zero à esquerda', () => {
+    expect(hexaDateStr(2026, 9, 5, 7, 3)).toBe('05/09/26 07:03');
+  });
+});
+
+// ── monthRangeStrs ────────────────────────────────────────────────────────────
+
+describe('monthRangeStrs', () => {
+  it('mês comum (junho/2026) → início 01/06, fim 01/07', () => {
+    expect(monthRangeStrs(2026, 6)).toEqual({ start: '01/06/26 00:00', end: '01/07/26 00:00' });
+  });
+
+  it('edge case dezembro → fim vira janeiro do ano seguinte', () => {
+    expect(monthRangeStrs(2026, 12)).toEqual({ start: '01/12/26 00:00', end: '01/01/27 00:00' });
+  });
+
+  it('janeiro → fim vira fevereiro do mesmo ano', () => {
+    expect(monthRangeStrs(2026, 1)).toEqual({ start: '01/01/26 00:00', end: '01/02/26 00:00' });
+  });
+});
+
+// ── pontoFilename ─────────────────────────────────────────────────────────────
+
+describe('pontoFilename', () => {
+  it('monta nome no padrão legado Ponto_{Loja}_{DD-MM-AAAA}_{HH-MM-SS}', () => {
+    const now = new Date(2026, 11, 2, 14, 45, 3); // 02/12/2026 14:45:03
+    expect(pontoFilename('Ipanema', now)).toBe('Ponto_Ipanema_02-12-2026_14-45-03.txt');
+  });
+
+  it('sanitiza caracteres inválidos de nome de arquivo no nome da loja', () => {
+    const now = new Date(2026, 11, 2, 14, 45, 3);
+    expect(pontoFilename('Rio/Sul: Norte*?', now)).toBe('Ponto_Rio_Sul_ Norte___02-12-2026_14-45-03.txt');
+  });
+
+  it('loja vazia/undefined → "Desconhecida"', () => {
+    const now = new Date(2026, 11, 2, 14, 45, 3);
+    expect(pontoFilename(undefined, now)).toBe('Ponto_Desconhecida_02-12-2026_14-45-03.txt');
+  });
+
+  it('sem `now` informado, usa a data atual real (smoke test)', () => {
+    const result = pontoFilename('Metro');
+    expect(result).toMatch(/^Ponto_Metro_\d{2}-\d{2}-\d{4}_\d{2}-\d{2}-\d{2}\.txt$/);
+  });
+});
+
+// ── looksLikeValidAfd ─────────────────────────────────────────────────────────
+// Visto ao vivo em 02/12/2026: relógio Metro devolveu um blob de ~100 bytes
+// ("AFUI3ZXY...") pro range de junho/2026 (sem eventos), em vez de um AFD válido.
+
+describe('looksLikeValidAfd', () => {
+  it('AFD real (começa com "0", linha de cabeçalho NSR) → válido', () => {
+    expect(looksLikeValidAfd('0000000011930989399917273')).toBe(true);
+  });
+
+  it('blob ilegível visto ao vivo (começa com letra) → inválido', () => {
+    expect(looksLikeValidAfd('AFUI3ZXYNONTCDAKJGQLU45TGVZNX3JIVUBNWVZCVMYF5OAUPWE2T5PZP7EIA6VHB4CQ')).toBe(false);
+  });
+
+  it('string vazia → inválido', () => {
+    expect(looksLikeValidAfd('')).toBe(false);
+  });
+
+  it('null/undefined → inválido, não lança', () => {
+    expect(looksLikeValidAfd(null)).toBe(false);
+    expect(looksLikeValidAfd(undefined)).toBe(false);
   });
 });

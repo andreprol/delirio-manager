@@ -219,10 +219,173 @@ function AuditLog() {
   )
 }
 
+// Backfill retroativo — atraso desde 06/2026, 6 meses fixos. Se precisar de outro
+// período no futuro, ajustar aqui (não é a automação de acompanhamento diário).
+const AFD_BACKFILL_MONTHS = [
+  { year: 2026, month: 6 },
+  { year: 2026, month: 7 },
+  { year: 2026, month: 8 },
+  { year: 2026, month: 9 },
+  { year: 2026, month: 10 },
+  { year: 2026, month: 11 },
+]
+const MONTH_LABELS = ['', 'Jan', 'Fev', 'Mar', 'Abr', 'Mai', 'Jun', 'Jul', 'Ago', 'Set', 'Out', 'Nov', 'Dez']
+
+const AFD_STATUS_LABEL = {
+  pending: '⏳ Aguardando',
+  running: '🔄 Extraindo…',
+  done:    '✅ Concluído',
+  empty:   '⚠️ Sem dados',
+  failed:  '❌ Falhou',
+}
+
+export function AfdBackfill() {
+  const [job, setJob]         = useState(null)
+  const [loading, setLoading] = useState(true)
+  const [error, setError]     = useState(null)
+  const [starting, setStarting] = useState(false)
+
+  async function pollOnce() {
+    try {
+      const result = await api.rh.getAfdBackfillStatus()
+      if (result && result.status !== 'none') setJob(result)
+      else setJob(null)
+      setError(null)
+    } catch (err) {
+      setError(err.message || 'Erro ao consultar status do backfill.')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    pollOnce()
+    const interval = setInterval(() => {
+      if (job?.status === 'running') pollOnce()
+    }, 4000)
+    return () => clearInterval(interval)
+  }, [job?.status])
+
+  async function handleStart() {
+    setStarting(true)
+    setError(null)
+    try {
+      await api.rh.startAfdBackfill(AFD_BACKFILL_MONTHS)
+      await pollOnce()
+    } catch (err) {
+      setError(err.message || 'Erro ao iniciar backfill.')
+    } finally {
+      setStarting(false)
+    }
+  }
+
+  const items = job?.items || []
+  const doneCount    = items.filter(i => i.status === 'done').length
+  const failedCount  = items.filter(i => i.status === 'failed').length
+  const isRunning    = job?.status === 'running'
+
+  const s = {
+    header: {
+      display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+      marginBottom: '14px', flexWrap: 'wrap', gap: '8px',
+    },
+    title: { fontSize: '14px', fontWeight: 700, color: 'var(--text, #e2e8f0)', margin: 0 },
+    desc: { fontSize: '12px', color: 'var(--text-muted, #94a3b8)', marginTop: '4px' },
+    startBtn: {
+      padding: '6px 16px', background: 'var(--accent, #3b82f6)', color: '#fff',
+      border: 'none', borderRadius: '6px', fontSize: '13px', fontWeight: 600,
+      cursor: isRunning || starting ? 'not-allowed' : 'pointer',
+      opacity: isRunning || starting ? 0.6 : 1,
+    },
+    errorBanner: {
+      background: 'rgba(248,113,113,0.12)', border: '1px solid var(--red, #f87171)',
+      borderRadius: '8px', padding: '10px 14px', marginBottom: '14px',
+      fontSize: '13px', color: 'var(--red, #f87171)',
+    },
+    summary: { fontSize: '13px', color: 'var(--text-muted, #94a3b8)', marginBottom: '12px' },
+    tableWrap: { overflowX: 'auto' },
+    table: { width: '100%', borderCollapse: 'collapse', fontSize: '13px' },
+    th: {
+      textAlign: 'left', padding: '8px 12px', background: 'var(--card-bg, #1e2530)',
+      color: 'var(--text-muted, #94a3b8)', fontWeight: 600, fontSize: '12px',
+      borderBottom: '1px solid var(--border, #2d3748)', whiteSpace: 'nowrap',
+    },
+    td: {
+      padding: '8px 12px', borderBottom: '1px solid var(--border, #2d3748)',
+      color: 'var(--text, #e2e8f0)', verticalAlign: 'middle',
+    },
+    tdMuted: {
+      padding: '8px 12px', borderBottom: '1px solid var(--border, #2d3748)',
+      color: 'var(--text-muted, #94a3b8)', fontSize: '12px', verticalAlign: 'middle',
+    },
+    empty: { padding: '32px', textAlign: 'center', color: 'var(--text-muted, #94a3b8)', fontSize: '14px' },
+  }
+
+  return (
+    <div>
+      <div style={s.header}>
+        <div>
+          <h4 style={s.title}>Extração Retroativa de AFD (Jun–Nov/2026)</h4>
+          <div style={s.desc}>
+            Baixa o espelho de ponto (Eventos do Henry Hexa) de cada loja, mês a mês, e salva em
+            pasta nova pra revisar antes de mover pra Processados.
+          </div>
+        </div>
+        <button style={s.startBtn} onClick={handleStart} disabled={isRunning || starting}>
+          {isRunning ? 'Em andamento…' : starting ? 'Iniciando…' : 'Iniciar extração retroativa'}
+        </button>
+      </div>
+
+      {error && <div style={s.errorBanner}>⚠️ {error}</div>}
+
+      {!loading && job && (
+        <div style={s.summary}>
+          {doneCount}/{items.length} concluído{items.length !== 1 ? 's' : ''}
+          {failedCount > 0 ? ` · ${failedCount} com erro` : ''}
+          {job.startedAt ? ` · iniciado em ${formatDateTime(job.startedAt)}` : ''}
+        </div>
+      )}
+
+      {!loading && !job && (
+        <div style={s.empty}>Nenhuma extração retroativa rodada ainda.</div>
+      )}
+
+      {!loading && items.length > 0 && (
+        <div style={s.tableWrap}>
+          <table style={s.table}>
+            <thead>
+              <tr>
+                <th style={s.th}>Loja</th>
+                <th style={s.th}>Mês</th>
+                <th style={s.th}>Status</th>
+                <th style={s.th}>Detalhe</th>
+              </tr>
+            </thead>
+            <tbody>
+              {items.map((item, i) => (
+                <tr key={`${item.ip}-${item.year}-${item.month}`} style={{ background: i % 2 === 0 ? 'transparent' : 'rgba(255,255,255,0.02)' }}>
+                  <td style={s.td}>{item.store}</td>
+                  <td style={s.td}>{MONTH_LABELS[item.month]}/{item.year}</td>
+                  <td style={s.td}>{AFD_STATUS_LABEL[item.status] ?? item.status}</td>
+                  <td style={s.tdMuted}>
+                    {(item.status === 'failed' || item.status === 'empty') ? item.error : ''}
+                    {(item.status === 'done' || item.status === 'empty') && item.filePath ? item.filePath.split('\\').pop() : ''}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  )
+}
+
 const TABS = [
   { key: 'clocks',     label: 'Status dos Relógios' },
   { key: 'employees',  label: 'Funcionários' },
   { key: 'audit',      label: 'Auditoria LGPD' },
+  { key: 'afd',        label: 'Extração AFD' },
 ]
 
 export function RhModule({ onClose }) {
@@ -328,6 +491,7 @@ export function RhModule({ onClose }) {
           {activeTab === 'clocks'    && <ClockStatusGrid />}
           {activeTab === 'employees' && <EmployeeTable />}
           {activeTab === 'audit'     && <AuditLog />}
+          {activeTab === 'afd'       && <AfdBackfill />}
         </div>
       </div>
     </div>

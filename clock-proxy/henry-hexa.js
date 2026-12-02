@@ -1,5 +1,6 @@
 const { chromium } = require('playwright');
 const http = require('http');
+const path = require('path');
 const { formatCpf } = require('./utils');
 
 // Rótulo do menu de colaboradores varia por firmware: "Colaboradores" (padrão, maioria
@@ -562,6 +563,57 @@ class HenryHexa {
 
       } catch (err) {
         return { success: false, message: err.message, employees: [], clockIp: this.ip };
+      }
+    });
+  }
+
+  // Baixa o espelho de eventos (AFD) de um período via "Eventos > Download de eventos >
+  // Filtro por data/hora". startStr/endStr no formato aceito pelo campo (ex: "01/06/26 00:00").
+  // Salva o arquivo baixado em downloadDir com o nome sugerido pelo próprio relógio
+  // (serial do dispositivo) — quem chama decide se renomeia/move depois.
+  async downloadEventsRange({ startStr, endStr, downloadDir }) {
+    const timestamp = new Date().toISOString();
+
+    return await this.withBrowser(async (page) => {
+      try {
+        await this.login(page);
+
+        await page.getByText(/^Eventos$/).click();
+        await page.waitForSelector('text=Download de eventos', { timeout: 15000 });
+
+        await page.getByText(/^Filtro por data\/hora$/).click();
+        await page.waitForSelector('text=Inicial:', { timeout: 15000 });
+
+        // Tela só tem 2 campos de texto visíveis aqui: Inicial (1º) e Final (2º).
+        const dateInputs = page.locator('input[type="text"], input:not([type])').filter({ hasNot: page.locator('[readonly]') });
+        await dateInputs.nth(0).click({ clickCount: 3 });
+        await dateInputs.nth(0).fill(startStr);
+        await dateInputs.nth(1).click({ clickCount: 3 });
+        await dateInputs.nth(1).fill(endStr);
+
+        const downloadPromise = page.waitForEvent('download', { timeout: 60000 });
+        await page.locator('a:has-text("Baixar Dados"), button:has-text("Baixar Dados")').click();
+        const download = await downloadPromise;
+
+        const savedPath = path.join(downloadDir, download.suggestedFilename());
+        await download.saveAs(savedPath);
+
+        return { success: true, filePath: savedPath, timestamp, clockIp: this.ip };
+      } catch (err) {
+        const visibleText = await page.evaluate(() =>
+          Array.from(document.querySelectorAll('div, span, h4, label, p, td'))
+            .filter(el => el.offsetWidth > 0 && el.offsetHeight > 0 && el.childElementCount === 0)
+            .map(el => el.textContent.trim())
+            .filter(t => t.length > 2)
+            .slice(0, 10)
+            .join(' | ')
+        ).catch(() => 'não foi possível capturar texto');
+        return {
+          success: false,
+          message: `Erro Playwright: ${err.message} — tela: "${visibleText}"`,
+          timestamp,
+          clockIp: this.ip,
+        };
       }
     });
   }

@@ -70,4 +70,51 @@ function buildMasterCache(clockResults, allClockIps) {
   };
 }
 
-module.exports = { formatCpf, buildMasterCache };
+function pad2(n) { return String(n).padStart(2, '0'); }
+
+/**
+ * Formata data/hora no padrão aceito pelos campos Inicial/Final do Henry Hexa
+ * (tela Eventos > Download de eventos > Filtro por data/hora): "DD/MM/AA HH:mm".
+ */
+function hexaDateStr(year, month, day, hour, minute) {
+  return `${pad2(day)}/${pad2(month)}/${String(year).slice(-2)} ${pad2(hour)}:${pad2(minute)}`;
+}
+
+/**
+ * Range [início do mês, início do mês seguinte) no formato hexaDateStr, pra pedir
+ * ao Henry Hexa exatamente um mês de eventos (ex: backfill retroativo por loja/mês).
+ */
+function monthRangeStrs(year, month) {
+  const start = hexaDateStr(year, month, 1, 0, 0);
+  const nextMonth = month === 12 ? 1 : month + 1;
+  const nextYear  = month === 12 ? year + 1 : year;
+  const end = hexaDateStr(nextYear, nextMonth, 1, 0, 0);
+  return { start, end };
+}
+
+/**
+ * Nome de arquivo no padrão legado Ponto_{Loja}_{DD-MM-AAAA}_{HH-MM-SS} — timestamp
+ * é o momento da EXTRAÇÃO (quando o arquivo foi baixado), não o período coberto.
+ * `now` é injetável só pra teste determinístico; em produção usa o momento real.
+ */
+function pontoFilename(storeLabel, now = new Date()) {
+  const safeStore = (storeLabel || 'Desconhecida').replace(/[\\/:*?"<>|]/g, '_');
+  const datePart = `${pad2(now.getDate())}-${pad2(now.getMonth() + 1)}-${now.getFullYear()}`;
+  const timePart = `${pad2(now.getHours())}-${pad2(now.getMinutes())}-${pad2(now.getSeconds())}`;
+  return `Ponto_${safeStore}_${datePart}_${timePart}.txt`;
+}
+
+/**
+ * Um AFD/espelho de eventos válido do Henry Hexa sempre começa com "0" (linha de
+ * cabeçalho NSR). Visto ao vivo (02/12/2026, relógio Metro, período sem eventos):
+ * quando a janela pedida não tem nenhum evento, o relógio às vezes devolve um blob
+ * ilegível (~100 bytes, não começa com dígito) em vez de um AFD válido — por isso o
+ * backfill não pode confiar cegamente em "download terminou com sucesso".
+ */
+function looksLikeValidAfd(content) {
+  return /^0/.test(content || '');
+}
+
+module.exports = {
+  formatCpf, buildMasterCache, pad2, hexaDateStr, monthRangeStrs, pontoFilename, looksLikeValidAfd,
+};

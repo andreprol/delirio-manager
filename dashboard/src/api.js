@@ -172,6 +172,12 @@ export const api = {
       request('GET', '/api/rh/next-ref1'),
     markClockNew: (ip) =>
       request('POST', `/api/rh/clock/${ip}/mark-new`),
+    startAfdBackfill: (months, clockIps, triggeredBy) =>
+      request('POST', '/api/rh/afd/backfill', { months, clockIps, triggeredBy }),
+    pollAfdBackfill: (jobId) =>
+      request('GET', `/api/rh/afd/backfill/${jobId}`),
+    getAfdBackfillStatus: () =>
+      request('GET', '/api/rh/afd/backfill'),
   },
 
   // Watchlist (acesso remoto) — CRUD de palavras-chave monitoradas

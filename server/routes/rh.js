@@ -296,6 +296,60 @@ router.get('/enroll/:jobId', async (req, res) => {
   }
 });
 
+// ── Backfill retroativo de AFD (espelho de ponto) ───────────────────────────
+// POST /api/rh/afd/backfill
+// Body: { months: [{year,month}, ...], clockIps?, triggeredBy? }
+// Dispara extração via Eventos > Download de eventos no proprio Henry Hexa,
+// loja por loja / mes por mes, rodando NO Servidor Skill (clock-proxy).
+// Backfill pontual (atraso desde 06/2026) — nao e o acompanhamento diario.
+router.post('/afd/backfill', async (req, res) => {
+  const { months, clockIps, triggeredBy } = req.body || {};
+
+  if (!Array.isArray(months) || months.length === 0) {
+    return res.status(400).json({ error: 'months (array de {year, month}) obrigatorio' });
+  }
+  if (!CLOCK_PROXY_TOKEN) {
+    return res.status(500).json({ error: 'CLOCK_PROXY_TOKEN nao configurado' });
+  }
+
+  try {
+    const result = await callClockProxy('/rh/afd/backfill', { months, clockIps });
+    return res.status(202).json({ jobId: result.jobId, status: 'running', total: result.total, triggeredBy });
+  } catch (err) {
+    res.status(502).json({
+      error:  'Falha ao conectar com o clock-proxy',
+      detail: err.message,
+      hint:   `Verifique se o Servidor Skill esta acessivel em ${CLOCK_PROXY_URL}`,
+    });
+  }
+});
+
+// GET /api/rh/afd/backfill/:jobId — polling de progresso do backfill
+router.get('/afd/backfill/:jobId', async (req, res) => {
+  if (!CLOCK_PROXY_TOKEN) {
+    return res.status(500).json({ error: 'CLOCK_PROXY_TOKEN nao configurado' });
+  }
+  try {
+    const result = await callClockProxy(`/rh/afd/backfill/${req.params.jobId}`, null, 'GET');
+    res.json(result);
+  } catch (err) {
+    res.status(502).json({ error: 'Falha ao conectar com o clock-proxy', detail: err.message });
+  }
+});
+
+// GET /api/rh/afd/backfill — status do ultimo backfill (sem precisar guardar jobId)
+router.get('/afd/backfill', async (req, res) => {
+  if (!CLOCK_PROXY_TOKEN) {
+    return res.status(500).json({ error: 'CLOCK_PROXY_TOKEN nao configurado' });
+  }
+  try {
+    const result = await callClockProxy('/rh/afd/backfill', null, 'GET');
+    res.json(result);
+  } catch (err) {
+    res.status(502).json({ error: 'Falha ao conectar com o clock-proxy', detail: err.message });
+  }
+});
+
 // GET /api/rh/next-ref1
 // Retorna o próximo Ref1 disponível, considerando todos que já foram utilizados (mesmo removidos).
 router.get('/next-ref1', asyncHandler(async (req, res) => {

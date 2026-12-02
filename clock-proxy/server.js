@@ -22,7 +22,7 @@ if (missingModules.length > 0) {
 }
 
 const { HenryHexa } = require('./henry-hexa');
-const { buildMasterCache } = require('./utils');
+const { buildMasterCache, pad2, monthRangeStrs, pontoFilename, looksLikeValidAfd } = require('./utils');
 const {
   loadFlags,
   isNewClockBypassActive,
@@ -747,6 +747,156 @@ app.put('/rh/employee', async (req, res) => {
     console.error('[/rh/employee]', err.message);
     res.status(500).json({ error: 'Internal server error', detail: err.message });
   }
+});
+
+// ─── BACKFILL RETROATIVO DE AFD (ESPELHO DE PONTO) ───────────────────────────
+// Extração histórica via "Eventos > Download de eventos > Filtro por data/hora"
+// no próprio Henry Hexa. Pensado pra backfill pontual (ex: período em que a
+// leitura ficou atrasada), não é a automação de acompanhamento diário.
+// Arquivo salvo como Ponto_{Loja}_{DD-MM-AAAA}_{HH-MM-SS} (timestamp da EXTRAÇÃO,
+// mesma convenção da automação anterior), dentro de uma subpasta por mês em
+// AFD_BACKFILL_DIR — nunca direto em Processados, pra o André conferir antes.
+const AFD_BACKFILL_DIR = process.env.AFD_BACKFILL_DIR || 'Z:\\AFDs\\Retroativo_2026';
+const AFD_BACKFILL_JOB_FILE = path.join(process.cwd(), 'afd-backfill-job.json');
+
+const _afdBackfillJobs = {};
+let _afdBackfillJobSeq = 0;
+
+function saveAfdBackfillJob(jobId) {
+  try {
+    fs.writeFileSync(AFD_BACKFILL_JOB_FILE, JSON.stringify({ jobId, ..._afdBackfillJobs[jobId] }), 'utf8');
+  } catch (e) {
+    console.warn(`[/rh/afd/backfill] Falha ao persistir progresso: ${e.message}`);
+  }
+}
+
+// Carrega o último job do disco na inicialização — permite consultar progresso
+// mesmo que o dashboard reconecte depois de um restart do clock-proxy.
+try {
+  if (fs.existsSync(AFD_BACKFILL_JOB_FILE)) {
+    const loaded = JSON.parse(fs.readFileSync(AFD_BACKFILL_JOB_FILE, 'utf8'));
+    if (loaded.jobId) {
+      // Um job 'running' persistido não está realmente rodando mais (processo reiniciou).
+      if (loaded.status === 'running') loaded.status = 'interrupted';
+      _afdBackfillJobs[loaded.jobId] = loaded;
+    }
+  }
+} catch (e) {
+  console.warn(`[/rh/afd/backfill] Falha ao carregar progresso do disco: ${e.message}`);
+}
+
+// POST /rh/afd/backfill
+// Body: { clockIps?: string[], months: [{ year, month }, ...] }
+// Retorna 202 + jobId imediatamente. Processa loja por loja (reusa clockQueue +
+// semáforo global de Playwright), mês por mês, sequencialmente dentro de cada loja.
+app.post('/rh/afd/backfill', (req, res) => {
+  const { clockIps, months } = req.body || {};
+
+  if (!Array.isArray(months) || months.length === 0) {
+    return res.status(400).json({ error: 'months (array de {year, month}) obrigatorio' });
+  }
+  const targets = clockIps || CLOCK_IPS;
+  if (clockIps) {
+    const invalid = clockIps.filter(ip => !CLOCK_IPS.includes(ip));
+    if (invalid.length > 0) return res.status(400).json({ error: `IPs nao permitidos: ${invalid.join(', ')}` });
+  }
+  if (targets.length === 0) return res.status(500).json({ error: 'CLOCK_IPS nao configurado' });
+
+  const alreadyRunning = Object.values(_afdBackfillJobs).some(j => j.status === 'running');
+  if (alreadyRunning) return res.status(409).json({ error: 'Já existe um backfill em andamento' });
+
+  const items = [];
+  for (const ip of targets) {
+    for (const { year, month } of months) {
+      items.push({ ip, store: IP_TO_STORE[ip] || ip, year, month, status: 'pending' });
+    }
+  }
+
+  const jobId = `afd-backfill-${Date.now()}-${++_afdBackfillJobSeq}`;
+  _afdBackfillJobs[jobId] = { status: 'running', startedAt: new Date().toISOString(), items };
+  saveAfdBackfillJob(jobId);
+
+  ;(async () => {
+    try {
+      fs.mkdirSync(AFD_BACKFILL_DIR, { recursive: true });
+    } catch (e) {
+      _afdBackfillJobs[jobId].status = 'done';
+      _afdBackfillJobs[jobId].error  = `Nao foi possivel criar pasta de destino: ${e.message}`;
+      saveAfdBackfillJob(jobId);
+      return;
+    }
+
+    for (const ip of targets) {
+      const henry = new HenryHexa(ip, getClockCredentials(ip).user, getClockCredentials(ip).pass);
+      const storeLabel = IP_TO_STORE[ip] || ip;
+
+      for (const { year, month } of months) {
+        const item = _afdBackfillJobs[jobId].items.find(
+          i => i.ip === ip && i.year === year && i.month === month
+        );
+        item.status = 'running';
+        saveAfdBackfillJob(jobId);
+
+        const { start, end } = monthRangeStrs(year, month);
+        const monthDir = path.join(AFD_BACKFILL_DIR, `${year}-${pad2(month)}`);
+        try {
+          fs.mkdirSync(monthDir, { recursive: true });
+          const result = await clockQueue.run(ip, () => withPlaywrightSlot(() =>
+            henry.downloadEventsRange({ startStr: start, endStr: end, downloadDir: monthDir })
+          ));
+
+          if (result.success) {
+            const finalPath = path.join(monthDir, pontoFilename(storeLabel));
+            fs.renameSync(result.filePath, finalPath);
+            item.filePath = finalPath;
+            item.sizeBytes = fs.statSync(finalPath).size;
+
+            // Henry Hexa, quando a janela pedida não tem nenhum evento, às vezes devolve um
+            // blob ilegível (visto ao vivo: ~100 bytes, não começa com dígito) em vez de um
+            // AFD válido (sempre começa com "0" — linha de cabeçalho NSR). Mantém o arquivo
+            // (prova pro André inspecionar) mas sinaliza, não marca como 'done' silencioso.
+            const head = fs.readFileSync(finalPath, { encoding: 'utf8', flag: 'r' }).slice(0, 1);
+            item.status = looksLikeValidAfd(head) ? 'done' : 'empty';
+            if (item.status === 'empty') item.error = 'Relógio devolveu resposta sem dados reconhecíveis pra esse período (pode ser que esse mês não tenha eventos nesse relógio).';
+          } else {
+            item.status = 'failed';
+            item.error = result.message;
+          }
+        } catch (err) {
+          item.status = 'failed';
+          item.error = err.message;
+        }
+        saveAfdBackfillJob(jobId);
+      }
+    }
+
+    _afdBackfillJobs[jobId].status = 'done';
+    _afdBackfillJobs[jobId].finishedAt = new Date().toISOString();
+    saveAfdBackfillJob(jobId);
+    console.log(`[/rh/afd/backfill] job ${jobId} concluido`);
+  })().catch(err => {
+    console.error(`[/rh/afd/backfill job ${jobId}]`, err.message);
+    _afdBackfillJobs[jobId].status = 'done';
+    _afdBackfillJobs[jobId].error  = err.message;
+    saveAfdBackfillJob(jobId);
+  });
+
+  res.status(202).json({ jobId, status: 'running', total: items.length });
+});
+
+// GET /rh/afd/backfill/:jobId — polling de progresso
+app.get('/rh/afd/backfill/:jobId', (req, res) => {
+  const job = _afdBackfillJobs[req.params.jobId];
+  if (!job) return res.status(404).json({ error: 'Job nao encontrado' });
+  res.json({ jobId: req.params.jobId, ...job });
+});
+
+// GET /rh/afd/backfill — status do último job (o dashboard não precisa guardar o jobId)
+app.get('/rh/afd/backfill', (req, res) => {
+  const ids = Object.keys(_afdBackfillJobs);
+  if (ids.length === 0) return res.json({ status: 'none' });
+  const lastId = ids[ids.length - 1];
+  res.json({ jobId: lastId, ..._afdBackfillJobs[lastId] });
 });
 
 // ─── DEPLOY REMOTO ───────────────────────────────────────────────────────────
