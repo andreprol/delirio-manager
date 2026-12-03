@@ -21,7 +21,7 @@ const longTransactionMonitor = require('./services/longTransactionMonitor');
 const leaderElection      = require('./services/leaderElection');
 const machineRekeyWorker  = require('./services/machineRekeyWorker');
 const ecosystemConfigMonitor = require('./services/ecosystemConfigMonitor');
-const { loadAdminSecret } = require('./middleware/adminAuth');
+const { checkRequiredSecretsAtBoot } = require('./services/requiredSecretsCheck');
 
 const PORT = process.env.PORT || 3847;
 
@@ -38,38 +38,19 @@ const liveWss = initLiveRelay();
 // diferente do seu, antes do WebSocketServer certo ter a chance de atender).
 server.on('upgrade', createUpgradeRouter({ wsServer, liveWss }));
 
-// Checagem de boot — pega o cenário do incidente de 2026-09-10 no exato momento
-// em que um deploy/restart apaga a env var, em vez de esperar o próximo tick do monitor.
-if (!process.env.CLOCK_PROXY_TOKEN) {
-  logger.error('CLOCK_PROXY_TOKEN ausente no ambiente — Módulo RH vai falhar em todas as rotas');
-  sendAlert({
-    source:      'Módulo RH',
-    stage:       'Boot sem CLOCK_PROXY_TOKEN',
-    detail:      'Servidor subiu sem CLOCK_PROXY_TOKEN no ambiente — todas as rotas /api/rh/* vão retornar 500. Verifique o ecosystem.config.js da VM.',
-    cooldownKey: 'rh:token-missing', // mesma chave do rhHealthMonitor — evita alerta duplicado
-  }).catch(e => logger.error('[Boot] Falha ao enviar alerta de CLOCK_PROXY_TOKEN ausente', { error: e.message }));
-}
-
-// Nota (achado pelo code-reviewer): esta checagem, igual a de CLOCK_PROXY_TOKEN
-// acima, NÃO é leader-gated -- leaderElection.start() só roda dentro de
+// Checagem de boot — pega o cenário do incidente de 2026-09-10 (env var apagada
+// num deploy/restart) e do incidente de 01/12/2026 (ADMIN_SECRET sumiu do
+// ecosystem.config.js numa edição manual) no exato momento em que o processo
+// sobe, em vez de esperar o próximo tick do monitor ou alguém tentar usar a
+// feature. Fonte única: required-secrets.json — ver services/requiredSecretsCheck.js
+// pro porquê de ser genérico (BLOB_STORAGE_ACCOUNT_KEY ficou sem check de boot
+// até 03/12/2026 justamente por não ter entrado nessa lista na hora certa).
+// NÃO é leader-gated -- leaderElection.start() só roda dentro de
 // server.listen(), ainda não deu tempo de eleger líder neste ponto do boot. Num
 // restart simultâneo das duas VMs do HA com a var ausente, as duas mandam o
 // alerta (nenhuma suprime a outra) -- aceitável: falso positivo duplicado é bem
 // menos grave que o silêncio que esta checagem existe pra evitar.
-//
-// Mesmo padrão acima, pro incidente de 01/12/2026: ecosystem.config.js perdeu
-// ADMIN_SECRET numa edição manual, e um restart seguinte (safe-restart.sh)
-// persistiu o estado quebrado — Acesso Remoto e todo endpoint admin (X-Admin-Secret)
-// voltaram 401 em silêncio pras ~130 máquinas, só notado quando alguém tentou usar.
-if (!loadAdminSecret()) {
-  logger.error('ADMIN_SECRET ausente no ambiente e no config.json — todo endpoint admin (Acesso Remoto, update/publish/broadcast) vai rejeitar com 401');
-  sendAlert({
-    source:      'Delirio Manager',
-    stage:       'Boot sem ADMIN_SECRET',
-    detail:      'Servidor subiu sem ADMIN_SECRET no ambiente nem no config.json — Acesso Remoto e endpoints admin vão retornar 401 pra todas as máquinas. Verifique o ecosystem.config.js da VM.',
-    cooldownKey: 'admin:secret-missing',
-  }).catch(e => logger.error('[Boot] Falha ao enviar alerta de ADMIN_SECRET ausente', { error: e.message }));
-}
+checkRequiredSecretsAtBoot({ logger, sendAlert });
 
 server.listen(PORT, async () => {
   logger.info('Delirio Manager Server iniciado', {
