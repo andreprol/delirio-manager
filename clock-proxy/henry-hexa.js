@@ -50,7 +50,29 @@ class HenryHexa {
     });
   }
 
-  async login(page, attempt = 1) {
+  async login(page, attempt = 1, diag = null) {
+    // Diagnóstico temporário (Tijuca "Requisição inválida" não resolvido pelo fix de timing) —
+    // captura console/erro JS/POST de login pra descobrir causa real. Removido depois de achar.
+    if (!diag) {
+      diag = { console: [], errors: [], requests: [] };
+      page.on('console', (msg) => diag.console.push(`[${msg.type()}] ${msg.text()}`));
+      page.on('pageerror', (err) => diag.errors.push(err.message));
+      page.on('requestfinished', async (req) => {
+        if (req.method() !== 'POST') return;
+        try {
+          const res = await req.response();
+          diag.requests.push({
+            url: req.url(),
+            postData: (req.postData() || '').slice(0, 500),
+            status: res ? res.status() : null,
+            respBody: res ? (await res.text()).slice(0, 300) : null,
+          });
+        } catch (e) {
+          diag.requests.push({ url: req.url(), captureError: e.message });
+        }
+      });
+    }
+
     await page.goto(this.baseUrl, { waitUntil: 'load', timeout: 30000 });
     // Aguarda chave RSA completa (n + e) — só n pode chegar antes de e em links com latência alta (ex: Tailscale)
     await page.waitForFunction(() => {
@@ -58,6 +80,12 @@ class HenryHexa {
       const e = document.querySelector('form[name="rsa"] input[name="e"]');
       return n && n.value.length > 0 && e && e.value.length > 0;
     }, { timeout: 30000 });
+    const rsaKeyInfo = await page.evaluate(() => {
+      const n = document.querySelector('form[name="rsa"] input[name="n"]');
+      const e = document.querySelector('form[name="rsa"] input[name="e"]');
+      return { nLength: n.value.length, eLength: e.value.length };
+    });
+    diag.rsaKeyInfo = rsaKeyInfo;
     // 1200ms (era 300ms) — relógio recém-substituído (ex: Tijuca) demora mais pro JS de
     // crypto RSA inicializar; clique antes disso devolve "Requisição inválida" do próprio relógio.
     await page.waitForTimeout(1200);
@@ -101,7 +129,7 @@ class HenryHexa {
       // ex: "Requisição inválida" visto na Tijuca) antes de desistir e reportar.
       if (attempt === 1) {
         await page.waitForTimeout(1000);
-        return this.login(page, attempt + 1);
+        return this.login(page, attempt + 1, diag);
       }
 
       const visibleText = await page.evaluate(() =>
@@ -112,7 +140,8 @@ class HenryHexa {
           .slice(0, 10)
           .join(' | ')
       ).catch(() => 'não foi possível capturar texto');
-      throw new Error(`Login falhou — "Colaboradores"/"Usuário" não apareceu após 30s (2 tentativas). Tela após Entrar: "${visibleText}"`);
+      const diagText = JSON.stringify(diag).slice(0, 2000);
+      throw new Error(`Login falhou — "Colaboradores"/"Usuário" não apareceu após 30s (2 tentativas). Tela após Entrar: "${visibleText}" — DIAG: ${diagText}`);
     }
   }
 
