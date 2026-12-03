@@ -30,6 +30,17 @@ const ctrlCRemoteClipboardDelayMs = 400
 // clipboardDownloadTimeoutRef.
 const clipboardDownloadTimeoutMs = 30000
 
+// clipboardFileResultTimeoutMs: se 'clipboard-file-result' nunca chegar
+// depois de sendClipboardGetFile (agent desatualizado sem o case, WS caído,
+// relay engolindo a mensagem), sem isto o Ctrl+C+Ctrl+V falha em total
+// silêncio -- nenhum dos 2 branches de handleClipboardFileResult roda (nem
+// o de sucesso, nem o de "path vazio", que também é silencioso por
+// design). Achado 03/12/2026 (André: "não aparece erro, o arquivo
+// simplesmente não vai"). Generoso (3s) pra não disparar em falso numa
+// rede só um pouco mais lenta -- o round-trip normal é bem mais rápido que
+// isso.
+const clipboardFileResultTimeoutMs = 3000
+
 // waitingForMachineTimeoutMs/waitingForMachinePollMs: status
 // 'waiting-for-machine' (reconexão persistente através de reboot, ver
 // pendingAutoReconnectRef abaixo) -- 8min é generoso pro boot completo
@@ -260,6 +271,11 @@ export function LiveSessionWindow() {
   // code-reviewer, mesma classe de bug já corrigida antes pro guard de
   // electronAPI.downloadFile ausente.
   const clipboardDownloadTimeoutRef = useRef(null)
+  // clipboardFileResultTimeoutRef: rede de segurança do round-trip
+  // clipboard-get-file em si (ver clipboardFileResultTimeoutMs acima) --
+  // diferente de clipboardDownloadTimeoutRef, que só cobre o download REAL
+  // depois que já se sabe que HÁ um arquivo.
+  const clipboardFileResultTimeoutRef = useRef(null)
 
   const handleFileTransferStatus = useCallback((msg) => {
     if (msg.type === 'file-transfer-progress' || msg.type === 'file-download-progress') {
@@ -348,6 +364,7 @@ export function LiveSessionWindow() {
   // é baixado) -- achado 🟡 do code-reviewer, antes os extras sumiam sem
   // aviso nenhum.
   const handleClipboardFileResult = useCallback((msg) => {
+    clearTimeout(clipboardFileResultTimeoutRef.current)
     if (msg.message) {
       setFileTransferProgress('error: ' + msg.message)
       return
@@ -791,6 +808,10 @@ export function LiveSessionWindow() {
     setTimeout(() => {
       if (transferringRef.current) return // uma transferência começou nesse meio-tempo -- não empilha
       sendClipboardGetFile()
+      clearTimeout(clipboardFileResultTimeoutRef.current)
+      clipboardFileResultTimeoutRef.current = setTimeout(() => {
+        setFileTransferProgress('error: sem resposta ao copiar (agent desatualizado ou conexão instável) -- copie o arquivo de novo')
+      }, clipboardFileResultTimeoutMs)
     }, ctrlCRemoteClipboardDelayMs)
   }, [sendClipboardGetSequence, sendClipboardGetFile])
 
