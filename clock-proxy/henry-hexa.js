@@ -50,36 +50,7 @@ class HenryHexa {
     });
   }
 
-  async login(page, attempt = 1, diag = null) {
-    // Diagnóstico temporário (Tijuca "Requisição inválida" não resolvido pelo fix de timing) —
-    // captura console/erro JS/POST de login pra descobrir causa real. Removido depois de achar.
-    if (!diag) {
-      diag = { console: [], errors: [], requests: [], allRequests: [] };
-      page.on('console', (msg) => diag.console.push(`[${msg.type()}] ${msg.text()}`));
-      page.on('pageerror', (err) => diag.errors.push(err.message));
-      // Log leve de TODA requisição (qualquer método) — clique em "Entrar" pode nao gerar
-      // POST nenhum (validacao falhando so no client, sem round-trip) -- GET/XHR tambem contam.
-      page.on('request', (req) => {
-        diag.allRequests.push(`${req.method()} ${req.url()}`);
-        if (diag.allRequests.length > 40) diag.allRequests.shift();
-      });
-      page.on('requestfinished', async (req) => {
-        // Achado: login manda GET pra atenas.cgi?opType=7&<blob RSA>, nao POST.
-        if (!req.url().includes('atenas.cgi')) return;
-        try {
-          const res = await req.response();
-          diag.requests.push({
-            url: req.url(),
-            postData: (req.postData() || '').slice(0, 500),
-            status: res ? res.status() : null,
-            respBody: res ? (await res.text()).slice(0, 300) : null,
-          });
-        } catch (e) {
-          diag.requests.push({ url: req.url(), captureError: e.message });
-        }
-      });
-    }
-
+  async login(page, attempt = 1) {
     await page.goto(this.baseUrl, { waitUntil: 'load', timeout: 30000 });
     // Aguarda chave RSA completa (n + e) — só n pode chegar antes de e em links com latência alta (ex: Tailscale)
     await page.waitForFunction(() => {
@@ -87,20 +58,12 @@ class HenryHexa {
       const e = document.querySelector('form[name="rsa"] input[name="e"]');
       return n && n.value.length > 0 && e && e.value.length > 0;
     }, { timeout: 30000 });
-    const rsaKeyInfo = await page.evaluate(() => {
-      const n = document.querySelector('form[name="rsa"] input[name="n"]');
-      const e = document.querySelector('form[name="rsa"] input[name="e"]');
-      return { nLength: n.value.length, eLength: e.value.length };
-    });
-    diag.rsaKeyInfo = rsaKeyInfo;
     // 1200ms (era 300ms) — relógio recém-substituído (ex: Tijuca) demora mais pro JS de
     // crypto RSA inicializar; clique antes disso devolve "Requisição inválida" do próprio relógio.
     await page.waitForTimeout(1200);
     await page.locator('#lblLogin').fill(this.user);
     await page.locator('#lblPass').fill(this.password);
-    diag.allRequests = []; // reseta pra capturar só o que acontece a partir do clique
     await page.locator('a.button.primary', { hasText: 'Entrar' }).click();
-    await page.waitForTimeout(2000); // janela pra qualquer request assincrona do clique aparecer
 
     // Aguarda "Colaboradores"/"Usuário" (sucesso) ou tela de sessão ativa (requer desconexão forçada)
     let loggedIn = false;
@@ -138,7 +101,7 @@ class HenryHexa {
       // ex: "Requisição inválida" visto na Tijuca) antes de desistir e reportar.
       if (attempt === 1) {
         await page.waitForTimeout(1000);
-        return this.login(page, attempt + 1, diag);
+        return this.login(page, attempt + 1);
       }
 
       const visibleText = await page.evaluate(() =>
@@ -149,8 +112,7 @@ class HenryHexa {
           .slice(0, 10)
           .join(' | ')
       ).catch(() => 'não foi possível capturar texto');
-      const diagText = JSON.stringify(diag).slice(0, 2000);
-      throw new Error(`Login falhou — "Colaboradores"/"Usuário" não apareceu após 30s (2 tentativas). Tela após Entrar: "${visibleText}" — DIAG: ${diagText}`);
+      throw new Error(`Login falhou — "Colaboradores"/"Usuário" não apareceu após 30s (2 tentativas). Tela após Entrar: "${visibleText}"`);
     }
   }
 
