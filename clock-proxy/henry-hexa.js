@@ -581,18 +581,19 @@ class HenryHexa {
         await page.getByText(/^Eventos$/).click();
         await page.waitForSelector('text=Download de eventos', { timeout: 15000 });
 
-        await page.getByText(/^Filtro por data\/hora$/).click();
-        await page.waitForSelector('text=Inicial:', { timeout: 15000 });
+        await page.getByRole('link', { name: 'Filtro por data/hora' }).click();
+        await page.locator('#communication').getByText('Filtro por data/hora').click();
+        await page.waitForSelector('text=Inicial: >> visible=true', { timeout: 15000 });
 
         // Tela só tem 2 campos de texto visíveis aqui: Inicial (1º) e Final (2º).
-        const dateInputs = page.locator('input[type="text"], input:not([type])').filter({ hasNot: page.locator('[readonly]') });
+        const dateInputs = page.locator('input[type="text"]:visible, input:not([type]):visible').filter({ hasNot: page.locator('[readonly]') });
         await dateInputs.nth(0).click({ clickCount: 3 });
         await dateInputs.nth(0).fill(startStr);
         await dateInputs.nth(1).click({ clickCount: 3 });
         await dateInputs.nth(1).fill(endStr);
 
         const downloadPromise = page.waitForEvent('download', { timeout: 60000 });
-        await page.locator('a:has-text("Baixar Dados"), button:has-text("Baixar Dados")').click();
+        await page.locator('#communication a:has-text("Baixar Dados"):visible, #communication button:has-text("Baixar Dados"):visible').first().click();
         const download = await downloadPromise;
 
         const savedPath = path.join(downloadDir, download.suggestedFilename());
