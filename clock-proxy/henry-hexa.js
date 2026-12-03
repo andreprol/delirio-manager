@@ -50,7 +50,7 @@ class HenryHexa {
     });
   }
 
-  async login(page) {
+  async login(page, attempt = 1) {
     await page.goto(this.baseUrl, { waitUntil: 'load', timeout: 30000 });
     // Aguarda chave RSA completa (n + e) — só n pode chegar antes de e em links com latência alta (ex: Tailscale)
     await page.waitForFunction(() => {
@@ -58,7 +58,9 @@ class HenryHexa {
       const e = document.querySelector('form[name="rsa"] input[name="e"]');
       return n && n.value.length > 0 && e && e.value.length > 0;
     }, { timeout: 30000 });
-    await page.waitForTimeout(300); // margem extra para o JS de crypto inicializar
+    // 1200ms (era 300ms) — relógio recém-substituído (ex: Tijuca) demora mais pro JS de
+    // crypto RSA inicializar; clique antes disso devolve "Requisição inválida" do próprio relógio.
+    await page.waitForTimeout(1200);
     await page.locator('#lblLogin').fill(this.user);
     await page.locator('#lblPass').fill(this.password);
     await page.locator('a.button.primary', { hasText: 'Entrar' }).click();
@@ -95,7 +97,13 @@ class HenryHexa {
         throw new Error(`Outra conexão está ativa no relógio — não foi possível forçar desconexão (botão não encontrado)`);
       }
 
-      // Falha genérica de login
+      // Falha genérica de login — retry 1x (pode ser a mesma corrida de timing do crypto RSA,
+      // ex: "Requisição inválida" visto na Tijuca) antes de desistir e reportar.
+      if (attempt === 1) {
+        await page.waitForTimeout(1000);
+        return this.login(page, attempt + 1);
+      }
+
       const visibleText = await page.evaluate(() =>
         Array.from(document.querySelectorAll('div, span, h4, label, p, td, input'))
           .filter(el => el.offsetWidth > 0 && el.offsetHeight > 0 && el.childElementCount === 0)
@@ -104,7 +112,7 @@ class HenryHexa {
           .slice(0, 10)
           .join(' | ')
       ).catch(() => 'não foi possível capturar texto');
-      throw new Error(`Login falhou — "Colaboradores"/"Usuário" não apareceu após 30s. Tela após Entrar: "${visibleText}"`);
+      throw new Error(`Login falhou — "Colaboradores"/"Usuário" não apareceu após 30s (2 tentativas). Tela após Entrar: "${visibleText}"`);
     }
   }
 
