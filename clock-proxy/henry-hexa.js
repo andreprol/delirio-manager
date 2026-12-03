@@ -64,7 +64,8 @@ class HenryHexa {
         if (diag.allRequests.length > 40) diag.allRequests.shift();
       });
       page.on('requestfinished', async (req) => {
-        if (req.method() !== 'POST') return;
+        // Achado: login manda GET pra atenas.cgi?opType=7&<blob RSA>, nao POST.
+        if (!req.url().includes('atenas.cgi')) return;
         try {
           const res = await req.response();
           diag.requests.push({
