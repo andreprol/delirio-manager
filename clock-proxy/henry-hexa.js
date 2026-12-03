@@ -54,9 +54,15 @@ class HenryHexa {
     // Diagnóstico temporário (Tijuca "Requisição inválida" não resolvido pelo fix de timing) —
     // captura console/erro JS/POST de login pra descobrir causa real. Removido depois de achar.
     if (!diag) {
-      diag = { console: [], errors: [], requests: [] };
+      diag = { console: [], errors: [], requests: [], allRequests: [] };
       page.on('console', (msg) => diag.console.push(`[${msg.type()}] ${msg.text()}`));
       page.on('pageerror', (err) => diag.errors.push(err.message));
+      // Log leve de TODA requisição (qualquer método) — clique em "Entrar" pode nao gerar
+      // POST nenhum (validacao falhando so no client, sem round-trip) -- GET/XHR tambem contam.
+      page.on('request', (req) => {
+        diag.allRequests.push(`${req.method()} ${req.url()}`);
+        if (diag.allRequests.length > 40) diag.allRequests.shift();
+      });
       page.on('requestfinished', async (req) => {
         if (req.method() !== 'POST') return;
         try {
@@ -91,7 +97,9 @@ class HenryHexa {
     await page.waitForTimeout(1200);
     await page.locator('#lblLogin').fill(this.user);
     await page.locator('#lblPass').fill(this.password);
+    diag.allRequests = []; // reseta pra capturar só o que acontece a partir do clique
     await page.locator('a.button.primary', { hasText: 'Entrar' }).click();
+    await page.waitForTimeout(2000); // janela pra qualquer request assincrona do clique aparecer
 
     // Aguarda "Colaboradores"/"Usuário" (sucesso) ou tela de sessão ativa (requer desconexão forçada)
     let loggedIn = false;
