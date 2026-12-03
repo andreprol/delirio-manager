@@ -13,10 +13,16 @@ Write-Host "Reiniciando via PM2..." -ForegroundColor Cyan
 Set-Location $dst
 
 # Usa PM2 se disponivel, caso contrario cai no node direto
+# Nome real do processo e' "dt-clock-proxy" (minusculo/hifen, igual ecosystem.config.js).
+# "pm2 describe" em vez de "pm2 jlist | ConvertFrom-Json" -- jlist pode trazer JSON com
+# chave duplicada (ex: username/USERNAME do ambiente) e quebrar o parse, fazendo o script
+# achar que nao tem instancia rodando e criar um processo fantasma duplicado (bug real,
+# visto ao vivo em 03/12/2026 -- "DtClockProxy" cluster entrou em crash-loop por EADDRINUSE
+# enquanto "dt-clock-proxy" ja segurava a porta 4321).
 if (Get-Command pm2 -ErrorAction SilentlyContinue) {
-    $running = pm2 jlist 2>$null | ConvertFrom-Json | Where-Object { $_.name -eq "DtClockProxy" }
-    if ($running) {
-        pm2 restart DtClockProxy
+    pm2 describe dt-clock-proxy *> $null
+    if ($LASTEXITCODE -eq 0) {
+        pm2 restart dt-clock-proxy
     } else {
         pm2 start ecosystem.config.js
     }
@@ -33,5 +39,5 @@ $health = Invoke-RestMethod http://localhost:4321/health -ErrorAction SilentlyCo
 if ($health.ok) {
     Write-Host "OK -- servidor rodando na porta 4321" -ForegroundColor Green
 } else {
-    Write-Host "ERRO -- servidor nao respondeu. Ver logs: pm2 logs DtClockProxy" -ForegroundColor Red
+    Write-Host "ERRO -- servidor nao respondeu. Ver logs: pm2 logs dt-clock-proxy" -ForegroundColor Red
 }

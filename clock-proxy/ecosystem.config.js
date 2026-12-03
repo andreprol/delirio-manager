@@ -1,6 +1,6 @@
 module.exports = {
   apps: [{
-    name: 'DtClockProxy',
+    name: 'dt-clock-proxy',
     script: 'server.js',
     cwd: 'C:\\DtClockProxy',
     instances: 1,

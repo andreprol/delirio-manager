@@ -2,7 +2,7 @@
 # Executar no Servidor Skill (192.168.17.252)
 
 $InstallDir = "C:\DtClockProxy"
-$ServiceName = "DtClockProxy"
+$ServiceName = "dt-clock-proxy" # nome real do processo pm2 (minusculo/hifen) -- ver deploy.ps1
 
 Write-Host "=== dt-clock-proxy -- Instalacao via PM2 ===" -ForegroundColor Cyan
 
