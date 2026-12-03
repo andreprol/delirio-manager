@@ -532,7 +532,7 @@ export function LiveSessionWindow() {
     return () => { currentWaitingTokenRef.current = null }
   }, [])
 
-  const { sendInput, sendMouseEvent, sendKeyEvent, sendClipboardPaste, sendFileTransfer, sendFileDownload, sendListRemoteDir, sendBrowseRemoteFolder, abandonBrowseRemoteFolder, sendClipboardGetFile, sendClipboardGetSequence, reconnect } = useLiveSession({
+  const { sendInput, sendMouseEvent, sendMouseWheel, sendKeyEvent, sendClipboardPaste, sendFileTransfer, sendFileDownload, sendListRemoteDir, sendBrowseRemoteFolder, abandonBrowseRemoteFolder, sendClipboardGetFile, sendClipboardGetSequence, reconnect } = useLiveSession({
     serverUrl: session?.serverUrl,
     sessionId: session?.sessionId,
     dashboardToken: session?.dashboardToken,
@@ -801,6 +801,14 @@ export function LiveSessionWindow() {
   // pasteClipboardToRemote (abaixo), só na direção contrária.
   const handleCtrlCFromRemote = useCallback(() => {
     if (transferringRef.current) return
+    // Limpa qualquer mensagem VELHA (de um Ctrl+C anterior ou do botão
+    // manual "Transferir arquivo") antes de começar esta tentativa --
+    // fileTransferProgress nunca era resetado pra null em nenhum outro
+    // lugar do fluxo, então um "Arquivo enviado ✓" de minutos atrás ficava
+    // na tela pra sempre, fácil de confundir com o resultado do Ctrl+C
+    // ATUAL quando este não encontra nenhum arquivo novo (achado
+    // 03/12/2026, André: "aparece que foi enviado, mas não foi").
+    setFileTransferProgress(null)
     // Baseline ANTES do delay -- captura o sequence do clipboard remoto
     // no instante do Ctrl+C, antes do Explorer da loja processar a cópia
     // (ver handleClipboardSequenceResult/handleClipboardFileResult).
@@ -1215,6 +1223,15 @@ export function LiveSessionWindow() {
     if (session?.mode !== 'normal' || status === 'reconnecting') return
     sendMouseEvent('mousemove', e.clientX, e.clientY)
   }
+  // handleWheel: rolagem do mouse/trackpad local vai pro remoto (ver
+  // sendMouseWheel/agent injectMouseWheel) -- preventDefault pra não rolar
+  // o container local (overflow:auto, linha acima) junto, que não tem nada
+  // pra rolar de verdade e só confundiria.
+  function handleWheel(e) {
+    if (session?.mode !== 'normal' || status === 'reconnecting') return
+    e.preventDefault()
+    sendMouseWheel(e.deltaY)
+  }
 
   // Teclas atualmente "pressionadas" do ponto de vista desta janela — toda
   // vez que o foco pode ter se perdido (blur, aba escondida, troca de
@@ -1509,6 +1526,7 @@ export function LiveSessionWindow() {
           onMouseDown={handleMouseDown}
           onMouseUp={handleMouseUp}
           onMouseMove={handleMouseMove}
+          onWheel={handleWheel}
         />
       </div>
     </div>

@@ -16,7 +16,7 @@ const (
 	ServiceName        = "DelirioAgent"
 	ServiceDisplayName = "Delirio Manager Agent"
 	ServiceDescription = "Agente de monitoramento Delirio Tropical. Coleta metricas do sistema e executa comandos remotos autorizados pelo servidor central."
-	Version            = "1.10.6" // revert: CAPTUREBLT (1.10.5) quebrava a captura NORMAL (usuario logado, companion) numa maquina real -- regressao, nao resolveu o problema original (Winlogon continuava preto mesmo com a flag). Voltou pro srcCopy puro
+	Version            = "1.10.7" // minor: mousewheel -- rolagem do operador (mouse/trackpad) encaminhada pro remoto via MOUSEEVENTF_WHEEL, antes só dava pra arrastar a barra manualmente
 )
 
 func main() {

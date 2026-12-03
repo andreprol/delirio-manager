@@ -15,15 +15,16 @@ import (
 // inputMessage é o protocolo de input recebido do dashboard via WS
 // (role=dashboard → servidor → aqui, só em sessão mode=normal — o
 // servidor garante isso, ver liveSessionRelay.routeMessage no plano do
-// server). Tipos: "mousemove", "mousedown", "mouseup", "keydown", "keyup",
-// "lock-local-input", "unlock-local-input", "clipboard-paste",
-// "clipboard-get-file", "clipboard-get-sequence", "file-transfer",
-// "file-download", "list-remote-dir", "browse-remote-folder".
+// server). Tipos: "mousemove", "mousedown", "mouseup", "mousewheel",
+// "keydown", "keyup", "lock-local-input", "unlock-local-input",
+// "clipboard-paste", "clipboard-get-file", "clipboard-get-sequence",
+// "file-transfer", "file-download", "list-remote-dir", "browse-remote-folder".
 type inputMessage struct {
 	Type        string `json:"type"`
 	X           int32  `json:"x,omitempty"`
 	Y           int32  `json:"y,omitempty"`
 	Button      string `json:"button,omitempty"`      // "left" | "right"
+	Delta       int32  `json:"delta,omitempty"`       // mousewheel: quantidade/direção (ver injectMouseWheel)
 	KeyCode     uint16 `json:"keyCode,omitempty"`     // virtual-key code
 	Text        string `json:"text,omitempty"`        // clipboard-paste: texto a colar
 	DownloadURL string `json:"downloadUrl,omitempty"` // file-transfer: SAS de leitura do blob
@@ -57,6 +58,7 @@ const liveSessionNormalMode = "normal"
 var (
 	injectMouseMoveFn      = injectMouseMove
 	injectMouseButtonFn    = injectMouseButton
+	injectMouseWheelFn     = injectMouseWheel
 	injectKeyboardFn       = injectKeyboard
 	injectClipboardPasteFn = injectClipboardPaste
 	getClipboardFilePathFn = getClipboardFilePath
@@ -112,6 +114,8 @@ func dispatchLiveSessionInput(msg inputMessage, sessionID string, w frameWriter)
 		applyMouseButton(sessionID, msg, true)
 	case "mouseup":
 		applyMouseButton(sessionID, msg, false)
+	case "mousewheel":
+		applyMouseWheel(sessionID, msg)
 	case "keydown":
 		applyKeyboardInput(sessionID, msg, true)
 	case "keyup":
@@ -199,6 +203,17 @@ func applyMouseButton(sessionID string, msg inputMessage, down bool) {
 	}
 }
 
+// applyMouseWheel chama injectMouseWheelFn e loga o resultado -- mesmo
+// motivo/padrão de applyMouseMove. Achado 03/12/2026 (André): só dava pra
+// rolar arrastando a barra manualmente, nunca existiu encaminhamento de
+// wheel -- feature ausente desde sempre, não regressão.
+func applyMouseWheel(sessionID string, msg inputMessage) {
+	err := withActiveDesktopIfSessionZero(sessionID, func() error { return injectMouseWheelFn(msg.Delta) })
+	if err != nil {
+		logWarn(fmt.Sprintf("companion: falha ao injetar mousewheel: %v", err))
+	}
+}
+
 // applyKeyboardInput chama injectKeyboardFn e loga o resultado — mesmo
 // motivo de applyMouseMove (keydown quando down=true, keyup quando
 // down=false).
@@ -282,7 +297,16 @@ const (
 	mouseEventFLeftUp    = 0x0004
 	mouseEventFRightDown = 0x0008
 	mouseEventFRightUp   = 0x0010
+	mouseEventFWheel     = 0x0800
 	mouseEventFAbsolute  = 0x8000
+
+	// mouseWheelDeltaMax: teto de magnitude pro Delta recebido do dashboard
+	// (e.deltaY do navegador, sem validação em nenhum ponto do caminho até
+	// aqui) -- mesma cautela de clampInt32 pra x/y em injectMouseMove. 1200
+	// (10x o WHEEL_DELTA padrão do Win32, 120) é generoso pra 1 evento de
+	// wheel/trackpad sem deixar um valor absurdo (bug no dashboard, ou
+	// trackpad com aceleração) virar uma rolagem gigante de uma vez.
+	mouseWheelDeltaMax = 1200
 )
 
 // mouseInput espelha o struct MOUSEINPUT do Win32 — layout tem que bater
@@ -346,6 +370,17 @@ func injectMouseMove(x, y int32) error {
 			DwFlags: mouseEventFMove | mouseEventFAbsolute,
 		},
 	}
+	return sendInputStruct(in)
+}
+
+// injectMouseWheel injeta MOUSEEVENTF_WHEEL com MouseData = delta (clampado
+// em ±mouseWheelDeltaMax) -- WHEEL_DELTA (120) é "1 clique" no padrão
+// Win32, positivo rola pra CIMA (longe do operador), negativo rola pra
+// BAIXO -- dashboard já inverte o sinal de e.deltaY do navegador antes de
+// mandar (ver useLiveSession.js, sendMouseWheel), aqui só repassa.
+func injectMouseWheel(delta int32) error {
+	delta = clampInt32(delta, -mouseWheelDeltaMax, mouseWheelDeltaMax)
+	in := input{Type: inputMouse, Mi: mouseInput{MouseData: uint32(delta), DwFlags: mouseEventFWheel}}
 	return sendInputStruct(in)
 }
 

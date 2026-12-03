@@ -329,6 +329,18 @@ export function useLiveSession({ serverUrl, sessionId, dashboardToken, mode, can
     sendInput({ type, x, y, button })
   }, [canvasRef, sendInput])
 
+  // sendMouseWheel: rolagem do mouse/trackpad local -> mouse_event
+  // MOUSEEVENTF_WHEEL remoto (ver agent/input_windows.go, injectMouseWheel).
+  // Achado 03/12/2026 (André): só dava pra rolar arraste manual na barra --
+  // nunca existiu encaminhamento de wheel, feature ausente desde sempre, não
+  // regressão. deltaY do navegador: positivo = rolar PRA BAIXO (conteúdo
+  // sobe); Win32 WHEEL_DELTA: positivo = rolar PRA CIMA (longe do operador)
+  // -- sinal invertido de propósito (-deltaY) pra bater com a direção real
+  // da rolagem.
+  const sendMouseWheel = useCallback((deltaY) => {
+    sendInput({ type: 'mousewheel', delta: Math.round(-deltaY) })
+  }, [sendInput])
+
   const sendKeyEvent = useCallback((type, keyCode) => {
     sendInput({ type, keyCode })
   }, [sendInput])
@@ -418,5 +430,5 @@ export function useLiveSession({ serverUrl, sessionId, dashboardToken, mode, can
     sendInput({ type: 'clipboard-get-sequence', requestId: clipboardSequenceRequestIdRef.current })
   }, [sendInput])
 
-  return { sendInput, sendMouseEvent, sendKeyEvent, sendClipboardPaste, sendFileTransfer, sendFileDownload, sendListRemoteDir, sendBrowseRemoteFolder, abandonBrowseRemoteFolder, sendClipboardGetFile, sendClipboardGetSequence, reconnect }
+  return { sendInput, sendMouseEvent, sendMouseWheel, sendKeyEvent, sendClipboardPaste, sendFileTransfer, sendFileDownload, sendListRemoteDir, sendBrowseRemoteFolder, abandonBrowseRemoteFolder, sendClipboardGetFile, sendClipboardGetSequence, reconnect }
 }
