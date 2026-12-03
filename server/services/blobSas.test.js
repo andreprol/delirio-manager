@@ -18,6 +18,17 @@ function mockConfig(cfg) {
   fs.readFileSync.mockReturnValue(JSON.stringify(cfg));
 }
 
+// Registra beforeEach/afterEach que colocam BLOB_STORAGE_ACCOUNT_KEY no
+// ambiente (valor presente por padrão -- testes que querem testar a ausência
+// dele fazem `delete process.env.BLOB_STORAGE_ACCOUNT_KEY` dentro do próprio
+// `it`). Fatorado pra não duplicar o mesmo bloco de 7 linhas nos 2 describes
+// irmãos abaixo (cada cópia a mais empurrava a função pro limite do ESLint).
+function useBlobAccountKeyEnv() {
+  const ORIGINAL_ENV = process.env.BLOB_STORAGE_ACCOUNT_KEY;
+  beforeEach(() => { process.env.BLOB_STORAGE_ACCOUNT_KEY = 'key'; });
+  afterEach(() => { process.env.BLOB_STORAGE_ACCOUNT_KEY = ORIGINAL_ENV; });
+}
+
 // Dividido em 2 describes IRMÃOS no nível superior (em vez de 1 describe
 // com todos os `it`s, ou 1 describe aninhando 2 outros — aninhar não ajuda,
 // o ESLint conta o SPAN de linhas da função mais externa inteira) só pra
@@ -26,16 +37,11 @@ function mockConfig(cfg) {
 // accountKey agora vem de process.env.BLOB_STORAGE_ACCOUNT_KEY (Key Vault em
 // produção), não mais de config.json -- ver loadBlobStorageConfig em blobSas.js.
 describe('blobSas.generateFileTransferUrls — validação de entrada', () => {
-  const ORIGINAL_ENV = process.env.BLOB_STORAGE_ACCOUNT_KEY;
+  useBlobAccountKeyEnv();
 
   beforeEach(() => {
     jest.resetModules();
     jest.clearAllMocks();
-    process.env.BLOB_STORAGE_ACCOUNT_KEY = 'key';
-  });
-
-  afterEach(() => {
-    process.env.BLOB_STORAGE_ACCOUNT_KEY = ORIGINAL_ENV;
   });
 
   it('lança erro claro se blobStorage não está configurado (config.json vazio)', () => {
@@ -73,16 +79,11 @@ describe('blobSas.generateFileTransferUrls — validação de entrada', () => {
 });
 
 describe('blobSas.generateFileTransferUrls — geração de URLs e nome do blob', () => {
-  const ORIGINAL_ENV = process.env.BLOB_STORAGE_ACCOUNT_KEY;
+  useBlobAccountKeyEnv();
 
   beforeEach(() => {
     jest.resetModules();
     jest.clearAllMocks();
-    process.env.BLOB_STORAGE_ACCOUNT_KEY = 'key';
-  });
-
-  afterEach(() => {
-    process.env.BLOB_STORAGE_ACCOUNT_KEY = ORIGINAL_ENV;
   });
 
   it('retorna uploadUrl e downloadUrl pro mesmo blob, dentro do limite', () => {
