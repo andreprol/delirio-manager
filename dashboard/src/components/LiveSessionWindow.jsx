@@ -895,6 +895,11 @@ export function LiveSessionWindow() {
         })
         return
       }
+      // Sem arquivo no clipboard local -- vai colar TEXTO (ramo abaixo), que
+      // não mexe em fileTransferProgress. Mesmo achado do handleCtrlCFromRemote
+      // (ver comentário lá): sem este reset, uma mensagem "Arquivo enviado ✓"
+      // de um teste anterior fica na tela achando que é deste Ctrl+V.
+      setFileTransferProgress(null)
       window.electronAPI?.readClipboardText().then((text) => {
         if (!text) return
         sendClipboardPaste(text)
@@ -1226,12 +1231,23 @@ export function LiveSessionWindow() {
   // handleWheel: rolagem do mouse/trackpad local vai pro remoto (ver
   // sendMouseWheel/agent injectMouseWheel) -- preventDefault pra não rolar
   // o container local (overflow:auto, linha acima) junto, que não tem nada
-  // pra rolar de verdade e só confundiria.
-  function handleWheel(e) {
+  // pra rolar de verdade e só confundiria. NÃO pode ser `onWheel` na JSX:
+  // React 17+ registra onWheel/onTouchMove como passive por padrão, então
+  // preventDefault() dentro dele é ignorado em silêncio (warning no
+  // DevTools) -- achado do code-reviewer. Por isso vai via addEventListener
+  // nativo com {passive:false} no useEffect abaixo, não como prop JSX.
+  const handleWheel = useCallback((e) => {
     if (session?.mode !== 'normal' || status === 'reconnecting') return
     e.preventDefault()
     sendMouseWheel(e.deltaY)
-  }
+  }, [session?.mode, status, sendMouseWheel])
+
+  useEffect(() => {
+    const canvas = canvasRef.current
+    if (!canvas) return
+    canvas.addEventListener('wheel', handleWheel, { passive: false })
+    return () => canvas.removeEventListener('wheel', handleWheel)
+  }, [handleWheel])
 
   // Teclas atualmente "pressionadas" do ponto de vista desta janela — toda
   // vez que o foco pode ter se perdido (blur, aba escondida, troca de
@@ -1526,7 +1542,6 @@ export function LiveSessionWindow() {
           onMouseDown={handleMouseDown}
           onMouseUp={handleMouseUp}
           onMouseMove={handleMouseMove}
-          onWheel={handleWheel}
         />
       </div>
     </div>
