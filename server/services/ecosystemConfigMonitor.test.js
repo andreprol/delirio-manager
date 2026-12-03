@@ -30,6 +30,7 @@ describe('ecosystemConfigMonitor', () => {
       'CLOCK-PROXY-TOKEN': 'clock-token-value',
       'CLOCK-PROXY-URL':   'http://192.168.14.1:4321',
       'DATABASE-URL':      'postgresql://fake',
+      'BLOB-STORAGE-ACCOUNT-KEY': 'blob-key-value',
     };
     return values[kvName];
   }
@@ -39,6 +40,7 @@ describe('ecosystemConfigMonitor', () => {
     process.env.CLOCK_PROXY_TOKEN = 'clock-token-value';
     process.env.CLOCK_PROXY_URL   = 'http://192.168.14.1:4321';
     process.env.DATABASE_URL      = 'postgresql://fake';
+    process.env.BLOB_STORAGE_ACCOUNT_KEY = 'blob-key-value';
     getSecretMock.mockImplementation((name) => Promise.resolve({ value: valueFor(name) }));
 
     await monitor.checkOnce();
@@ -60,14 +62,15 @@ describe('ecosystemConfigMonitor', () => {
     }));
   });
 
-  // As 4 vars de CLOCK_PROXY_TOKEN/URL e DATABASE_URL são setadas em
-  // process.env nos 2 testes abaixo pra isolar o cenário em teste (ADMIN_SECRET)
-  // -- sem isso, elas apareceriam como "not-propagated" também (nenhum valor
-  // em memória), disparando um 2º alerta inesperado.
+  // As vars das outras secrets são setadas em process.env nos testes abaixo
+  // pra isolar o cenário em teste (ADMIN_SECRET) -- sem isso, elas apareceriam
+  // como "not-propagated" também (nenhum valor em memória), disparando um
+  // 2º alerta inesperado.
   function setOtherSecretsInMemory() {
     process.env.CLOCK_PROXY_TOKEN = valueFor('CLOCK-PROXY-TOKEN');
     process.env.CLOCK_PROXY_URL   = valueFor('CLOCK-PROXY-URL');
     process.env.DATABASE_URL      = valueFor('DATABASE-URL');
+    process.env.BLOB_STORAGE_ACCOUNT_KEY = valueFor('BLOB-STORAGE-ACCOUNT-KEY');
   }
 
   it('ADMIN_SECRET ausente/vazio no Key Vault -- alerta "missing"', async () => {

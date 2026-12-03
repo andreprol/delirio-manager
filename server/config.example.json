@@ -1,9 +1,9 @@
 {
   "blobStorage": {
     "accountName": "dtmanagerdr",
-    "accountKey": "TROCAR-POR-ACCOUNT-KEY-REAL-AQUI",
     "container": "live-transfer"
   },
+  "_comment_blobStorage": "accountKey NAO vai aqui -- vem de BLOB_STORAGE_ACCOUNT_KEY (env/Key Vault), ver required-secrets.json",
   "alerts": {
     "email": {
       "enabled": false,

@@ -20,6 +20,10 @@ const CONFIG_PATH    = path.join(__dirname, '..', 'config.json');
 const MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024; // 2GB — ver spec, folga sobre instalador tipico
 const SAS_TTL_MS     = 15 * 60 * 1000;         // 15min — mesmo valor aprovado no spec
 
+// accountKey é segredo -- vem do Key Vault via BLOB_STORAGE_ACCOUNT_KEY (ver
+// required-secrets.json + infra/load-secrets-from-keyvault.sh), nunca de
+// config.json em texto puro (mesma classe do incidente ADMIN_SECRET de
+// 01/12/2026). accountName/container não são segredo, ficam no config.json.
 function loadBlobStorageConfig() {
   let cfg;
   try {
@@ -27,10 +31,17 @@ function loadBlobStorageConfig() {
   } catch {
     cfg = {};
   }
-  if (!cfg.blobStorage || !cfg.blobStorage.accountName || !cfg.blobStorage.accountKey) {
-    throw new Error('blobStorage não configurado em config.json (accountName/accountKey)');
+  const accountKey = process.env.BLOB_STORAGE_ACCOUNT_KEY;
+  const accountName = cfg.blobStorage && cfg.blobStorage.accountName;
+  const container   = cfg.blobStorage && cfg.blobStorage.container;
+  if (!accountName || !accountKey || !container) {
+    throw new Error(
+      'blobStorage não configurado -- faltando: ' +
+      [!accountName && 'accountName (config.json)', !accountKey && 'BLOB_STORAGE_ACCOUNT_KEY (env/Key Vault)', !container && 'container (config.json)']
+        .filter(Boolean).join(', ')
+    );
   }
-  return cfg.blobStorage;
+  return { accountName, accountKey, container };
 }
 
 // sanitizeFileName evita path traversal/caracteres invalidos de blob name —

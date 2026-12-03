@@ -42,6 +42,36 @@ Para qualquer feature, fix ou melhoria em projetos com usuários/clientes reais,
 
 Se o usuário pedir para implementar algo em projeto de produção sem ter passado pelo `/qa-before-code`, lembrar e perguntar se quer fazer o gate primeiro.
 
+### Gate vale também pra hotfix/correção de incidente — chega de surpresa (03/12/2026)
+
+André explicitou (03/12/2026, incidente Tijuca + PM2 ghost): o gate acima não é só pra feature
+nova — vale igual pra hotfix, fix rápido e correção durante incidente. "Vou só commitar e já
+deployar" sem passar por checagem ponta a ponta foi exatamente o que gerou processo fantasma em
+produção na mesma noite (ecosystem.config.js com nome divergente do processo PM2 real, nunca
+testado contra o ambiente real antes de assumir pronto).
+
+**"Ponta a ponta" concretamente, não só "testes passaram":**
+1. Rodar o fluxo de verdade contra o ambiente real antes de declarar resolvido — não só editar +
+   commitar + dizer "deploy assim que puder". Se não dá pra rodar daqui (sem rede/acesso), isso é
+   motivo pra ser mais cauteloso no que se afirma, não menos.
+2. Ao mexer em script de deploy/infra (PM2, ecosystem.config.js, nome de serviço, variável de
+   ambiente): conferir que o nome/identificador no config bate com o que está rodando DE VERDADE
+   no ambiente alvo (`pm2 list`, não assumir pelo arquivo) — divergência config vs. realidade foi
+   causa raiz real de um bug nessa mesma sessão.
+3. Feature com dependência externa (storage, credencial, API de terceiro) não vai pra produção com
+   a dependência faltando — ou configura antes, ou a UI/botão correspondente fica desabilitado/
+   oculto até configurar. Não expõe botão que quebra ao clicar.
+4. Antes de dizer "tá resolvido" ou "pode usar", citar explicitamente o que foi verificado de
+   ponta a ponta e o que ficou sem verificar (ex: "testei X, não consegui testar Y por falta de
+   acesso") — nunca declarar sucesso por inferência de que "deveria funcionar".
+
+**Why:** um dia desenvolvendo, três dias consertando bug — padrão recorrente de fricção real citado
+pelo André, não hipótese. Fixes rápidos sem checagem de ponta a ponta viraram a maior fonte de
+retrabalho, não a exceção.
+**How to apply:** antes de fechar qualquer tarefa (nova ou hotfix) em projeto de produção listado
+acima, revisar os 4 pontos. Se algum não foi possível verificar, isso vai explícito pro André antes
+de encerrar, não depois que ele descobre sozinho.
+
 ## Projetos que cobram dinheiro — Pix com QR Code NA TELA (regra do André)
 
 Todo checkout (Uriverse3D, e-book EscondaGoogle, qualquer app novo com pagamento) segue:
