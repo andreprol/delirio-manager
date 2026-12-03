@@ -23,7 +23,15 @@ const SAS_TTL_MS     = 15 * 60 * 1000;         // 15min — mesmo valor aprovado
 // accountKey é segredo -- vem do Key Vault via BLOB_STORAGE_ACCOUNT_KEY (ver
 // required-secrets.json + infra/load-secrets-from-keyvault.sh), nunca de
 // config.json em texto puro (mesma classe do incidente ADMIN_SECRET de
-// 01/12/2026). accountName/container não são segredo, ficam no config.json.
+// 01/12/2026). accountName/container NÃO são segredo -- default fixo aqui
+// (achado ao vivo 03/12/2026: o config.json real de produção nunca teve
+// bloco blobStorage nenhum, nem esses 2 campos; exigir edição manual de
+// config.json na VM pra um valor que não é segredo e praticamente nunca
+// muda só criava mais um jeito de a feature quebrar em silêncio -- config.json
+// vira override opcional, não fonte obrigatória).
+const DEFAULT_ACCOUNT_NAME = 'dtmanagerdr';
+const DEFAULT_CONTAINER    = 'live-transfer';
+
 function loadBlobStorageConfig() {
   let cfg;
   try {
@@ -31,15 +39,11 @@ function loadBlobStorageConfig() {
   } catch {
     cfg = {};
   }
-  const accountKey = process.env.BLOB_STORAGE_ACCOUNT_KEY;
-  const accountName = cfg.blobStorage && cfg.blobStorage.accountName;
-  const container   = cfg.blobStorage && cfg.blobStorage.container;
-  if (!accountName || !accountKey || !container) {
-    throw new Error(
-      'blobStorage não configurado -- faltando: ' +
-      [!accountName && 'accountName (config.json)', !accountKey && 'BLOB_STORAGE_ACCOUNT_KEY (env/Key Vault)', !container && 'container (config.json)']
-        .filter(Boolean).join(', ')
-    );
+  const accountKey  = process.env.BLOB_STORAGE_ACCOUNT_KEY;
+  const accountName = (cfg.blobStorage && cfg.blobStorage.accountName) || DEFAULT_ACCOUNT_NAME;
+  const container   = (cfg.blobStorage && cfg.blobStorage.container)   || DEFAULT_CONTAINER;
+  if (!accountKey) {
+    throw new Error('blobStorage não configurado -- faltando BLOB_STORAGE_ACCOUNT_KEY (env/Key Vault)');
   }
   return { accountName, accountKey, container };
 }

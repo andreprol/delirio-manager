@@ -44,11 +44,17 @@ describe('blobSas.generateFileTransferUrls — validação de entrada', () => {
     jest.clearAllMocks();
   });
 
-  it('lança erro claro se blobStorage não está configurado (config.json vazio)', () => {
+  // config.json sem bloco blobStorage: accountName/container caem no default
+  // fixo (não são segredo) -- só falta de verdade bloqueia (accountKey, via
+  // env/Key Vault). Achado ao vivo 03/12/2026: exigir os 2 em config.json
+  // void a feature inteira ficar quebrada em produção sem ninguém notar, já
+  // que config.json real nunca tinha esse bloco.
+  it('config.json sem bloco blobStorage usa os defaults, não lança (accountKey presente)', () => {
     mockConfig({});
     const { generateFileTransferUrls } = require('./blobSas');
-    expect(() => generateFileTransferUrls({ fileName: 'a.txt', fileSize: 100 }))
-      .toThrow(/blobStorage não configurado/);
+    const result = generateFileTransferUrls({ fileName: 'a.txt', fileSize: 100 });
+    expect(result.uploadUrl).toContain('dtmanagerdr.blob.core.windows.net');
+    expect(result.uploadUrl).toContain('live-transfer');
   });
 
   it('lança erro claro se BLOB_STORAGE_ACCOUNT_KEY não está no ambiente', () => {
