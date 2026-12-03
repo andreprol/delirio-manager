@@ -104,6 +104,51 @@ Write-Host "Publicado: v$($publishResp.version), sha256 $shaPrefix..., $([math]:
 # heartbeat futuro puxa esse binario) mesmo que o broadcast abaixo falhe.
 Write-DecisionLog "publish v$version ok (sha256 $shaPrefix) | razao: deploy automatico padrao do agent, autorizado em CLAUDE.md (elevate, igual dashboard)"
 
+# 4b. Sincroniza version.json + delirio-agent.exe nas 2 VMs do par HA --
+# achado ao vivo 03/12/2026: /api/update/publish grava em disco LOCAL da
+# VM que o load balancer escolheu pra essa requisicao; TODO heartbeat
+# (server/routes/agent.js, readVersionInfo) le version.json local da VM
+# que RECEBEU aquele heartbeat especifico -- maquina cujo heartbeat cai na
+# VM que nao recebeu o publish le a versao VELHA e nao atualiza (sem erro
+# nenhum, nem no agent nem no dashboard). Mesmo bug estrutural que o
+# dashboard tinha (ja corrigido em dashboard/scripts/release.sh), aqui
+# bem mais grave: explica maquinas que ficam presas na versao antiga
+# mesmo apos "sent: N/N" do broadcast. Mesmo padrao Blob+SAS+run-command
+# de deploy/push-agent-to-machines.ps1/dashboard release.sh.
+Write-Host "Sincronizando version.json + delirio-agent.exe nas 2 VMs (HA)..." -ForegroundColor Cyan
+$storageAccount = "dtmanagerdr"
+$blobContainer  = "deploy"
+$exeBlobName    = "agent-$version.exe"
+$versionJson    = @{ version = $version; sha256 = $publishResp.sha256; publishedAt = (Get-Date).ToUniversalTime().ToString("o"); sizeBytes = $publishResp.sizeBytes } | ConvertTo-Json -Compress
+$versionTmpFile = Join-Path $env:TEMP "dt-agent-version-$version.json"
+Set-Content -Path $versionTmpFile -Value $versionJson -NoNewline -Encoding utf8
+$ymlBlobName    = "agent-version-$version.json"
+
+$storageKey = (az storage account keys list --account-name $storageAccount --resource-group rg-dt-manager --query "[0].value" -o tsv)
+$env:AZURE_STORAGE_ACCOUNT = $storageAccount
+$env:AZURE_STORAGE_KEY     = $storageKey
+
+az storage blob upload --container-name $blobContainer --name $exeBlobName --file $exePath --overwrite true -o none
+az storage blob upload --container-name $blobContainer --name $ymlBlobName --file $versionTmpFile --overwrite true -o none
+
+$expiry = (Get-Date).ToUniversalTime().AddHours(1).ToString("yyyy-MM-ddTHH:mmZ")
+$exeSas = az storage blob generate-sas --container-name $blobContainer --name $exeBlobName --permissions r --expiry $expiry --https-only -o tsv
+$ymlSas = az storage blob generate-sas --container-name $blobContainer --name $ymlBlobName --permissions r --expiry $expiry --https-only -o tsv
+$exeUrl = "https://$storageAccount.blob.core.windows.net/$blobContainer/${exeBlobName}?$exeSas"
+$ymlUrl = "https://$storageAccount.blob.core.windows.net/$blobContainer/${ymlBlobName}?$ymlSas"
+
+$syncScript = "mkdir -p /opt/dt-manager/public/downloads && curl -sf '$exeUrl' -o /opt/dt-manager/public/downloads/delirio-agent.exe && curl -sf '$ymlUrl' -o /opt/dt-manager/public/version.json && echo OK_SYNC"
+foreach ($vm in @("vm-dt-manager", "vm-dt-manager-2")) {
+    Write-Host "  -> $vm" -ForegroundColor Cyan
+    $result = az vm run-command invoke --resource-group rg-dt-manager --name $vm --command-id RunShellScript --scripts $syncScript --query "value[0].message" -o tsv
+    if ($result -notmatch "OK_SYNC") { throw "Falha ao sincronizar $vm`: $result" }
+}
+az storage blob delete --container-name $blobContainer --name $exeBlobName -o none
+az storage blob delete --container-name $blobContainer --name $ymlBlobName -o none
+Remove-Item $versionTmpFile -ErrorAction SilentlyContinue
+Write-Host "As 2 VMs sincronizadas" -ForegroundColor Green
+Write-DecisionLog "sync version.json+exe nas 2 VMs (vm-dt-manager, vm-dt-manager-2) via Blob+SAS | razao: /publish so grava 1 VM, heartbeat le a local -- sem isso update fica inconsistente por maquina"
+
 # 5. Dispara update pra todo mundo online
 try {
     Write-Host "Disparando update pras maquinas online..." -ForegroundColor Cyan
