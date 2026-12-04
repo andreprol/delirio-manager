@@ -77,26 +77,85 @@ if (!$found) {
   );
 }`;
 
-// PHP snippet: garante a regra WAN type=block, source=alias, destination=lan.
+// PHP snippet: garante a regra block_range como regra FLOATING + quick,
+// sempre a primeira do grupo floating (que pfSense avalia antes de qualquer
+// grupo por interface, wan incluído).
+//
+// Achado real 04/12/2026: a versão anterior fazia $config['filter']['rule'][]
+// (append no fim) -- regras WAN de NAT port-forward (ex: RDP 3389/3390,
+// type=pass, geradas com 'quick' implícito pelo próprio pfSense) ficavam
+// ANTES da nossa no array, então pf casava o pass da porta encaminhada
+// primeiro e nunca chegava a avaliar nosso block pra esse tráfego -- exatamente
+// o vetor que motivou a feature (brute force contra RDP reportado pelo Zamak).
+// 2 rodadas de code-review pegaram 2 versões erradas do fix:
+// 1ª (buscar índice da 1ª regra com interface==='wan'): ALTO -- regra
+//    floating guarda interface como lista ("wan,lan") ou via campo
+//    'floating', nunca 'wan' sozinho, então uma floating rule quick cobrindo
+//    WAN (gerência/VPN/ICMP) nunca batia no critério e podia continuar antes.
+// 2ª (array_unshift pro índice 0 do array, mas regra continuando
+//    interface='wan' sem floating): CRÍTICO -- pfSense renderiza TODO o
+//    grupo floating antes de QUALQUER grupo por interface, independente de
+//    posição no array ($config['filter']['rule'] só decide ordem relativa
+//    DENTRO de cada grupo). Como a regra não era floating, ela caía no grupo
+//    "wan" e continuava depois de qualquer floating rule pré-existente.
+// 3ª tentativa (array_unshift + floating+quick, implementada abaixo): válida
+// e necessária pro caso geral (garante nosso bloqueio antes de qualquer
+// floating rule OU regra wan/lan comum pré-existente) -- mas TESTADA AO VIVO
+// no EC (04/12/2026, pfctl -s rules real) e confirmada INSUFICIENTE pro caso
+// que motivou a feature: regra pass NAT-associada (RDP 3389/3390) continuou
+// avaliando ANTES do nosso bloqueio mesmo com floating+quick+topo do array.
+// Causa raiz lida direto em /etc/inc/filter.inc (pfSense real, fonte): regras
+// "pass" NAT-associadas (port-forward com "filter rule association") são
+// geradas por filter_nat_rules_generate() -- função SEPARADA que lê direto de
+// $config['nat'], não do array $config['filter']['rule'] -- e essa função
+// roda ANTES de filter_rules_generate() (a que processa nosso array,
+// floating incluso) na montagem do pf.conf final. É uma limitação
+// ARQUITETURAL do pfSense: nenhuma regra em $config['filter']['rule'],
+// floating+quick ou não, consegue ser avaliada antes de uma regra pass
+// NAT-associada. Mexer só nesse array nunca resolve o caso RDP.
+// Mantido mesmo assim porque é estritamente melhor que o append-no-fim
+// original pra QUALQUER tráfego que não bata numa porta com NAT port-forward
+// configurado -- só não cobre o vetor específico do incidente. Resolver o
+// caso NAT exige outra abordagem (editar a regra NAT em si com origem
+// negada, mover o serviço pra trás de VPN, ou pacote dedicado tipo
+// pfBlockerNG que atua numa camada anterior ao NAT) -- decisão de produto,
+// não implementada aqui sem validação do André.
+//
+// Preserva o 'tracker' da regra antiga se já existia (acha antes de
+// remover) -- recriar com tracker novo em toda chamada (bloqueio é operação
+// frequente) quebraria o gráfico de tráfego por regra e o "Diff config" do
+// pfSense passaria a mostrar remoção+criação a cada add/remove de IP, mesmo
+// sendo logicamente a mesma regra.
+//
+// Limitação conhecida (documentada, não resolvida aqui): não existe allowlist
+// pra um pass específico por IP que precise valer mesmo se aquele IP cair no
+// alias block_range -- como a regra é sempre a 1ª avaliada (entre regras
+// não-NAT), qualquer pass nessas condições deixa de valer silenciosamente.
+// Mitigação hoje é só o guard de self-lockout do IP WAN do próprio pfSense
+// (getWanIpOrThrow); não há guard equivalente pra outros IPs de acesso
+// legítimo (ex: terceiros com VPN fixa).
 const PHP_ENSURE_RULE = `
-$ruleFound = false;
 if (!is_array($config['filter']['rule'])) $config['filter']['rule'] = array();
+$oldTracker = null;
 foreach ($config['filter']['rule'] as $r) {
-  if (isset($r['interface']) && $r['interface'] === 'wan' && isset($r['type']) && $r['type'] === 'block'
+  if (isset($r['type']) && $r['type'] === 'block'
       && isset($r['source']['address']) && $r['source']['address'] === '${ALIAS_NAME}') {
-    $ruleFound = true;
+    $oldTracker = $r['tracker'] ?? null;
     break;
   }
 }
-if (!$ruleFound) {
-  $config['filter']['rule'][] = array(
-    'type' => 'block', 'interface' => 'wan', 'ipprotocol' => 'inet',
-    'source' => array('address' => '${ALIAS_NAME}'),
-    'destination' => array('network' => 'lan'),
-    'descr' => 'Delirio Manager - bloqueio de IPs (forca bruta)',
-    'tracker' => (string) time(),
-  );
-}`;
+$config['filter']['rule'] = array_values(array_filter($config['filter']['rule'], function ($r) {
+  return !(isset($r['type']) && $r['type'] === 'block'
+      && isset($r['source']['address']) && $r['source']['address'] === '${ALIAS_NAME}');
+}));
+$myRule = array(
+  'type' => 'block', 'interface' => 'wan', 'floating' => 'yes', 'quick' => 'yes', 'ipprotocol' => 'inet',
+  'source' => array('address' => '${ALIAS_NAME}'),
+  'destination' => array('network' => 'lan'),
+  'descr' => 'Delirio Manager - bloqueio de IPs (forca bruta) - NAO EDITAR VIA GUI, gerenciado pelo Delirio Manager',
+  'tracker' => $oldTracker !== null ? $oldTracker : (string) time(),
+);
+array_unshift($config['filter']['rule'], $myRule);`;
 
 // Aplica um LOTE de IPs numa chamada EXECPHP só -- um único write_config()+
 // filter_configure() pro lote inteiro, em vez de um por IP. Incidente real
