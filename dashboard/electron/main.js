@@ -1,6 +1,6 @@
 'use strict'
 
-const { app, BrowserWindow, ipcMain, shell, dialog, clipboard } = require('electron')
+const { app, BrowserWindow, ipcMain, shell, dialog, clipboard, nativeImage } = require('electron')
 const path = require('path')
 const fs   = require('fs')
 const { spawn, execFile } = require('child_process')
@@ -807,6 +807,29 @@ app.whenReady().then(() => {
     if (!clipboard.has('FileNameW')) return null
     const raw = clipboard.readBuffer('FileNameW').toString('ucs2').replace(/\0+$/, '')
     return raw || null
+  })
+
+  // IPC: caminho INVERSO dos 2 acima — escreve no clipboard LOCAL do
+  // operador (não no remoto) uma imagem recortada da sessão ao vivo (botão
+  // "✂️ Copiar área" em LiveSessionWindow.jsx). O recorte (canvas.toDataURL)
+  // já acontece inteiro no renderer, 100% local — não envolve o companion
+  // Go nem o WS /live, só precisa desta ponte porque clipboard.writeImage só
+  // existe no processo main. Validação explícita (em vez de deixar
+  // nativeImage.createFromDataURL falhar calado com uma imagem vazia):
+  // dataUrl vem de toDataURL() do próprio app, nunca de input externo, mas
+  // nativeImage.createFromDataURL("") devolve uma imagem 0x0 sem lançar
+  // exceção nenhuma -- sem o check, um bug no recorte (ex: w/h zerados)
+  // escreveria "sucesso" no clipboard com uma imagem vazia.
+  ipcMain.handle('clipboard:write-image', (_, dataUrl) => {
+    if (typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) {
+      return { ok: false, error: 'dataUrl invalido' }
+    }
+    const image = nativeImage.createFromDataURL(dataUrl)
+    if (image.isEmpty()) {
+      return { ok: false, error: 'Recorte vazio — nada foi copiado' }
+    }
+    clipboard.writeImage(image)
+    return { ok: true }
   })
 
   // file:read não usa mais allowlist-de-origem (só path que passou pelo

@@ -116,6 +116,24 @@ export function LiveSessionWindow() {
   const [closeError, setCloseError] = useState(null)
   const [recordingError, setRecordingError] = useState(null)
 
+  // "Copiar área" — recorta um pedaço do canvas (já renderizado, sem pedir
+  // nada novo ao companion remoto) e escreve como imagem no clipboard LOCAL
+  // (via electron/main.js clipboard:write-image), pra colar (Ctrl+V) fora
+  // do app. Enquanto areaSelecting=true, handleMouseDown/Move/Up abaixo
+  // desviam pra seleção local em vez de controlar o mouse remoto.
+  const [areaSelecting, setAreaSelecting] = useState(false)
+  const [selectionRect, setSelectionRect] = useState(null) // {x0,y0,x1,y1} em px CSS, relativos ao canvas
+  const [areaCopyFeedback, setAreaCopyFeedback] = useState(null) // null | 'copied' | 'error'
+  const selectionDraggingRef = useRef(false)
+  const areaCopyFeedbackTimeoutRef = useRef(null)
+
+  // Limpa o timeout do feedback ("Área copiada ✓"/"Falha...") se a janela
+  // fechar antes dele disparar sozinho -- achado 🟡 do code-reviewer
+  // (03/12/2026): sem isso, setState rodava num componente já desmontado.
+  useEffect(() => {
+    return () => clearTimeout(areaCopyFeedbackTimeoutRef.current)
+  }, [])
+
   sessionRef.current = session
   recordingSecsRef.current = recordingSecs
 
@@ -1217,17 +1235,109 @@ export function LiveSessionWindow() {
   // clique/mousemove seria mandado de verdade e descartado em silêncio em
   // routeMessage (companionWs null) — sem nenhum feedback.
   function handleMouseDown(e) {
+    if (areaSelecting) {
+      const rect = canvasRef.current.getBoundingClientRect()
+      const x = e.clientX - rect.left
+      const y = e.clientY - rect.top
+      selectionDraggingRef.current = true
+      setSelectionRect({ x0: x, y0: y, x1: x, y1: y })
+      return
+    }
     if (session?.mode !== 'normal' || status === 'reconnecting') return
     sendMouseEvent('mousedown', e.clientX, e.clientY, MOUSE_BUTTON[e.button] || 'left')
   }
   function handleMouseUp(e) {
+    if (areaSelecting) {
+      selectionDraggingRef.current = false
+      finishAreaSelection()
+      return
+    }
     if (session?.mode !== 'normal' || status === 'reconnecting') return
     sendMouseEvent('mouseup', e.clientX, e.clientY, MOUSE_BUTTON[e.button] || 'left')
   }
   function handleMouseMove(e) {
+    if (areaSelecting) {
+      if (!selectionDraggingRef.current) return
+      const rect = canvasRef.current.getBoundingClientRect()
+      setSelectionRect((prev) => prev ? { ...prev, x1: e.clientX - rect.left, y1: e.clientY - rect.top } : prev)
+      return
+    }
     if (session?.mode !== 'normal' || status === 'reconnecting') return
     sendMouseEvent('mousemove', e.clientX, e.clientY)
   }
+
+  // finishAreaSelection: converte o retângulo arrastado (em px CSS,
+  // relativos à caixa exibida do canvas) pra px REAIS do canvas (podem
+  // divergir — o canvas é exibido encolhido via maxWidth/maxHeight), recorta
+  // num canvas temporário e manda pro clipboard local via IPC. Nunca toca no
+  // companion/WS -- 100% local, ver preload.js writeClipboardImage.
+  async function finishAreaSelection() {
+    const canvas = canvasRef.current
+    const rect = selectionRect
+    setAreaSelecting(false)
+    setSelectionRect(null)
+    if (!canvas || !rect) return
+
+    const box = canvas.getBoundingClientRect()
+    const scaleX = canvas.width / box.width
+    const scaleY = canvas.height / box.height
+    const sx = Math.min(rect.x0, rect.x1) * scaleX
+    const sy = Math.min(rect.y0, rect.y1) * scaleY
+    const sw = Math.abs(rect.x1 - rect.x0) * scaleX
+    const sh = Math.abs(rect.y1 - rect.y0) * scaleY
+
+    // Seleção minúscula (clique sem arrastar de verdade) — provavelmente
+    // engano, não uma área intencional.
+    if (sw < 4 || sh < 4) return
+
+    try {
+      const crop = document.createElement('canvas')
+      crop.width = Math.round(sw)
+      crop.height = Math.round(sh)
+      crop.getContext('2d').drawImage(canvas, sx, sy, sw, sh, 0, 0, crop.width, crop.height)
+      const dataUrl = crop.toDataURL('image/png')
+      const result = await window.electronAPI?.writeClipboardImage(dataUrl)
+      if (!result?.ok) throw new Error(result?.error || 'Falha ao escrever no clipboard')
+      setAreaCopyFeedback('copied')
+    } catch (err) {
+      console.error('Falha ao copiar área pro clipboard:', err)
+      setAreaCopyFeedback('error')
+    } finally {
+      clearTimeout(areaCopyFeedbackTimeoutRef.current)
+      areaCopyFeedbackTimeoutRef.current = setTimeout(() => setAreaCopyFeedback(null), 2500)
+    }
+  }
+
+  function toggleAreaSelecting() {
+    setAreaSelecting((prev) => !prev)
+    setSelectionRect(null)
+  }
+
+  // Ref sempre com a versão mais recente de finishAreaSelection -- o
+  // listener de window abaixo é registrado só quando areaSelecting muda,
+  // então sem isso ficaria presa a um closure velho de selectionRect.
+  const finishAreaSelectionRef = useRef(finishAreaSelection)
+  finishAreaSelectionRef.current = finishAreaSelection
+
+  // Achado 🟡 do code-reviewer (03/12/2026): o canvas fica encolhido dentro
+  // de um container com overflow:auto -- se o operador soltar o botão do
+  // mouse FORA do canvas durante o arrasto (bem provável), o onMouseUp do
+  // canvas nunca dispara e a seleção fica travada num arrasto "fantasma"
+  // sem recuperação (só cancelando no botão). Ouvir mouseup no window
+  // também cobre esse caso; chamar finishAreaSelection() duas vezes
+  // (canvas + window, quando o solta dentro do canvas) é seguro -- a 2ª
+  // chamada vê selectionRect já null e não faz nada.
+  useEffect(() => {
+    if (!areaSelecting) return
+    const onWindowMouseUp = () => {
+      if (!selectionDraggingRef.current) return
+      selectionDraggingRef.current = false
+      finishAreaSelectionRef.current()
+    }
+    window.addEventListener('mouseup', onWindowMouseUp)
+    return () => window.removeEventListener('mouseup', onWindowMouseUp)
+  }, [areaSelecting])
+
   // handleWheel: rolagem do mouse/trackpad local vai pro remoto (ver
   // sendMouseWheel/agent injectMouseWheel) -- preventDefault pra não rolar
   // o container local (overflow:auto, linha acima) junto, que não tem nada
@@ -1465,6 +1575,16 @@ export function LiveSessionWindow() {
         <button className={`btn ${recording ? 'btn-danger' : 'btn-secondary'}`} onClick={toggleRecording} disabled={ending}>
           {recording ? '⏹ Parar gravação' : '⏺ Gravar'}
         </button>
+        <button
+          className={`btn ${areaSelecting ? 'btn-danger' : 'btn-secondary'}`}
+          onClick={toggleAreaSelecting}
+          disabled={ending}
+          title="Arraste sobre a tela pra selecionar uma área e copiar pro clipboard do SEU computador (Ctrl+V fora do app)"
+        >
+          {areaSelecting ? '✕ Cancelar seleção' : '✂️ Copiar área'}
+        </button>
+        {areaCopyFeedback === 'copied' && <span style={{ color: '#22c55e' }}>Área copiada ✓</span>}
+        {areaCopyFeedback === 'error' && <span style={{ color: '#ef4444' }}>Falha ao copiar área</span>}
         {session?.mode === 'normal' && (
           <div className="file-transfer-controls" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             <button
@@ -1535,14 +1655,31 @@ export function LiveSessionWindow() {
         />
       )}
       <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', overflow: 'auto' }}>
-        <canvas
-          data-testid="live-canvas"
-          ref={canvasRef}
-          style={{ maxWidth: '100%', maxHeight: '100%', cursor: 'default' }}
-          onMouseDown={handleMouseDown}
-          onMouseUp={handleMouseUp}
-          onMouseMove={handleMouseMove}
-        />
+        <div style={{ position: 'relative', display: 'inline-block' }}>
+          <canvas
+            data-testid="live-canvas"
+            ref={canvasRef}
+            style={{ maxWidth: '100%', maxHeight: '100%', display: 'block', cursor: areaSelecting ? 'crosshair' : 'default' }}
+            onMouseDown={handleMouseDown}
+            onMouseUp={handleMouseUp}
+            onMouseMove={handleMouseMove}
+          />
+          {areaSelecting && selectionRect && (
+            <div
+              data-testid="area-selection-rect"
+              style={{
+                position: 'absolute',
+                left:   Math.min(selectionRect.x0, selectionRect.x1),
+                top:    Math.min(selectionRect.y0, selectionRect.y1),
+                width:  Math.abs(selectionRect.x1 - selectionRect.x0),
+                height: Math.abs(selectionRect.y1 - selectionRect.y0),
+                border: '1px dashed #3b82f6',
+                background: 'rgba(59,130,246,0.15)',
+                pointerEvents: 'none',
+              }}
+            />
+          )}
+        </div>
       </div>
     </div>
   )

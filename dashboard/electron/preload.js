@@ -105,6 +105,13 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // Caminho de um arquivo copiado (Ctrl+C no Explorer) — 3ª via de
   // transferência de arquivo (Ctrl+V), mesmo componente.
   readClipboardFilePath: () => ipcRenderer.invoke('clipboard:read-file-path'),
+  // Caminho INVERSO do readClipboardText acima: operador seleciona uma área
+  // da tela REMOTA (já renderizada no canvas local, sem round-trip de rede
+  // nenhum) e essa área vira imagem no clipboard LOCAL, pra colar (Ctrl+V)
+  // fora do app — ex. no chat do Claude Code. `dataUrl` é o recorte já
+  // pronto (canvas.toDataURL('image/png')), ver handleCopyAreaMouseUp em
+  // LiveSessionWindow.jsx.
+  writeClipboardImage: (dataUrl) => ipcRenderer.invoke('clipboard:write-image', dataUrl),
 
   // Transferência de arquivo (operador → máquina remota) — leitura do
   // conteúdo (arquivo escolhido no navegador dual-pane, arrastado, ou

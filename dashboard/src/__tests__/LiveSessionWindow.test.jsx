@@ -106,6 +106,9 @@ beforeEach(() => {
       return () => {}
     }),
     writeFileToClipboard: vi.fn().mockResolvedValue(true),
+    // Clipboard LOCAL de imagem -- botão "✂️ Copiar área" (ver
+    // finishAreaSelection em LiveSessionWindow.jsx).
+    writeClipboardImage: vi.fn().mockResolvedValue({ ok: true }),
   }
 })
 
@@ -319,6 +322,117 @@ describe('LiveSessionWindow', () => {
     fireEvent.keyDown(window, { key: 'a', keyCode: 65 })
     expect(sendMouseEventMock).not.toHaveBeenCalled()
     expect(sendKeyEventMock).not.toHaveBeenCalled()
+  })
+
+  // "✂️ Copiar área" — recorte local do canvas pro clipboard LOCAL (ver
+  // finishAreaSelection em LiveSessionWindow.jsx), sem round-trip de rede.
+  describe('botão "Copiar área" (clipboard local)', () => {
+    function mockCanvasForCrop() {
+      // getBoundingClientRect: caixa exibida (CSS) do canvas -- usada tanto
+      // pra achar a posição do clique relativa ao canvas quanto pro fator de
+      // escala contra canvas.width/height (pixels REAIS).
+      vi.spyOn(HTMLCanvasElement.prototype, 'getBoundingClientRect').mockReturnValue({
+        left: 0, top: 0, width: 200, height: 100, right: 200, bottom: 100, x: 0, y: 0, toJSON: () => {},
+      })
+      vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage: vi.fn() })
+      vi.spyOn(HTMLCanvasElement.prototype, 'toDataURL').mockReturnValue('data:image/png;base64,FAKE')
+    }
+
+    afterEach(() => {
+      vi.restoreAllMocks()
+    })
+
+    it('clicar no botão entra em modo seleção e troca o rótulo', () => {
+      render(<LiveSessionWindow />)
+      fireLiveSessionInit({ sessionId: 's1', machineId: 'm1', mode: 'normal', dashboardToken: 'tok', serverUrl: 'https://s.example.com' })
+
+      fireEvent.click(screen.getByRole('button', { name: /copiar área/i }))
+      expect(screen.getByRole('button', { name: /cancelar seleção/i })).toBeInTheDocument()
+    })
+
+    it('clicar de novo no botão (modo cancelar) sai da seleção sem recortar nada', () => {
+      render(<LiveSessionWindow />)
+      fireLiveSessionInit({ sessionId: 's1', machineId: 'm1', mode: 'normal', dashboardToken: 'tok', serverUrl: 'https://s.example.com' })
+
+      fireEvent.click(screen.getByRole('button', { name: /copiar área/i }))
+      fireEvent.click(screen.getByRole('button', { name: /cancelar seleção/i }))
+
+      expect(screen.getByRole('button', { name: /copiar área/i })).toBeInTheDocument()
+      expect(window.electronAPI.writeClipboardImage).not.toHaveBeenCalled()
+    })
+
+    it('arrastar uma área no canvas em modo seleção recorta e escreve no clipboard local -- NÃO encaminha pro remoto', () => {
+      mockCanvasForCrop()
+      render(<LiveSessionWindow />)
+      fireLiveSessionInit({ sessionId: 's1', machineId: 'm1', mode: 'normal', dashboardToken: 'tok', serverUrl: 'https://s.example.com' })
+
+      fireEvent.click(screen.getByRole('button', { name: /copiar área/i }))
+      const canvas = screen.getByTestId('live-canvas')
+      fireEvent.mouseDown(canvas, { clientX: 10, clientY: 10, button: 0 })
+      fireEvent.mouseMove(canvas, { clientX: 60, clientY: 40 })
+      fireEvent.mouseUp(canvas, { clientX: 60, clientY: 40, button: 0 })
+
+      expect(sendMouseEventMock).not.toHaveBeenCalled()
+      return vi.waitFor(() => {
+        expect(window.electronAPI.writeClipboardImage).toHaveBeenCalledWith('data:image/png;base64,FAKE')
+        expect(screen.getByText('Área copiada ✓')).toBeInTheDocument()
+      })
+    })
+
+    it('sai do modo seleção depois de completar o recorte (botão volta a "Copiar área")', async () => {
+      mockCanvasForCrop()
+      render(<LiveSessionWindow />)
+      fireLiveSessionInit({ sessionId: 's1', machineId: 'm1', mode: 'normal', dashboardToken: 'tok', serverUrl: 'https://s.example.com' })
+
+      fireEvent.click(screen.getByRole('button', { name: /copiar área/i }))
+      const canvas = screen.getByTestId('live-canvas')
+      fireEvent.mouseDown(canvas, { clientX: 10, clientY: 10, button: 0 })
+      fireEvent.mouseMove(canvas, { clientX: 60, clientY: 40 })
+      fireEvent.mouseUp(canvas, { clientX: 60, clientY: 40, button: 0 })
+
+      await vi.waitFor(() => expect(screen.getByRole('button', { name: /copiar área/i })).toBeInTheDocument())
+    })
+
+    it('arrasto minúsculo (clique sem arrastar de verdade, <4px) não copia nada', async () => {
+      mockCanvasForCrop()
+      render(<LiveSessionWindow />)
+      fireLiveSessionInit({ sessionId: 's1', machineId: 'm1', mode: 'normal', dashboardToken: 'tok', serverUrl: 'https://s.example.com' })
+
+      fireEvent.click(screen.getByRole('button', { name: /copiar área/i }))
+      const canvas = screen.getByTestId('live-canvas')
+      fireEvent.mouseDown(canvas, { clientX: 10, clientY: 10, button: 0 })
+      fireEvent.mouseUp(canvas, { clientX: 11, clientY: 11, button: 0 })
+
+      await Promise.resolve()
+      expect(window.electronAPI.writeClipboardImage).not.toHaveBeenCalled()
+    })
+
+    it('falha do IPC (writeClipboardImage resolve ok:false) mostra "Falha ao copiar área"', async () => {
+      mockCanvasForCrop()
+      window.electronAPI.writeClipboardImage = vi.fn().mockResolvedValue({ ok: false, error: 'clipboard ocupado' })
+      render(<LiveSessionWindow />)
+      fireLiveSessionInit({ sessionId: 's1', machineId: 'm1', mode: 'normal', dashboardToken: 'tok', serverUrl: 'https://s.example.com' })
+
+      fireEvent.click(screen.getByRole('button', { name: /copiar área/i }))
+      const canvas = screen.getByTestId('live-canvas')
+      fireEvent.mouseDown(canvas, { clientX: 10, clientY: 10, button: 0 })
+      fireEvent.mouseMove(canvas, { clientX: 60, clientY: 40 })
+      fireEvent.mouseUp(canvas, { clientX: 60, clientY: 40, button: 0 })
+
+      await vi.waitFor(() => expect(screen.getByText('Falha ao copiar área')).toBeInTheDocument())
+    })
+
+    it('mousemove no canvas durante a seleção NÃO encaminha pro remoto (sendMouseEvent)', () => {
+      mockCanvasForCrop()
+      render(<LiveSessionWindow />)
+      fireLiveSessionInit({ sessionId: 's1', machineId: 'm1', mode: 'normal', dashboardToken: 'tok', serverUrl: 'https://s.example.com' })
+
+      fireEvent.click(screen.getByRole('button', { name: /copiar área/i }))
+      const canvas = screen.getByTestId('live-canvas')
+      fireEvent.mouseDown(canvas, { clientX: 10, clientY: 10, button: 0 })
+      fireEvent.mouseMove(canvas, { clientX: 20, clientY: 20 })
+      expect(sendMouseEventMock).not.toHaveBeenCalled()
+    })
   })
 
   // 04/11/2026: tecla Windows era bloqueada de propósito (abria o Menu
