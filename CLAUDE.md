@@ -111,6 +111,18 @@ Checklists completos: `qa-before-code` (Pagamentos) e `deploy-gate` (Verificaç�
 André pediu (26/10/2026): toda alteração em `dashboard/**` termina em release publicado — sem perguntar,
 sem esperar ele pedir. Motivo: já estamos na v1.0.94+ pedindo manual toda vez é insustentável.
 
+🔴 **Regra obrigatória, não importa a sessão nem o pretexto (reforçado 04/12/2026)**: André pegou ao vivo
+uma mudança de UI (`RhModule.jsx`, feature de releitura por loja) commitada e até usada pra mostrar
+screenshot — mas nunca publicada. Ele abriu o app instalado dele e viu a versão velha. Motivo real: a
+mudança tinha sido feita numa parte anterior da MESMA sessão (antes de uma compactação de contexto) e o
+release ficou pra trás — "já passou pelo protocolo de verificação" virou desculpa pra adiar, não condição
+real. **Não existe "depois eu publico"**: qualquer commit tocando `dashboard/src/**` ou `dashboard/electron/**`
+— nesta tarefa, numa tarefa anterior da mesma sessão, ou retomada após compactação — fica bloqueando o
+fechamento da tarefa até `npm run release:auto` rodar com sucesso. Antes de qualquer `wrap_up`/resposta
+final que mexeu em `dashboard/**`, checar com `git log -1 -- dashboard/package.json` se a versão já cobre
+o commit mais recente de `dashboard/src/**` — se não cobrir, publicar agora, não perguntar, não esperar o
+André notar sozinho que a build dele está desatualizada.
+
 **Ao terminar qualquer mudança em `dashboard/**` que já passou pelo protocolo de verificação (testes +
 `code-reviewer` + build ok), antes de encerrar a tarefa:**
 
