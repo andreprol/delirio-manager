@@ -33,7 +33,7 @@ const ALERT_OVERRIDES = {
 function loadRequiredSecrets() {
   try {
     return JSON.parse(fs.readFileSync(REQUIRED_SECRETS_PATH, 'utf8'));
-  } catch (e) {
+  } catch {
     return [];
   }
 }
