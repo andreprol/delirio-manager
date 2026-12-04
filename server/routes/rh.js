@@ -377,16 +377,20 @@ router.get('/afd/backfill', async (req, res) => {
 
 // ── Acompanhamento diário de AFD (02:00) ────────────────────────────────────
 // POST /api/rh/afd/daily/run
-// Body: { date?: 'AAAA-MM-DD' } — dispara manualmente a leitura de um dia
-// específico (default: ontem). O clock-proxy roda o cron diário sozinho às
-// 02:00 — este endpoint é pro disparo manual (ex: dias que ficaram pra trás).
+// Body: { date?: 'AAAA-MM-DD', ips?: string[] } — dispara manualmente a
+// leitura de um dia específico (default: ontem), opcionalmente só pros IPs
+// listados em `ips` (ex: forçar de novo só a loja que faltou). O clock-proxy
+// roda o cron diário sozinho às 02:00 — este endpoint é pro disparo manual.
 router.post('/afd/daily/run', async (req, res) => {
-  const { date } = req.body || {};
+  const { date, ips } = req.body || {};
+  if (ips !== undefined && (!Array.isArray(ips) || ips.some(ip => typeof ip !== 'string'))) {
+    return res.status(400).json({ error: 'ips, se enviado, precisa ser uma lista de strings' });
+  }
   if (!CLOCK_PROXY_TOKEN) {
     return res.status(500).json({ error: 'CLOCK_PROXY_TOKEN nao configurado' });
   }
   try {
-    const { _statusCode, ...result } = await callClockProxy('/rh/afd/daily/run', { date });
+    const { _statusCode, ...result } = await callClockProxy('/rh/afd/daily/run', { date, ips });
     res.status(202).json(result);
   } catch (err) {
     if (err.statusCode && err.statusCode < 500) {

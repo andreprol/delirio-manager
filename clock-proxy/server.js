@@ -957,16 +957,33 @@ function writeAfdDailyLog(dateKey, log) {
   fs.renameSync(tmpPath, finalPath);
 }
 
+// null se não existe log pra esse dia ainda (ou se o arquivo estiver
+// corrompido) — usado só pra reaproveitar os itens de lojas que NÃO fazem
+// parte de um re-disparo filtrado (ver onlyIps em runAfdDailyJob).
+function readAfdDailyLogSafe(dateKey) {
+  try {
+    return JSON.parse(fs.readFileSync(afdDailyLogPath(dateKey), 'utf8'));
+  } catch (e) {
+    return null;
+  }
+}
+
 // targetDate: Date do dia cujas leituras serão baixadas — NÃO o dia em que a
 // automação roda (às 02:00 do dia D ela baixa o dia D-1). Usado pelo cron e
 // pelo disparo manual (ex: dias específicos que ficaram pra trás).
-async function runAfdDailyJob(targetDate) {
+//
+// onlyIps: lista de IPs pra rodar SÓ essas lojas (ex: André forçando de novo
+// só a loja que falhou), em vez do dia inteiro. As lojas de fora de onlyIps
+// não são tocadas -- o item delas no log é reaproveitado do log anterior
+// desse dia (se existir), nunca sobrescrito com um "não rodou" genérico.
+async function runAfdDailyJob(targetDate, { onlyIps } = {}) {
   const dateKey = formatDateKey(targetDate);
   if (_afdDailyRunningDate) {
     throw new Error(`Já existe uma leitura diária em andamento (${_afdDailyRunningDate})`);
   }
   _afdDailyRunningDate = dateKey;
 
+  const previousLog = onlyIps ? readAfdDailyLogSafe(dateKey) : null;
   const log = { date: dateKey, startedAt: new Date().toISOString(), finishedAt: null, items: [] };
   writeAfdDailyLog(dateKey, log); // log parcial já visível enquanto roda
 
@@ -990,8 +1007,19 @@ async function runAfdDailyJob(targetDate) {
     for (const ip of Object.keys(IP_TO_STORE)) {
       const storeLabel = IP_TO_STORE[ip];
 
+      // Exclusão permanente tem prioridade sobre o filtro de onlyIps (achado
+      // 🟠 do code-reviewer, 03/12/2026): checar isso ANTES, senão um
+      // relógio excluído sem log anterior virava "not_run" em vez de
+      // "skipped" -- entrava no banner de "faltou leitura" à toa.
       if (AFD_DAILY_EXCLUDED_IPS.includes(ip)) {
         log.items.push({ ip, store: storeLabel, status: 'skipped', error: 'Fora da automação diária (relógio inacessível ou excluído manualmente).' });
+        writeAfdDailyLog(dateKey, log);
+        continue;
+      }
+
+      if (onlyIps && !onlyIps.includes(ip)) {
+        const prevItem = previousLog?.items?.find(i => i.ip === ip);
+        log.items.push(prevItem || { ip, store: storeLabel, status: 'not_run', error: 'Não incluído neste disparo (nenhuma leitura anterior registrada pra esse dia).' });
         writeAfdDailyLog(dateKey, log);
         continue;
       }
@@ -1039,11 +1067,24 @@ async function runAfdDailyJob(targetDate) {
 }
 
 // POST /rh/afd/daily/run
-// Body: { date?: 'AAAA-MM-DD' } — dia cujas leituras serão baixadas. Default:
-// ontem (uso normal do cron). Serve também pro disparo manual (ex: dias que
-// ficaram pra trás antes do cron existir).
+// Body: { date?: 'AAAA-MM-DD', ips?: string[] } — dia cujas leituras serão
+// baixadas (default: ontem, uso normal do cron) e, opcionalmente, só os IPs
+// listados em `ips` (ex: André forçando de novo só a loja que faltou, sem
+// re-rodar o dia inteiro). Sem `ips`, roda todas as lojas (comportamento
+// original).
 app.post('/rh/afd/daily/run', (req, res) => {
-  const { date } = req.body || {};
+  const { date, ips } = req.body || {};
+  let onlyIps;
+  if (ips !== undefined) {
+    if (!Array.isArray(ips) || ips.length === 0) {
+      return res.status(400).json({ error: 'ips, se enviado, precisa ser uma lista não vazia' });
+    }
+    const unknown = ips.filter(ip => !Object.prototype.hasOwnProperty.call(IP_TO_STORE, ip));
+    if (unknown.length > 0) {
+      return res.status(400).json({ error: `ip(s) desconhecido(s): ${unknown.join(', ')}` });
+    }
+    onlyIps = ips;
+  }
   let targetDate;
   if (date) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return res.status(400).json({ error: 'date precisa estar no formato AAAA-MM-DD' });
@@ -1065,8 +1106,8 @@ app.post('/rh/afd/daily/run', (req, res) => {
   }
 
   const dateKey = formatDateKey(targetDate);
-  res.status(202).json({ status: 'running', date: dateKey });
-  runAfdDailyJob(targetDate).catch(err => console.error(`[afd-daily] erro no job de ${dateKey}:`, err.message));
+  res.status(202).json({ status: 'running', date: dateKey, ips: onlyIps || null });
+  runAfdDailyJob(targetDate, { onlyIps }).catch(err => console.error(`[afd-daily] erro no job de ${dateKey}:`, err.message));
 });
 
 // GET /rh/afd/daily/log?date=AAAA-MM-DD — log de um dia específico

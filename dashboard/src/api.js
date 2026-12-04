@@ -180,8 +180,10 @@ export const api = {
       request('GET', '/api/rh/afd/backfill'),
     resetAfdBackfill: () =>
       request('POST', '/api/rh/afd/backfill/reset'),
-    runAfdDaily: (date) =>
-      request('POST', '/api/rh/afd/daily/run', date ? { date } : {}),
+    // ips: lista de IPs pra forçar a releitura só dessas lojas (ex: faltou
+    // uma loja específica) -- sem isso, roda o dia inteiro (todas as lojas).
+    runAfdDaily: (date, ips) =>
+      request('POST', '/api/rh/afd/daily/run', { ...(date ? { date } : {}), ...(ips?.length ? { ips } : {}) }),
     getAfdDailyLog: (date) =>
       request('GET', `/api/rh/afd/daily/log${date ? `?date=${date}` : ''}`),
   },

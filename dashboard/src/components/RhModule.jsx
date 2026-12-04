@@ -238,6 +238,7 @@ const AFD_STATUS_LABEL = {
   empty:   '⚠️ Sem dados',
   failed:  '❌ Falhou',
   skipped: '⏭️ Fora da automação',
+  not_run: '⬜ Não incluído neste disparo',
 }
 
 export function AfdBackfill() {
@@ -424,6 +425,9 @@ export function AfdDailyLog() {
   const [error, setError]         = useState(null)
   const [running, setRunning]     = useState(false)
   const [manualDate, setManualDate] = useState('')
+  // Forçar a releitura de só algumas lojas do dia exibido (ex: faltou 1-2
+  // lojas) -- Set de IPs marcados na tabela, ver toggleStoreSelected.
+  const [selectedIps, setSelectedIps] = useState(() => new Set())
 
   async function fetchDates() {
     try {
@@ -458,6 +462,7 @@ export function AfdDailyLog() {
 
   useEffect(() => {
     if (selectedDate) fetchLog(selectedDate)
+    setSelectedIps(new Set()) // seleção é por dia -- troca de dia, zera
   }, [selectedDate])
 
   // Enquanto a leitura do dia selecionado está rodando (finishedAt ainda
@@ -482,8 +487,36 @@ export function AfdDailyLog() {
     }
   }
 
+  // Força a releitura só das lojas marcadas (checkbox) pro dia atualmente
+  // exibido -- não re-roda o dia inteiro, só completa o que faltou.
+  async function handleRunSelected() {
+    if (selectedIps.size === 0 || !selectedDate) return
+    setRunning(true)
+    setError(null)
+    try {
+      await api.rh.runAfdDaily(selectedDate, [...selectedIps])
+      setSelectedIps(new Set())
+      await fetchLog(selectedDate)
+    } catch (err) {
+      setError(err.message || 'Erro ao disparar leitura das lojas selecionadas.')
+    } finally {
+      setRunning(false)
+    }
+  }
+
+  function toggleStoreSelected(ip) {
+    setSelectedIps((prev) => {
+      const next = new Set(prev)
+      next.has(ip) ? next.delete(ip) : next.add(ip)
+      return next
+    })
+  }
+
   const items = log?.items || []
-  const missing = items.filter(i => i.status === 'failed' || i.status === 'empty')
+  const missing = items.filter(i => i.status === 'failed' || i.status === 'empty' || i.status === 'not_run')
+  function selectMissing() {
+    setSelectedIps(new Set(missing.map(i => i.ip)))
+  }
   const isRunning = log && !log.finishedAt
 
   const s = {
@@ -578,6 +611,29 @@ export function AfdDailyLog() {
       {log && items.length > 0 && missing.length > 0 && (
         <div style={s.missingBanner}>
           ⚠️ Faltou leitura em {missing.length} loja{missing.length !== 1 ? 's' : ''} no dia {log.date}: {missing.map(m => m.store).join(', ')}
+          {' '}
+          <button
+            style={{ ...s.runBtn, padding: '2px 10px', fontSize: '12px', marginLeft: '6px' }}
+            onClick={selectMissing}
+            disabled={running}
+          >
+            Selecionar faltantes
+          </button>
+        </div>
+      )}
+
+      {log && items.length > 0 && selectedIps.size > 0 && (
+        <div style={{ ...s.controls, marginBottom: '10px' }}>
+          <button style={s.runBtn} onClick={handleRunSelected} disabled={running}>
+            {running ? 'Disparando…' : `🔁 Rodar ${selectedIps.size} loja${selectedIps.size !== 1 ? 's' : ''} selecionada${selectedIps.size !== 1 ? 's' : ''}`}
+          </button>
+          <button
+            style={{ ...s.runBtn, background: 'transparent', border: '1px solid var(--border, #2d3748)', color: 'var(--text-muted, #94a3b8)' }}
+            onClick={() => setSelectedIps(new Set())}
+            disabled={running}
+          >
+            Limpar seleção
+          </button>
         </div>
       )}
 
@@ -594,6 +650,7 @@ export function AfdDailyLog() {
           <table style={s.table}>
             <thead>
               <tr>
+                <th style={s.th}></th>
                 <th style={s.th}>Loja</th>
                 <th style={s.th}>Status</th>
                 <th style={s.th}>Detalhe</th>
@@ -602,10 +659,19 @@ export function AfdDailyLog() {
             <tbody>
               {items.map((item, i) => (
                 <tr key={item.ip} style={{ background: i % 2 === 0 ? 'transparent' : 'rgba(255,255,255,0.02)' }}>
+                  <td style={s.td}>
+                    <input
+                      type="checkbox"
+                      aria-label={`Selecionar ${item.store}`}
+                      checked={selectedIps.has(item.ip)}
+                      onChange={() => toggleStoreSelected(item.ip)}
+                      disabled={running || item.status === 'skipped'}
+                    />
+                  </td>
                   <td style={s.td}>{item.store}</td>
                   <td style={s.td}>{AFD_STATUS_LABEL[item.status] ?? item.status}</td>
                   <td style={s.tdMuted}>
-                    {(item.status === 'failed' || item.status === 'empty' || item.status === 'skipped') ? item.error : ''}
+                    {(item.status === 'failed' || item.status === 'empty' || item.status === 'skipped' || item.status === 'not_run') ? item.error : ''}
                     {(item.status === 'done' || item.status === 'empty') && item.filePath ? item.filePath.split('\\').pop() : ''}
                   </td>
                 </tr>

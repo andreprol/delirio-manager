@@ -120,3 +120,69 @@ describe('AfdDailyLog — disparo manual', () => {
     await waitFor(() => expect(screen.getByText(/já existe uma leitura diária em andamento/i)).toBeInTheDocument())
   })
 })
+
+describe('AfdDailyLog — forçar releitura de loja(s) específica(s)', () => {
+  it('marcar o checkbox de uma loja e clicar em "Rodar 1 loja selecionada" chama runAfdDaily com date+ips', async () => {
+    api.rh.getAfdDailyLog.mockImplementation((date) => {
+      if (!date) return Promise.resolve({ dates: ['2026-12-02'] })
+      return Promise.resolve(LOG_02_12)
+    })
+    api.rh.runAfdDaily.mockResolvedValue({ status: 'running', date: '2026-12-02', ips: ['192.168.14.151'] })
+
+    render(<AfdDailyLog />)
+    await waitFor(() => expect(screen.getByText('Metro')).toBeInTheDocument())
+
+    fireEvent.click(screen.getByLabelText('Selecionar Metro'))
+    fireEvent.click(screen.getByRole('button', { name: /rodar 1 loja selecionada/i }))
+
+    await waitFor(() => expect(api.rh.runAfdDaily).toHaveBeenCalledWith('2026-12-02', ['192.168.14.151']))
+  })
+
+  it('"Selecionar faltantes" marca só failed/empty/not_run, não as done/skipped', async () => {
+    api.rh.getAfdDailyLog.mockImplementation((date) => {
+      if (!date) return Promise.resolve({ dates: ['2026-12-02'] })
+      return Promise.resolve(LOG_02_12)
+    })
+
+    render(<AfdDailyLog />)
+    await waitFor(() => expect(screen.getByText(/selecionar faltantes/i)).toBeInTheDocument())
+
+    fireEvent.click(screen.getByText(/selecionar faltantes/i))
+
+    expect(screen.getByRole('button', { name: /rodar 2 lojas selecionadas/i })).toBeInTheDocument()
+    expect(screen.getByLabelText('Selecionar Metro')).toBeChecked()
+    expect(screen.getByLabelText('Selecionar Bshop')).toBeChecked()
+    expect(screen.getByLabelText('Selecionar Gávea')).not.toBeChecked()
+    expect(screen.getByLabelText('Selecionar Niterói')).not.toBeChecked()
+  })
+
+  it('"Limpar seleção" desmarca tudo e esconde o botão de rodar selecionadas', async () => {
+    api.rh.getAfdDailyLog.mockImplementation((date) => {
+      if (!date) return Promise.resolve({ dates: ['2026-12-02'] })
+      return Promise.resolve(LOG_02_12)
+    })
+
+    render(<AfdDailyLog />)
+    await waitFor(() => expect(screen.getByText(/selecionar faltantes/i)).toBeInTheDocument())
+    fireEvent.click(screen.getByText(/selecionar faltantes/i))
+    fireEvent.click(screen.getByText(/limpar seleção/i))
+
+    expect(screen.queryByRole('button', { name: /rodar.*selecionada/i })).not.toBeInTheDocument()
+  })
+
+  it('trocar o dia selecionado zera a seleção anterior', async () => {
+    api.rh.getAfdDailyLog.mockImplementation((date) => {
+      if (!date) return Promise.resolve({ dates: ['2026-12-02', '2026-12-01'] })
+      return Promise.resolve(LOG_02_12)
+    })
+
+    render(<AfdDailyLog />)
+    await waitFor(() => expect(screen.getByText(/selecionar faltantes/i)).toBeInTheDocument())
+    fireEvent.click(screen.getByText(/selecionar faltantes/i))
+    expect(screen.getByRole('button', { name: /rodar.*selecionada/i })).toBeInTheDocument()
+
+    fireEvent.change(screen.getByDisplayValue('2026-12-02'), { target: { value: '2026-12-01' } })
+
+    await waitFor(() => expect(screen.queryByRole('button', { name: /rodar.*selecionada/i })).not.toBeInTheDocument())
+  })
+})

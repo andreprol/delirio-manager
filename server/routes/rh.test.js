@@ -55,6 +55,28 @@ describe('routes/rh.js — acompanhamento diário de AFD', () => {
       expect(res.body).toEqual({ status: 'running', date: '2026-12-02' });
     });
 
+    it('ips com formato inválido (não é lista de strings) → 400, nem tenta conectar no clock-proxy', async () => {
+      const res = await request(app).post('/api/rh/afd/daily/run').send({ ips: 'não-é-array' });
+      expect(res.status).toBe(400);
+      expect(res.body.error).toMatch(/lista de strings/);
+    });
+
+    it('encaminha ips (forçar releitura de loja específica) no corpo pro clock-proxy', async () => {
+      await mountWithMockClockProxy((req, res) => {
+        let body = '';
+        req.on('data', (chunk) => { body += chunk; });
+        req.on('end', () => {
+          expect(JSON.parse(body)).toEqual({ date: '2026-12-02', ips: ['192.168.14.151'] });
+          res.writeHead(202, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ status: 'running', date: '2026-12-02', ips: ['192.168.14.151'] }));
+        });
+      });
+
+      const res = await request(app).post('/api/rh/afd/daily/run').send({ date: '2026-12-02', ips: ['192.168.14.151'] });
+      expect(res.status).toBe(202);
+      expect(res.body.ips).toEqual(['192.168.14.151']);
+    });
+
     it('clock-proxy ocupado (409) — repassa o status e a mensagem, não vira 502', async () => {
       await mountWithMockClockProxy((req, res) => {
         res.writeHead(409, { 'Content-Type': 'application/json' });
