@@ -575,8 +575,8 @@ export function AfdDailyLog() {
         <div>
           <h4 style={s.title}>Log de Leituras (acompanhamento diário)</h4>
           <div style={s.desc}>
-            Automação roda sozinha todo dia às 02:00 e baixa o dia anterior de cada loja
-            (exceto Niterói Plaza). Filtre por dia pra conferir se faltou alguma leitura.
+            Automação roda sozinha todo dia às 02:00 e baixa o dia anterior de cada loja.
+            Filtre por dia pra conferir se faltou alguma leitura.
           </div>
         </div>
       </div>
