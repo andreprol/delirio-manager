@@ -83,15 +83,18 @@ describe('addIp', () => {
 });
 
 describe('addIpsToStore — 1 sessão por loja pra N IPs', () => {
-  it('abre UMA sessão só e aplica todos os IPs válidos', async () => {
+  it('abre UMA sessão e faz UMA chamada EXECPHP só pro lote inteiro (não 1 write+reload por IP)', async () => {
     portal.execPhp
       .mockResolvedValueOnce('187.102.149.158') // WAN ip (1x só pra loja inteira)
-      .mockResolvedValueOnce('OK')              // ip 1
-      .mockResolvedValueOnce('OK');              // ip 2
+      .mockResolvedValueOnce('OK');              // 1 chamada só aplica os 2 IPs em lote
 
     const results = await blocklist.addIpsToStore('ec.delirio.com.br:50100', ['1.1.1.1', '2.2.2.2']);
 
     expect(portal.openSession).toHaveBeenCalledTimes(1);
+    // WAN ip + 1 chamada em lote -- NÃO 1 chamada por IP (fix do incidente
+    // 04/12/2026: write_config()+filter_configure() por IP estourava timeout
+    // sob 10 lojas em paralelo).
+    expect(portal.execPhp).toHaveBeenCalledTimes(2);
     expect(results).toEqual([{ ip: '1.1.1.1', ok: true }, { ip: '2.2.2.2', ok: true }]);
   });
 
@@ -131,15 +134,72 @@ describe('addIpsToStore — 1 sessão por loja pra N IPs', () => {
   });
 });
 
+describe('addIpsToStore -- robustez do resultado em lote (incidente 04/12/2026)', () => {
+  it('ruído do PHP (warning/notice) antes do marcador não derruba o lote (ALTO achado pelo code-reviewer)', async () => {
+    portal.execPhp
+      .mockResolvedValueOnce('187.102.149.158')
+      // pfSense sob carga pode imprimir warning/notice do PHP antes do echo
+      // final -- comparar a resposta INTEIRA com 'OK' marcaria o lote inteiro
+      // como falha mesmo com write_config()+filter_configure() já aplicados.
+      .mockResolvedValueOnce('<br />\n<b>Warning</b>: some deprecated thing<br />\n###DM_RESULT###OK');
+
+    const results = await blocklist.addIpsToStore('ec.delirio.com.br:50100', ['1.1.1.1', '2.2.2.2']);
+
+    expect(results).toEqual([{ ip: '1.1.1.1', ok: true }, { ip: '2.2.2.2', ok: true }]);
+  });
+
+  it('falha na chamada em lote marca TODOS os IPs do lote como falha, mesma mensagem (MÉDIO achado pelo code-reviewer)', async () => {
+    portal.execPhp
+      .mockResolvedValueOnce('187.102.149.158')
+      .mockResolvedValueOnce('###DM_RESULT###ERRO_INESPERADO');
+
+    const results = await blocklist.addIpsToStore('ec.delirio.com.br:50100', ['1.1.1.1', '2.2.2.2']);
+
+    expect(results).toHaveLength(2);
+    expect(results.every((r) => r.ok === false)).toBe(true);
+    expect(results[0].error).toBe(results[1].error);
+    expect(results[0].error).toMatch(/ERRO_INESPERADO/);
+  });
+});
+
+describe('removeIpsFromStore -- 1 sessão e 1 chamada EXECPHP pro lote inteiro', () => {
+  it('remove varios IPs numa unica chamada, na ordem de entrada', async () => {
+    portal.execPhp.mockResolvedValueOnce(JSON.stringify(['1.1.1.1', '2.2.2.2']));
+
+    const results = await blocklist.removeIpsFromStore('ec.delirio.com.br:50100', ['1.1.1.1', '2.2.2.2']);
+
+    expect(portal.openSession).toHaveBeenCalledTimes(1);
+    expect(portal.execPhp).toHaveBeenCalledTimes(1);
+    expect(results).toEqual([
+      { ip: '1.1.1.1', ok: true, removed: true },
+      { ip: '2.2.2.2', ok: true, removed: true },
+    ]);
+  });
+
+  it('IP que nao estava no alias vem removed:false, sem abortar os outros do lote', async () => {
+    portal.execPhp.mockResolvedValueOnce(JSON.stringify(['1.1.1.1']));
+
+    const results = await blocklist.removeIpsFromStore('ec.delirio.com.br:50100', ['1.1.1.1', '9.9.9.9']);
+
+    expect(results).toEqual([
+      { ip: '1.1.1.1', ok: true, removed: true },
+      { ip: '9.9.9.9', ok: true, removed: false },
+    ]);
+  });
+});
+
 describe('removeIp', () => {
   it('happy path — remove e reporta sucesso', async () => {
-    portal.execPhp.mockResolvedValueOnce('OK');
+    // phpRemoveIps devolve (em lote) o JSON dos IPs que de fato estavam no
+    // alias e foram removidos -- não mais 'OK'/'NOT_FOUND' literal (fix do
+    // incidente 04/12/2026: 1 write+reload pro lote, não 1 por IP).
+    portal.execPhp.mockResolvedValueOnce(JSON.stringify(['194.165.16.166']));
     await expect(blocklist.removeIp('ec.delirio.com.br:50100', '194.165.16.166'))
       .resolves.toEqual({ ok: true, removed: true });
   });
 
   it('idempotente — IP não bloqueado não gera erro, só removed:false', async () => {
-    portal.execPhp.mockResolvedValueOnce('NOT_FOUND');
+    portal.execPhp.mockResolvedValueOnce(JSON.stringify([]));
     await expect(blocklist.removeIp('ec.delirio.com.br:50100', '8.8.8.8'))
       .resolves.toEqual({ ok: true, removed: false });
   });

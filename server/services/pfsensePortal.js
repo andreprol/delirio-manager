@@ -38,7 +38,12 @@ function httpRequest(urlStr, { method = 'GET', body = null, cookies = [], header
       method,
       headers:  reqHeaders,
       rejectUnauthorized: false, // self-signed, rede interna -- ver nota acima
-      timeout: 15000,
+      // 30s (não 15s) -- write_config()+filter_configure() no pfSense pode
+      // demorar alguns segundos sob carga; incidente real 04/12/2026: bloqueio
+      // em lote (até então 1 write+reload por IP) estourou 15s em metade das
+      // lojas sob concorrência (10 sessões simultâneas), mesmo com DNS/TLS
+      // respondendo em <300ms isoladamente (confirmado ao vivo, loja por loja).
+      timeout: 30000,
     }, (res) => {
       let data = '';
       res.on('data', (c) => { data += c; });

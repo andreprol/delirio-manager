@@ -54,7 +54,9 @@ function validateIpForBlocking(ip) {
   return null;
 }
 
-// PHP snippet: garante que o alias block_range existe e contém $ip.
+// PHP snippet: garante que o alias block_range existe e contém todos os $ips
+// (lote) -- um write_config()+filter_configure() só pro lote inteiro, nunca
+// um por IP (ver phpApplyIps abaixo pro porquê).
 const PHP_UPSERT_ALIAS = `
 if (!is_array($config['aliases']['alias'])) $config['aliases']['alias'] = array();
 $found = false;
@@ -62,14 +64,15 @@ foreach ($config['aliases']['alias'] as &$a) {
   if ($a['name'] === '${ALIAS_NAME}') {
     $found = true;
     $addrs = ($a['address'] !== '') ? explode(' ', $a['address']) : array();
-    if (!in_array($ip, $addrs)) { $addrs[] = $ip; $a['address'] = implode(' ', $addrs); }
+    foreach ($ips as $ip) { if (!in_array($ip, $addrs)) { $addrs[] = $ip; } }
+    $a['address'] = implode(' ', $addrs);
     break;
   }
 }
 unset($a);
 if (!$found) {
   $config['aliases']['alias'][] = array(
-    'name' => '${ALIAS_NAME}', 'type' => 'host', 'address' => $ip,
+    'name' => '${ALIAS_NAME}', 'type' => 'host', 'address' => implode(' ', $ips),
     'descr' => 'Delirio Manager - IPs bloqueados (forca bruta)', 'detail' => '',
   );
 }`;
@@ -95,43 +98,53 @@ if (!$ruleFound) {
   );
 }`;
 
-function phpAlias(ip) {
-  const ipLit = JSON.stringify(ip); // ip já validado como IPv4 estrito -- seguro embutir como literal PHP
+// Aplica um LOTE de IPs numa chamada EXECPHP só -- um único write_config()+
+// filter_configure() pro lote inteiro, em vez de um por IP. Incidente real
+// 04/12/2026: bloquear 19 IPs em 10 lojas ao mesmo tempo (10 sessões
+// paralelas x ~20 round-trips cada, 1 write+reload por IP) estourou o timeout
+// de HTTP em metade das lojas sob a carga concorrente -- DNS/TLS isolados
+// respondiam em <300ms, então o gargalo real era repetir write_config()+
+// filter_configure() (caro, reescreve config.xml inteiro + recarrega pf)
+// 19 vezes por loja em vez de 1.
+function phpApplyIps(ips) {
+  const ipsLit = JSON.stringify(ips); // ips já validados como IPv4 estrito -- JSON de array de string é literal de array PHP válido
   return `
 global $config;
-$ip = ${ipLit};
+$ips = ${ipsLit};
 ${PHP_UPSERT_ALIAS}
 ${PHP_ENSURE_RULE}
-write_config('Delirio Manager: bloqueio de IP via dashboard');
+write_config('Delirio Manager: bloqueio de IP via dashboard (lote)');
 filter_configure();
-echo 'OK';
+echo '${RESULT_MARKER}OK';
 `;
 }
 
-function phpRemoveIp(ip) {
-  const ipLit = JSON.stringify(ip);
+// Remove um LOTE de IPs numa chamada só, mesma lógica de 1 write+reload pro
+// lote inteiro. Devolve (via echo) o JSON dos IPs que de fato estavam no
+// alias e foram removidos, pra quem chama reportar certo por IP.
+function phpRemoveIps(ips) {
+  const ipsLit = JSON.stringify(ips);
   return `
 global $config;
-$ip = ${ipLit};
-$removed = false;
+$ips = ${ipsLit};
+$removedIps = array();
 if (is_array($config['aliases']['alias'])) {
   foreach ($config['aliases']['alias'] as &$a) {
     if ($a['name'] === '${ALIAS_NAME}') {
       $addrs = ($a['address'] !== '') ? explode(' ', $a['address']) : array();
-      $before = count($addrs);
-      $addrs = array_values(array_filter($addrs, function ($x) use ($ip) { return $x !== $ip; }));
-      $removed = (count($addrs) < $before);
+      foreach ($ips as $ip) { if (in_array($ip, $addrs)) { $removedIps[] = $ip; } }
+      $addrs = array_values(array_diff($addrs, $ips));
       $a['address'] = implode(' ', $addrs);
       break;
     }
   }
   unset($a);
 }
-if ($removed) {
-  write_config('Delirio Manager: desbloqueio de IP via dashboard');
+if (count($removedIps) > 0) {
+  write_config('Delirio Manager: desbloqueio de IP via dashboard (lote)');
   filter_configure();
 }
-echo $removed ? 'OK' : 'NOT_FOUND';
+echo '${RESULT_MARKER}' . json_encode($removedIps);
 `;
 }
 
@@ -150,6 +163,19 @@ echo json_encode($out);
 `;
 
 const PHP_WAN_IP = `echo get_interface_ip('wan');`;
+
+// Marcador pra isolar o payload real de qualquer ruído que o PHP imprima
+// antes dele (warning/notice do próprio pfSense sob carga, comum com
+// display_errors ligado) -- achado pelo code-reviewer: comparar a resposta
+// inteira com 'OK' (igualdade estrita) faz um warning qualquer marcar o LOTE
+// INTEIRO como falha mesmo que write_config()+filter_configure() já tenham
+// rodado com sucesso. Sempre pega o que vem DEPOIS da última ocorrência do
+// marcador, nunca a resposta crua.
+const RESULT_MARKER = '###DM_RESULT###';
+function afterMarker(raw) {
+  const idx = raw.lastIndexOf(RESULT_MARKER);
+  return (idx === -1 ? raw : raw.slice(idx + RESULT_MARKER.length)).trim();
+}
 
 // Serializa toda operação de escrita (read-modify-write de $config) por
 // domínio -- duas chamadas concorrentes na MESMA loja (plausível, o secret
@@ -194,44 +220,57 @@ async function listIps(domain) {
   });
 }
 
-// Aplica uma lista de IPs numa loja abrindo UMA ÚNICA sessão (login), não
-// uma por IP -- N logins sequenciais por loja multiplicava tentativas de
-// autenticação contra um firewall cujo propósito aqui é anti-força-bruta,
-// e piorava o timeout quando a loja está fora do ar (MÉDIO achado pelo
-// code-reviewer). Devolve um resultado por IP; uma falha de sessão (loja
+// Aplica uma lista de IPs numa loja abrindo UMA ÚNICA sessão (login) E uma
+// ÚNICA chamada EXECPHP pro lote inteiro (ver phpApplyIps) -- nem 1 login
+// por IP (MÉDIO achado pelo code-reviewer, 1ª rodada), nem 1 write_config()+
+// filter_configure() por IP (fix do incidente 04/12/2026, 2ª rodada: isso é
+// que estourava o timeout de 15s sob 10 lojas em paralelo). Devolve um
+// resultado por IP, na mesma ordem de entrada; uma falha de sessão (loja
 // offline) propaga pro chamador isolar por loja, não por IP.
 async function addIpsToStore(domain, ips) {
   return withSession(domain, async (session) => {
     const wanIp = await getWanIpOrThrow(session, domain);
-    const results = [];
+    const resultByIp = new Map();
+    const toApply = [];
     for (const ip of ips) {
       const invalid = validateIpForBlocking(ip);
-      if (invalid) { results.push({ ip, ok: false, error: invalid, statusCode: 400 }); continue; }
+      if (invalid) { resultByIp.set(ip, { ip, ok: false, error: invalid, statusCode: 400 }); continue; }
       if (ip === wanIp) {
-        results.push({
+        resultByIp.set(ip, {
           ip, ok: false, statusCode: 409,
           error: `Recusado: ${ip} é o próprio IP WAN do pfSense (${domain}) -- bloquearia o acesso administrativo`,
         });
         continue;
       }
-      const result = (await execPhp(session, phpAlias(ip))).trim();
-      results.push(result === 'OK'
-        ? { ip, ok: true }
-        : { ip, ok: false, error: `Falha ao aplicar bloqueio em ${domain}: ${result || '(sem resposta)'}` });
+      toApply.push(ip);
     }
-    return results;
+    if (toApply.length) {
+      const result = afterMarker(await execPhp(session, phpApplyIps(toApply)));
+      for (const ip of toApply) {
+        resultByIp.set(ip, result === 'OK'
+          ? { ip, ok: true }
+          : { ip, ok: false, error: `Falha ao aplicar bloqueio em ${domain}: ${result || '(sem resposta)'}` });
+      }
+    }
+    return ips.map((ip) => resultByIp.get(ip));
   });
 }
 
 async function removeIpsFromStore(domain, ips) {
   return withSession(domain, async (session) => {
-    const results = [];
+    const resultByIp = new Map();
+    const toRemove = [];
     for (const ip of ips) {
-      if (!isValidIpv4(ip)) { results.push({ ip, ok: false, error: `IP inválido: ${ip}`, statusCode: 400 }); continue; }
-      const result = (await execPhp(session, phpRemoveIp(ip))).trim();
-      results.push({ ip, ok: true, removed: result === 'OK' });
+      if (!isValidIpv4(ip)) { resultByIp.set(ip, { ip, ok: false, error: `IP inválido: ${ip}`, statusCode: 400 }); continue; }
+      toRemove.push(ip);
     }
-    return results;
+    if (toRemove.length) {
+      const raw = afterMarker(await execPhp(session, phpRemoveIps(toRemove)));
+      let removed;
+      try { removed = new Set(JSON.parse(raw)); } catch { removed = new Set(); }
+      for (const ip of toRemove) resultByIp.set(ip, { ip, ok: true, removed: removed.has(ip) });
+    }
+    return ips.map((ip) => resultByIp.get(ip));
   });
 }
 
