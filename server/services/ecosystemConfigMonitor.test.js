@@ -31,6 +31,7 @@ describe('ecosystemConfigMonitor', () => {
       'CLOCK-PROXY-URL':   'http://192.168.14.1:4321',
       'DATABASE-URL':      'postgresql://fake',
       'BLOB-STORAGE-ACCOUNT-KEY': 'blob-key-value',
+      'PFSENSE-ADMIN-PASS': 'pfsense-pass-value',
     };
     return values[kvName];
   }
@@ -41,6 +42,7 @@ describe('ecosystemConfigMonitor', () => {
     process.env.CLOCK_PROXY_URL   = 'http://192.168.14.1:4321';
     process.env.DATABASE_URL      = 'postgresql://fake';
     process.env.BLOB_STORAGE_ACCOUNT_KEY = 'blob-key-value';
+    process.env.PFSENSE_ADMIN_PASS = 'pfsense-pass-value';
     getSecretMock.mockImplementation((name) => Promise.resolve({ value: valueFor(name) }));
 
     await monitor.checkOnce();
@@ -71,6 +73,7 @@ describe('ecosystemConfigMonitor', () => {
     process.env.CLOCK_PROXY_URL   = valueFor('CLOCK-PROXY-URL');
     process.env.DATABASE_URL      = valueFor('DATABASE-URL');
     process.env.BLOB_STORAGE_ACCOUNT_KEY = valueFor('BLOB-STORAGE-ACCOUNT-KEY');
+    process.env.PFSENSE_ADMIN_PASS = valueFor('PFSENSE-ADMIN-PASS');
   }
 
   it('ADMIN_SECRET ausente/vazio no Key Vault -- alerta "missing"', async () => {

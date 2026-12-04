@@ -2751,6 +2751,59 @@ async function getLongRunningTransactions(thresholdMinutes, client) {
   }));
 }
 
+// ── Bloqueio de IPs (pfSense) ─────────────────────────────────────────────────
+// Cache/auditoria do que a aplicação aplicou no alias block_range de cada
+// loja -- fonte de verdade é o pfSense (services/pfsenseBlocklist.js lê ao
+// vivo); aqui é só pra listar rápido na UI e saber quem/quando bloqueou.
+
+// Objeto em vez de 5 posicionais -- fácil inverter por engano (ip/storeKey
+// são strings parecidas), achado pelo code-reviewer.
+async function upsertBlockedIp({ ip, storeKey, storeName, reason, blockedBy }) {
+  await getPool().query(
+    `INSERT INTO blocked_ips (ip, store_key, store_name, reason, blocked_by)
+     VALUES ($1, $2, $3, $4, $5)
+     ON CONFLICT (ip, store_key) DO UPDATE SET reason = EXCLUDED.reason`,
+    [ip, storeKey, storeName, reason || null, blockedBy || null]
+  );
+}
+
+async function removeBlockedIpRecord(ip, storeKey) {
+  await getPool().query(`DELETE FROM blocked_ips WHERE ip = $1 AND store_key = $2`, [ip, storeKey]);
+}
+
+async function getBlockedIps(storeKey) {
+  if (storeKey) {
+    const { rows } = await getPool().query(
+      `SELECT * FROM blocked_ips WHERE store_key = $1 ORDER BY blocked_at DESC`, [storeKey]
+    );
+    return rows;
+  }
+  const { rows } = await getPool().query(`SELECT * FROM blocked_ips ORDER BY store_name, blocked_at DESC`);
+  return rows;
+}
+
+async function searchBlockedIp(ip) {
+  const { rows } = await getPool().query(
+    `SELECT * FROM blocked_ips WHERE ip = $1 ORDER BY store_name`, [ip]
+  );
+  return rows;
+}
+
+// Substitui todo o cache de uma loja pelo que o pfSense respondeu agora
+// (reconciliação -- services/pfsenseBlocklist.js é a fonte de verdade).
+async function replaceBlockedIpsForStore(storeKey, storeName, ips) {
+  await withTransaction(async (client) => {
+    await client.query(`DELETE FROM blocked_ips WHERE store_key = $1`, [storeKey]);
+    for (const ip of ips) {
+      await client.query(
+        `INSERT INTO blocked_ips (ip, store_key, store_name) VALUES ($1, $2, $3)
+         ON CONFLICT (ip, store_key) DO NOTHING`,
+        [ip, storeKey, storeName]
+      );
+    }
+  });
+}
+
 module.exports = {
   getPool, closePool, withTransaction, updateMachineIdInBatches, updateMachineIdDirect,
   cloneMachineRow, MACHINE_CHILD_TABLES_NO_FK,
@@ -2801,4 +2854,5 @@ module.exports = {
   createRemoteSession, getRemoteSession, deleteRemoteSession,
   insertRemoteTimeEntry, getRemoteTimeEntryById,
   listRemoteTimeEntriesForEmployee, listAllRemoteTimeEntries,
+  upsertBlockedIp, removeBlockedIpRecord, getBlockedIps, searchBlockedIp, replaceBlockedIpsForStore,
 };

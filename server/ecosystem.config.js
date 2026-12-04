@@ -15,7 +15,7 @@
 // source do .env.production ANTES), os 4 segredos ficam undefined e o
 // processo sobe quebrado em SILÊNCIO -- reabrindo a mesma classe do
 // incidente de 01/12/2026 por outro caminho. Falha alto e cedo em vez disso.
-['ADMIN_SECRET', 'CLOCK_PROXY_TOKEN', 'CLOCK_PROXY_URL', 'DATABASE_URL'].forEach((k) => {
+['ADMIN_SECRET', 'CLOCK_PROXY_TOKEN', 'CLOCK_PROXY_URL', 'DATABASE_URL', 'PFSENSE_ADMIN_PASS'].forEach((k) => {
   if (!process.env[k]) {
     throw new Error(`ecosystem.config.js: segredo ${k} ausente em process.env -- rode via infra/safe-restart.sh (nunca 'pm2 start ecosystem.config.js' direto).`);
   }
@@ -37,6 +37,7 @@ module.exports = {
       NODE_ENV: 'production',
       FEATURE_LIVE_ACCESS: 'true',
       FEATURE_PONTO_REMOTO: 'true',
+      FEATURE_IP_BLOCK: 'true',
       PORT:     3847,
       DB_PATH:  '/opt/dt-manager/data/dt-manager.db',
       NCR_MONITOR_ENABLED: 'false',
@@ -45,6 +46,7 @@ module.exports = {
       CLOCK_PROXY_TOKEN:  process.env.CLOCK_PROXY_TOKEN,
       CLOCK_PROXY_URL:    process.env.CLOCK_PROXY_URL,
       DATABASE_URL:       process.env.DATABASE_URL,
+      PFSENSE_ADMIN_PASS: process.env.PFSENSE_ADMIN_PASS,
     },
     error_file: '/opt/dt-manager/logs/error.log',
     out_file:   '/opt/dt-manager/logs/out.log',

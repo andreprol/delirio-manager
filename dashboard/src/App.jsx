@@ -14,6 +14,7 @@ import { DRModule } from './components/DRModule'
 import { ReportModule } from './components/ReportModule'
 import { WatchlistModule } from './components/WatchlistModule'
 import { PontoRemotoModule } from './components/PontoRemotoModule'
+import { IpBlockModule } from './components/IpBlockModule'
 import { api, setServerUrl, getServerUrl, setInternalApiKey, setAdminSecret } from './api'
 
 function fmtAge(min) {
@@ -75,6 +76,7 @@ export default function App() {
   const [showRelatorio,  setShowRelatorio]  = useState(false)
   const [showWatchlist,  setShowWatchlist]  = useState(false)
   const [showPontoRemoto, setShowPontoRemoto] = useState(false)
+  const [showIpBlock, setShowIpBlock] = useState(false)
   const [biosState,    setBiosState]    = useState(null) // null | 'loading' | 'done' | 'error'
   const [biosSavePath, setBiosSavePath] = useState(null)
   const [newOfflineAlert, setNewOfflineAlert] = useState(null)
@@ -526,6 +528,9 @@ export default function App() {
             <button className="pill-btn" onClick={() => setShowPontoRemoto(true)} title="Módulo Ponto Remoto — Funcionários e espelho de ponto">
               🕐 Ponto
             </button>
+            <button className="pill-btn" onClick={() => setShowIpBlock(true)} title="Módulo Bloqueio de IPs — firewall das lojas (pfSense)">
+              🛡️ IPs
+            </button>
           </div>
 
           <button
@@ -720,6 +725,7 @@ export default function App() {
       {showRelatorio && <ReportModule onClose={() => setShowRelatorio(false)} />}
       {showWatchlist && <WatchlistModule onClose={() => setShowWatchlist(false)} />}
       {showPontoRemoto && <PontoRemotoModule onClose={() => setShowPontoRemoto(false)} />}
+      {showIpBlock && <IpBlockModule onClose={() => setShowIpBlock(false)} />}
       <UpdateToast />
     </div>
   )

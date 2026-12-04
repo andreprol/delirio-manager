@@ -27,6 +27,7 @@ const activityRoutes  = require('./routes/activity');
 const liveRoutes      = require('./routes/live');
 const pontoRemotoRoutes = require('./routes/pontoRemoto');
 const healthzRoutes    = require('./routes/healthz');
+const ipBlockRoutes    = require('./routes/ipBlock');
 
 const logger  = require('./services/logger');
 const VERSION = '1.0.0';
@@ -167,6 +168,13 @@ if (process.env.FEATURE_PONTO_REMOTO === 'true') {
   // fluxo dos relógios Henry Hexa físicos. Login/clock-in usam sessão própria
   // de funcionário (employeeAuth); rotas /admin/* usam X-Admin-Secret (adminAuth).
   app.use('/api/ponto-remoto', pontoRemotoRoutes);
+}
+
+if (process.env.FEATURE_IP_BLOCK === 'true') {
+  // Bloqueio de IPs — mexe em firewall de produção das 10 lojas (pfSense),
+  // flag desligada por padrão até validar em staging/canário (ver CLAUDE.md
+  // "Feature Flags — Convenção de Desenvolvimento").
+  app.use('/api/ip-block', ipBlockRoutes);
 }
 
 // ── Arquivos estáticos ────────────────────────────────────────────────────────

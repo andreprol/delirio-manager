@@ -219,6 +219,16 @@ export const api = {
     correctEntry: (id, body)          => request('POST',  `/api/ponto-remoto/admin/entries/${id}/correct`, body, { admin: true }),
   },
 
+  // Bloqueio de IPs — alias block_range nos pfSenses das lojas
+  ipBlock: {
+    getStores: ()                  => request('GET',  '/api/ip-block/stores', null, { admin: true }),
+    list:      (storeKey)          => request('GET',  `/api/ip-block/list${storeKey ? `?store=${encodeURIComponent(storeKey)}` : ''}`, null, { admin: true }),
+    search:    (ip)                => request('GET',  `/api/ip-block/search?ip=${encodeURIComponent(ip)}`, null, { admin: true }),
+    block:     (ip, stores, reason) => request('POST', '/api/ip-block/block',   { ip, stores, reason }, { admin: true }),
+    unblock:   (ip, stores)        => request('POST', '/api/ip-block/unblock', { ip, stores },         { admin: true }),
+    sync:      (stores)            => request('POST', '/api/ip-block/sync',    { stores },             { admin: true }),
+  },
+
   // DR — Bare Metal Recovery
   dr: {
     setup:     (id)          => request('POST', `/api/dr/${id}/setup`),
