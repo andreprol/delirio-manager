@@ -925,8 +925,7 @@ app.post('/rh/afd/backfill/reset', (req, res) => {
 });
 
 // ─── ACOMPANHAMENTO DIÁRIO DE AFD (02:00) ────────────────────────────────────
-// Todo dia às 02:00, baixa o dia ANTERIOR de todas as lojas (exceto Niterói
-// Plaza — relógio inacessível, ver AFD_DAILY_EXCLUDED_IPS) em AFD_DAILY_DIR.
+// Todo dia às 02:00, baixa o dia ANTERIOR de todas as lojas em AFD_DAILY_DIR.
 // Mesma extração do backfill retroativo acima (downloadEventsRange), só que
 // por dia e automático. Não existe tabela/banco pra AFD (ver comentário do
 // backfill) — log append-only em disco, 1 arquivo JSON por dia em
@@ -934,10 +933,11 @@ app.post('/rh/afd/backfill/reset', (req, res) => {
 // filtrar por dia e mostrar o que faltou.
 const AFD_DAILY_DIR     = process.env.AFD_DAILY_DIR     || 'Z:\\AFDs\\Diario_2026';
 const AFD_DAILY_LOG_DIR = process.env.AFD_DAILY_LOG_DIR || path.join(process.cwd(), 'afd-daily-logs');
-// Niterói Plaza: relógio inacessível (ver histórico do backfill retroativo,
-// 48/48 = 8 relógios × 6 meses) — fora da automação diária por padrão. Env
-// var existe só pra teste/override pontual, não esperado mudar em produção.
-const AFD_DAILY_EXCLUDED_IPS = (process.env.AFD_DAILY_EXCLUDED_IPS || '192.168.10.150')
+// Niterói Plaza (192.168.10.150) voltou a responder em 03/12/2026 (relógio
+// inacessível de 05/2026 até então, ver histórico do backfill retroativo,
+// 48/48 = 8 relógios × 6 meses) — incluída na automação diária por padrão
+// desde então. Env var existe pra excluir de novo se o relógio cair outra vez.
+const AFD_DAILY_EXCLUDED_IPS = (process.env.AFD_DAILY_EXCLUDED_IPS || '')
   .split(',').map(ip => ip.trim()).filter(Boolean);
 
 let _afdDailyRunningDate = null; // dateKey do run em andamento, ou null se idle
