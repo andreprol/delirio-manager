@@ -1,6 +1,6 @@
 'use strict';
 
-const { formatCpf, buildMasterCache, pad2, hexaDateStr, monthRangeStrs, pontoFilename, looksLikeValidAfd } = require('./utils');
+const { formatCpf, buildMasterCache, pad2, hexaDateStr, monthRangeStrs, dayRangeStrs, formatDateKey, parseDateKey, pontoFilename, looksLikeValidAfd } = require('./utils');
 
 // ── formatCpf ─────────────────────────────────────────────────────────────────
 
@@ -241,6 +241,54 @@ describe('monthRangeStrs', () => {
 
   it('janeiro → fim vira fevereiro do mesmo ano', () => {
     expect(monthRangeStrs(2026, 1)).toEqual({ start: '01/01/26 00:00', end: '01/02/26 00:00' });
+  });
+});
+
+// ── dayRangeStrs ──────────────────────────────────────────────────────────────
+
+describe('dayRangeStrs', () => {
+  it('dia comum → início 00:00 do dia, fim 00:00 do dia seguinte', () => {
+    expect(dayRangeStrs(2026, 12, 1)).toEqual({ start: '01/12/26 00:00', end: '02/12/26 00:00' });
+  });
+
+  it('edge case fim de mês → fim vira dia 1 do mês seguinte', () => {
+    expect(dayRangeStrs(2026, 11, 30)).toEqual({ start: '30/11/26 00:00', end: '01/12/26 00:00' });
+  });
+
+  it('edge case fim de ano (31/12) → fim vira 01/01 do ano seguinte', () => {
+    expect(dayRangeStrs(2026, 12, 31)).toEqual({ start: '31/12/26 00:00', end: '01/01/27 00:00' });
+  });
+
+  it('edge case fevereiro em ano bissexto (2028, dia 29) → fim vira 01/03', () => {
+    expect(dayRangeStrs(2028, 2, 29)).toEqual({ start: '29/02/28 00:00', end: '01/03/28 00:00' });
+  });
+});
+
+// ── formatDateKey / parseDateKey ─────────────────────────────────────────────
+
+describe('formatDateKey', () => {
+  it('formata Date local em AAAA-MM-DD com zero à esquerda', () => {
+    expect(formatDateKey(new Date(2026, 11, 2))).toBe('2026-12-02');
+  });
+
+  it('mês/dia de 1 dígito recebem zero à esquerda', () => {
+    expect(formatDateKey(new Date(2026, 0, 5))).toBe('2026-01-05');
+  });
+});
+
+describe('parseDateKey', () => {
+  it('é o inverso de formatDateKey', () => {
+    const key = '2026-12-02';
+    const parsed = parseDateKey(key);
+    expect(formatDateKey(parsed)).toBe(key);
+  });
+
+  it('monta Date local à meia-noite (não UTC)', () => {
+    const parsed = parseDateKey('2026-12-02');
+    expect(parsed.getFullYear()).toBe(2026);
+    expect(parsed.getMonth()).toBe(11);
+    expect(parsed.getDate()).toBe(2);
+    expect(parsed.getHours()).toBe(0);
   });
 });
 

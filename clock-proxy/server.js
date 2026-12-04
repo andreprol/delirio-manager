@@ -22,7 +22,11 @@ if (missingModules.length > 0) {
 }
 
 const { HenryHexa } = require('./henry-hexa');
-const { buildMasterCache, pad2, monthRangeStrs, pontoFilename, looksLikeValidAfd } = require('./utils');
+const cron = require('node-cron');
+const {
+  buildMasterCache, pad2, monthRangeStrs, dayRangeStrs, formatDateKey, parseDateKey,
+  pontoFilename, looksLikeValidAfd,
+} = require('./utils');
 const {
   loadFlags,
   isNewClockBypassActive,
@@ -898,6 +902,209 @@ app.get('/rh/afd/backfill', (req, res) => {
   const lastId = ids[ids.length - 1];
   res.json({ jobId: lastId, ..._afdBackfillJobs[lastId] });
 });
+
+// POST /rh/afd/backfill/reset — limpa o histórico do backfill retroativo
+// (Jun–Nov/2026) da tela "Extração AFD" do dashboard. Pedido do André
+// (03/12/2026): a partir de agora o acompanhamento é só a automação diária
+// (ver /rh/afd/daily/*) — esse job antigo não precisa mais aparecer. Os
+// arquivos já baixados em AFD_BACKFILL_DIR NÃO são apagados por este
+// endpoint, só o estado em memória/disco do JOB (o que a tela usa pra
+// desenhar a tabela) — não há perda de dado real, é regerável rodando o
+// backfill de novo se precisar.
+app.post('/rh/afd/backfill/reset', (req, res) => {
+  if (Object.values(_afdBackfillJobs).some(j => j.status === 'running')) {
+    return res.status(409).json({ error: 'Não dá pra resetar com um backfill em andamento.' });
+  }
+  for (const id of Object.keys(_afdBackfillJobs)) delete _afdBackfillJobs[id];
+  try {
+    if (fs.existsSync(AFD_BACKFILL_JOB_FILE)) fs.unlinkSync(AFD_BACKFILL_JOB_FILE);
+  } catch (e) {
+    return res.status(500).json({ error: `Falha ao apagar o arquivo de job: ${e.message}` });
+  }
+  res.json({ ok: true });
+});
+
+// ─── ACOMPANHAMENTO DIÁRIO DE AFD (02:00) ────────────────────────────────────
+// Todo dia às 02:00, baixa o dia ANTERIOR de todas as lojas (exceto Niterói
+// Plaza — relógio inacessível, ver AFD_DAILY_EXCLUDED_IPS) em AFD_DAILY_DIR.
+// Mesma extração do backfill retroativo acima (downloadEventsRange), só que
+// por dia e automático. Não existe tabela/banco pra AFD (ver comentário do
+// backfill) — log append-only em disco, 1 arquivo JSON por dia em
+// AFD_DAILY_LOG_DIR, é suficiente pro volume (9 lojas/dia) e dá pro dashboard
+// filtrar por dia e mostrar o que faltou.
+const AFD_DAILY_DIR     = process.env.AFD_DAILY_DIR     || 'Z:\\AFDs\\Diario_2026';
+const AFD_DAILY_LOG_DIR = process.env.AFD_DAILY_LOG_DIR || path.join(process.cwd(), 'afd-daily-logs');
+// Niterói Plaza: relógio inacessível (ver histórico do backfill retroativo,
+// 48/48 = 8 relógios × 6 meses) — fora da automação diária por padrão. Env
+// var existe só pra teste/override pontual, não esperado mudar em produção.
+const AFD_DAILY_EXCLUDED_IPS = (process.env.AFD_DAILY_EXCLUDED_IPS || '192.168.10.150')
+  .split(',').map(ip => ip.trim()).filter(Boolean);
+
+let _afdDailyRunningDate = null; // dateKey do run em andamento, ou null se idle
+
+function afdDailyLogPath(dateKey) {
+  return path.join(AFD_DAILY_LOG_DIR, `${dateKey}.json`);
+}
+
+// Escrita atômica (.tmp + rename) — evita log corrompido se o processo cair
+// no meio da escrita (mesma classe de risco do guard de módulo ausente no
+// topo deste arquivo).
+function writeAfdDailyLog(dateKey, log) {
+  fs.mkdirSync(AFD_DAILY_LOG_DIR, { recursive: true });
+  const finalPath = afdDailyLogPath(dateKey);
+  const tmpPath   = `${finalPath}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(log, null, 2), 'utf8');
+  fs.renameSync(tmpPath, finalPath);
+}
+
+// targetDate: Date do dia cujas leituras serão baixadas — NÃO o dia em que a
+// automação roda (às 02:00 do dia D ela baixa o dia D-1). Usado pelo cron e
+// pelo disparo manual (ex: dias específicos que ficaram pra trás).
+async function runAfdDailyJob(targetDate) {
+  const dateKey = formatDateKey(targetDate);
+  if (_afdDailyRunningDate) {
+    throw new Error(`Já existe uma leitura diária em andamento (${_afdDailyRunningDate})`);
+  }
+  _afdDailyRunningDate = dateKey;
+
+  const log = { date: dateKey, startedAt: new Date().toISOString(), finishedAt: null, items: [] };
+  writeAfdDailyLog(dateKey, log); // log parcial já visível enquanto roda
+
+  // try/finally cobrindo a função inteira (achado 🟠 do code-reviewer,
+  // 03/12/2026): sem isso, qualquer exceção fora do try interno por relógio
+  // (ex: getClockCredentials/HenryHexa lançando no futuro) subia direto pro
+  // .catch() do cron/rota, que só loga — _afdDailyRunningDate ficava travado
+  // em "em andamento" pra sempre, bloqueando toda leitura futura (manual ou
+  // automática) com 409 até reiniciar o processo na mão.
+  try {
+    try {
+      fs.mkdirSync(AFD_DAILY_DIR, { recursive: true });
+    } catch (e) {
+      log.error = `Nao foi possivel criar pasta de destino: ${e.message}`;
+      return log;
+    }
+
+    const dayDir = path.join(AFD_DAILY_DIR, dateKey);
+    const { start, end } = dayRangeStrs(targetDate.getFullYear(), targetDate.getMonth() + 1, targetDate.getDate());
+
+    for (const ip of Object.keys(IP_TO_STORE)) {
+      const storeLabel = IP_TO_STORE[ip];
+
+      if (AFD_DAILY_EXCLUDED_IPS.includes(ip)) {
+        log.items.push({ ip, store: storeLabel, status: 'skipped', error: 'Fora da automação diária (relógio inacessível ou excluído manualmente).' });
+        writeAfdDailyLog(dateKey, log);
+        continue;
+      }
+
+      const item = { ip, store: storeLabel, status: 'running' };
+      log.items.push(item);
+      writeAfdDailyLog(dateKey, log);
+
+      try {
+        const henry = new HenryHexa(ip, getClockCredentials(ip).user, getClockCredentials(ip).pass);
+        fs.mkdirSync(dayDir, { recursive: true });
+        const result = await clockQueue.run(ip, () => withPlaywrightSlot(() =>
+          henry.downloadEventsRange({ startStr: start, endStr: end, downloadDir: dayDir })
+        ));
+
+        if (result.success) {
+          const finalPath = path.join(dayDir, pontoFilename(storeLabel));
+          fs.renameSync(result.filePath, finalPath);
+          item.filePath  = finalPath;
+          item.sizeBytes = fs.statSync(finalPath).size;
+
+          // Mesmo guard do backfill retroativo (ver comentário ali): relógio
+          // pode devolver blob ilegível quando o dia pedido não tem eventos.
+          const head = fs.readFileSync(finalPath, { encoding: 'utf8', flag: 'r' }).slice(0, 1);
+          item.status = looksLikeValidAfd(head) ? 'done' : 'empty';
+          if (item.status === 'empty') item.error = 'Relógio devolveu resposta sem dados reconhecíveis pra esse dia (pode ser que não tenha havido eventos).';
+        } else {
+          item.status = 'failed';
+          item.error  = result.message;
+        }
+      } catch (err) {
+        item.status = 'failed';
+        item.error  = err.message;
+      }
+      writeAfdDailyLog(dateKey, log);
+    }
+
+    console.log(`[afd-daily] ${dateKey} concluido — ${log.items.filter(i => i.status === 'done').length}/${log.items.length} ok`);
+    return log;
+  } finally {
+    log.finishedAt = new Date().toISOString();
+    writeAfdDailyLog(dateKey, log);
+    _afdDailyRunningDate = null;
+  }
+}
+
+// POST /rh/afd/daily/run
+// Body: { date?: 'AAAA-MM-DD' } — dia cujas leituras serão baixadas. Default:
+// ontem (uso normal do cron). Serve também pro disparo manual (ex: dias que
+// ficaram pra trás antes do cron existir).
+app.post('/rh/afd/daily/run', (req, res) => {
+  const { date } = req.body || {};
+  let targetDate;
+  if (date) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return res.status(400).json({ error: 'date precisa estar no formato AAAA-MM-DD' });
+    targetDate = parseDateKey(date);
+    // new Date(ano,mes,dia) normaliza silenciosamente dia de calendário
+    // inválido (ex: 2026-02-31 vira 03/03/2026) -- achado 🟡 do
+    // code-reviewer: sem este check o disparo manual rodava/mostrava um dia
+    // diferente do que o operador pediu, sem avisar.
+    if (formatDateKey(targetDate) !== date) {
+      return res.status(400).json({ error: 'date não é um dia de calendário válido' });
+    }
+  } else {
+    targetDate = new Date();
+    targetDate.setDate(targetDate.getDate() - 1);
+  }
+
+  if (_afdDailyRunningDate) {
+    return res.status(409).json({ error: `Já existe uma leitura diária em andamento (${_afdDailyRunningDate})` });
+  }
+
+  const dateKey = formatDateKey(targetDate);
+  res.status(202).json({ status: 'running', date: dateKey });
+  runAfdDailyJob(targetDate).catch(err => console.error(`[afd-daily] erro no job de ${dateKey}:`, err.message));
+});
+
+// GET /rh/afd/daily/log?date=AAAA-MM-DD — log de um dia específico
+// GET /rh/afd/daily/log (sem date)       — lista as datas com log disponível
+app.get('/rh/afd/daily/log', (req, res) => {
+  const { date } = req.query;
+  if (date) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return res.status(400).json({ error: 'date precisa estar no formato AAAA-MM-DD' });
+    try {
+      res.json(JSON.parse(fs.readFileSync(afdDailyLogPath(date), 'utf8')));
+    } catch (e) {
+      res.status(404).json({ date, status: 'not_run', error: 'Nenhuma leitura diária registrada pra esse dia.' });
+    }
+    return;
+  }
+  try {
+    const dates = fs.readdirSync(AFD_DAILY_LOG_DIR)
+      .filter(f => f.endsWith('.json'))
+      .map(f => f.replace(/\.json$/, ''))
+      .sort().reverse();
+    res.json({ dates });
+  } catch (e) {
+    res.json({ dates: [] });
+  }
+});
+
+// Cron 02:00 — baixa o dia anterior de todas as lojas. `timezone` fixa
+// America/Sao_Paulo explicitamente (não assume o fuso do host/VM).
+// AFD_DAILY_CRON_DISABLED=true desliga só o agendamento automático, sem tirar
+// os endpoints de disparo manual/consulta de log.
+if (process.env.AFD_DAILY_CRON_DISABLED !== 'true') {
+  cron.schedule('0 2 * * *', () => {
+    const yesterday = new Date();
+    yesterday.setDate(yesterday.getDate() - 1);
+    console.log(`[afd-daily] cron disparado — baixando ${formatDateKey(yesterday)}`);
+    runAfdDailyJob(yesterday).catch(err => console.error('[afd-daily] erro no cron:', err.message));
+  }, { timezone: 'America/Sao_Paulo' });
+}
 
 // ─── DEPLOY REMOTO ───────────────────────────────────────────────────────────
 // Recebe arquivos como base64, salva em disco e reinicia o processo.

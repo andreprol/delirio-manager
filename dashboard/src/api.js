@@ -178,6 +178,12 @@ export const api = {
       request('GET', `/api/rh/afd/backfill/${jobId}`),
     getAfdBackfillStatus: () =>
       request('GET', '/api/rh/afd/backfill'),
+    resetAfdBackfill: () =>
+      request('POST', '/api/rh/afd/backfill/reset'),
+    runAfdDaily: (date) =>
+      request('POST', '/api/rh/afd/daily/run', date ? { date } : {}),
+    getAfdDailyLog: (date) =>
+      request('GET', `/api/rh/afd/daily/log${date ? `?date=${date}` : ''}`),
   },
 
   // Watchlist (acesso remoto) — CRUD de palavras-chave monitoradas

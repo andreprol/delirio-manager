@@ -93,6 +93,36 @@ function monthRangeStrs(year, month) {
 }
 
 /**
+ * Range [início do dia, início do dia seguinte) no formato hexaDateStr, pra pedir
+ * ao Henry Hexa exatamente um dia de eventos (automação diária 02:00 — baixa o
+ * dia anterior). `new Date(year, month-1, day+1)` rola mês/ano sozinho (ex: dia 31
+ * de dezembro + 1 vira 1º de janeiro do ano seguinte).
+ */
+function dayRangeStrs(year, month, day) {
+  const start = hexaDateStr(year, month, day, 0, 0);
+  const next  = new Date(year, month - 1, day + 1);
+  const end   = hexaDateStr(next.getFullYear(), next.getMonth() + 1, next.getDate(), 0, 0);
+  return { start, end };
+}
+
+/**
+ * Chave de data local AAAA-MM-DD (nome de arquivo de log diário, filtro do
+ * dashboard). Usa os componentes LOCAIS do Date (não UTC) — mesma convenção
+ * de pontoFilename, pra bater com o fuso em que a automação roda.
+ */
+function formatDateKey(date) {
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+}
+
+/**
+ * Inverso de formatDateKey — "AAAA-MM-DD" → Date local à meia-noite.
+ */
+function parseDateKey(dateKey) {
+  const [year, month, day] = String(dateKey).split('-').map(Number);
+  return new Date(year, month - 1, day);
+}
+
+/**
  * Nome de arquivo no padrão legado Ponto_{Loja}_{DD-MM-AAAA}_{HH-MM-SS} — timestamp
  * é o momento da EXTRAÇÃO (quando o arquivo foi baixado), não o período coberto.
  * `now` é injetável só pra teste determinístico; em produção usa o momento real.
@@ -116,5 +146,6 @@ function looksLikeValidAfd(content) {
 }
 
 module.exports = {
-  formatCpf, buildMasterCache, pad2, hexaDateStr, monthRangeStrs, pontoFilename, looksLikeValidAfd,
+  formatCpf, buildMasterCache, pad2, hexaDateStr, monthRangeStrs, dayRangeStrs,
+  formatDateKey, parseDateKey, pontoFilename, looksLikeValidAfd,
 };

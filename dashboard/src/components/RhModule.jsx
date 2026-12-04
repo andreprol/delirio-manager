@@ -237,6 +237,7 @@ const AFD_STATUS_LABEL = {
   done:    '✅ Concluído',
   empty:   '⚠️ Sem dados',
   failed:  '❌ Falhou',
+  skipped: '⏭️ Fora da automação',
 }
 
 export function AfdBackfill() {
@@ -244,6 +245,7 @@ export function AfdBackfill() {
   const [loading, setLoading] = useState(true)
   const [error, setError]     = useState(null)
   const [starting, setStarting] = useState(false)
+  const [resetting, setResetting] = useState(false)
 
   async function pollOnce() {
     try {
@@ -279,6 +281,20 @@ export function AfdBackfill() {
     }
   }
 
+  async function handleReset() {
+    if (!window.confirm('Apaga o histórico desta extração retroativa (Jun–Nov/2026) da tela. Os arquivos já baixados continuam no disco. Confirma?')) return
+    setResetting(true)
+    setError(null)
+    try {
+      await api.rh.resetAfdBackfill()
+      await pollOnce()
+    } catch (err) {
+      setError(err.message || 'Erro ao resetar histórico.')
+    } finally {
+      setResetting(false)
+    }
+  }
+
   const items = job?.items || []
   const doneCount    = items.filter(i => i.status === 'done').length
   const failedCount  = items.filter(i => i.status === 'failed').length
@@ -297,6 +313,13 @@ export function AfdBackfill() {
       cursor: isRunning || starting ? 'not-allowed' : 'pointer',
       opacity: isRunning || starting ? 0.6 : 1,
     },
+    resetBtn: {
+      padding: '6px 16px', background: 'transparent', color: 'var(--red, #f87171)',
+      border: '1px solid var(--red, #f87171)', borderRadius: '6px', fontSize: '13px', fontWeight: 600,
+      cursor: isRunning || resetting ? 'not-allowed' : 'pointer',
+      opacity: isRunning || resetting ? 0.6 : 1,
+    },
+    headerBtns: { display: 'flex', gap: '8px' },
     errorBanner: {
       background: 'rgba(248,113,113,0.12)', border: '1px solid var(--red, #f87171)',
       borderRadius: '8px', padding: '10px 14px', marginBottom: '14px',
@@ -331,9 +354,16 @@ export function AfdBackfill() {
             pasta nova pra revisar antes de mover pra Processados.
           </div>
         </div>
-        <button style={s.startBtn} onClick={handleStart} disabled={isRunning || starting}>
-          {isRunning ? 'Em andamento…' : starting ? 'Iniciando…' : 'Iniciar extração retroativa'}
-        </button>
+        <div style={s.headerBtns}>
+          {job && !isRunning && (
+            <button style={s.resetBtn} onClick={handleReset} disabled={isRunning || resetting}>
+              {resetting ? 'Resetando…' : 'Resetar histórico'}
+            </button>
+          )}
+          <button style={s.startBtn} onClick={handleStart} disabled={isRunning || starting}>
+            {isRunning ? 'Em andamento…' : starting ? 'Iniciando…' : 'Iniciar extração retroativa'}
+          </button>
+        </div>
       </div>
 
       {error && <div style={s.errorBanner}>⚠️ {error}</div>}
@@ -381,11 +411,219 @@ export function AfdBackfill() {
   )
 }
 
+// Log de Leituras — acompanhamento diário de AFD (cron 02:00 no clock-proxy).
+// Mostra a extração de um dia por vez, pra conferir manualmente se faltou
+// alguma loja (status "skipped"/"failed"/"empty"). Não tem alerta automático
+// de propósito (pedido do André 03/12/2026) — é uma checagem manual.
+export function AfdDailyLog() {
+  const [dates, setDates]         = useState([])
+  const [selectedDate, setSelectedDate] = useState('')
+  const [log, setLog]             = useState(null)
+  const [notRun, setNotRun]       = useState(false)
+  const [loading, setLoading]     = useState(true)
+  const [error, setError]         = useState(null)
+  const [running, setRunning]     = useState(false)
+  const [manualDate, setManualDate] = useState('')
+
+  async function fetchDates() {
+    try {
+      const result = await api.rh.getAfdDailyLog()
+      const list = result?.dates || []
+      setDates(list)
+      if (!selectedDate && list.length > 0) setSelectedDate(list[0])
+      return list
+    } catch (err) {
+      setError(err.message || 'Erro ao listar datas.')
+      return []
+    }
+  }
+
+  async function fetchLog(date) {
+    if (!date) { setLog(null); setNotRun(false); return }
+    try {
+      const result = await api.rh.getAfdDailyLog(date)
+      setLog(result)
+      setNotRun(false)
+      setError(null)
+    } catch (err) {
+      setLog(null)
+      setNotRun(true)
+    }
+  }
+
+  useEffect(() => {
+    setLoading(true)
+    fetchDates().finally(() => setLoading(false))
+  }, [])
+
+  useEffect(() => {
+    if (selectedDate) fetchLog(selectedDate)
+  }, [selectedDate])
+
+  // Enquanto a leitura do dia selecionado está rodando (finishedAt ainda
+  // null), repolla pra acompanhar item por item sendo preenchido.
+  useEffect(() => {
+    if (!log || log.finishedAt) return
+    const interval = setInterval(() => fetchLog(selectedDate), 3000)
+    return () => clearInterval(interval)
+  }, [log, selectedDate])
+
+  async function handleRunManual() {
+    setRunning(true)
+    setError(null)
+    try {
+      const result = await api.rh.runAfdDaily(manualDate || undefined)
+      await fetchDates()
+      setSelectedDate(result.date)
+    } catch (err) {
+      setError(err.message || 'Erro ao disparar leitura manual.')
+    } finally {
+      setRunning(false)
+    }
+  }
+
+  const items = log?.items || []
+  const missing = items.filter(i => i.status === 'failed' || i.status === 'empty')
+  const isRunning = log && !log.finishedAt
+
+  const s = {
+    header: {
+      display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+      marginBottom: '14px', flexWrap: 'wrap', gap: '8px',
+    },
+    title: { fontSize: '14px', fontWeight: 700, color: 'var(--text, #e2e8f0)', margin: 0 },
+    desc: { fontSize: '12px', color: 'var(--text-muted, #94a3b8)', marginTop: '4px' },
+    controls: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '14px' },
+    select: {
+      padding: '6px 10px', background: 'var(--card-bg, #1e2530)', color: 'var(--text, #e2e8f0)',
+      border: '1px solid var(--border, #2d3748)', borderRadius: '6px', fontSize: '13px',
+    },
+    dateInput: {
+      padding: '5px 10px', background: 'var(--card-bg, #1e2530)', color: 'var(--text, #e2e8f0)',
+      border: '1px solid var(--border, #2d3748)', borderRadius: '6px', fontSize: '13px',
+    },
+    runBtn: {
+      padding: '6px 16px', background: 'var(--accent, #3b82f6)', color: '#fff',
+      border: 'none', borderRadius: '6px', fontSize: '13px', fontWeight: 600,
+      cursor: running ? 'not-allowed' : 'pointer', opacity: running ? 0.6 : 1,
+    },
+    errorBanner: {
+      background: 'rgba(248,113,113,0.12)', border: '1px solid var(--red, #f87171)',
+      borderRadius: '8px', padding: '10px 14px', marginBottom: '14px',
+      fontSize: '13px', color: 'var(--red, #f87171)',
+    },
+    missingBanner: {
+      background: 'rgba(251,191,36,0.12)', border: '1px solid var(--yellow, #fbbf24)',
+      borderRadius: '8px', padding: '10px 14px', marginBottom: '14px',
+      fontSize: '13px', color: 'var(--yellow, #fbbf24)',
+    },
+    summary: { fontSize: '13px', color: 'var(--text-muted, #94a3b8)', marginBottom: '12px' },
+    tableWrap: { overflowX: 'auto' },
+    table: { width: '100%', borderCollapse: 'collapse', fontSize: '13px' },
+    th: {
+      textAlign: 'left', padding: '8px 12px', background: 'var(--card-bg, #1e2530)',
+      color: 'var(--text-muted, #94a3b8)', fontWeight: 600, fontSize: '12px',
+      borderBottom: '1px solid var(--border, #2d3748)', whiteSpace: 'nowrap',
+    },
+    td: {
+      padding: '8px 12px', borderBottom: '1px solid var(--border, #2d3748)',
+      color: 'var(--text, #e2e8f0)', verticalAlign: 'middle',
+    },
+    tdMuted: {
+      padding: '8px 12px', borderBottom: '1px solid var(--border, #2d3748)',
+      color: 'var(--text-muted, #94a3b8)', fontSize: '12px', verticalAlign: 'middle',
+    },
+    empty: { padding: '32px', textAlign: 'center', color: 'var(--text-muted, #94a3b8)', fontSize: '14px' },
+  }
+
+  return (
+    <div>
+      <div style={s.header}>
+        <div>
+          <h4 style={s.title}>Log de Leituras (acompanhamento diário)</h4>
+          <div style={s.desc}>
+            Automação roda sozinha todo dia às 02:00 e baixa o dia anterior de cada loja
+            (exceto Niterói Plaza). Filtre por dia pra conferir se faltou alguma leitura.
+          </div>
+        </div>
+      </div>
+
+      <div style={s.controls}>
+        {dates.length > 0 && (
+          <select style={s.select} value={selectedDate} onChange={e => setSelectedDate(e.target.value)}>
+            {dates.map(d => <option key={d} value={d}>{d}</option>)}
+          </select>
+        )}
+        <input
+          type="date"
+          style={s.dateInput}
+          value={manualDate}
+          onChange={e => setManualDate(e.target.value)}
+        />
+        <button style={s.runBtn} onClick={handleRunManual} disabled={running}>
+          {running ? 'Disparando…' : 'Rodar leitura desse dia'}
+        </button>
+      </div>
+
+      {error && <div style={s.errorBanner}>⚠️ {error}</div>}
+
+      {!loading && notRun && (
+        <div style={s.empty}>Nenhuma leitura registrada pra esse dia ainda.</div>
+      )}
+
+      {!loading && !notRun && !log && dates.length === 0 && (
+        <div style={s.empty}>Nenhuma leitura diária rodou ainda.</div>
+      )}
+
+      {log && items.length > 0 && missing.length > 0 && (
+        <div style={s.missingBanner}>
+          ⚠️ Faltou leitura em {missing.length} loja{missing.length !== 1 ? 's' : ''} no dia {log.date}: {missing.map(m => m.store).join(', ')}
+        </div>
+      )}
+
+      {log && (
+        <div style={s.summary}>
+          {items.filter(i => i.status === 'done').length}/{items.filter(i => i.status !== 'skipped').length} concluída{items.length !== 1 ? 's' : ''}
+          {isRunning ? ' · em andamento…' : ''}
+          {log.startedAt ? ` · iniciado em ${formatDateTime(log.startedAt)}` : ''}
+        </div>
+      )}
+
+      {log && items.length > 0 && (
+        <div style={s.tableWrap}>
+          <table style={s.table}>
+            <thead>
+              <tr>
+                <th style={s.th}>Loja</th>
+                <th style={s.th}>Status</th>
+                <th style={s.th}>Detalhe</th>
+              </tr>
+            </thead>
+            <tbody>
+              {items.map((item, i) => (
+                <tr key={item.ip} style={{ background: i % 2 === 0 ? 'transparent' : 'rgba(255,255,255,0.02)' }}>
+                  <td style={s.td}>{item.store}</td>
+                  <td style={s.td}>{AFD_STATUS_LABEL[item.status] ?? item.status}</td>
+                  <td style={s.tdMuted}>
+                    {(item.status === 'failed' || item.status === 'empty' || item.status === 'skipped') ? item.error : ''}
+                    {(item.status === 'done' || item.status === 'empty') && item.filePath ? item.filePath.split('\\').pop() : ''}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  )
+}
+
 const TABS = [
   { key: 'clocks',     label: 'Status dos Relógios' },
   { key: 'employees',  label: 'Funcionários' },
   { key: 'audit',      label: 'Auditoria LGPD' },
   { key: 'afd',        label: 'Extração AFD' },
+  { key: 'afdLog',     label: 'Log de Leituras' },
 ]
 
 export function RhModule({ onClose }) {
@@ -492,6 +730,7 @@ export function RhModule({ onClose }) {
           {activeTab === 'employees' && <EmployeeTable />}
           {activeTab === 'audit'     && <AuditLog />}
           {activeTab === 'afd'       && <AfdBackfill />}
+          {activeTab === 'afdLog'    && <AfdDailyLog />}
         </div>
       </div>
     </div>

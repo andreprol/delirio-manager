@@ -31,7 +31,9 @@ function callClockProxy(path, body, method = 'POST') {
     const options = {
       hostname: url.hostname,
       port:     url.port || (url.protocol === 'https:' ? 443 : 80),
-      path:     url.pathname,
+      // pathname sozinho descartava querystring — toda rota existente até
+      // agora só usava path puro, mas o log diário de AFD precisa de ?date=.
+      path:     url.pathname + url.search,
       method,
       headers: {
         'Authorization': `Bearer ${CLOCK_PROXY_TOKEN}`,
@@ -337,6 +339,29 @@ router.get('/afd/backfill/:jobId', async (req, res) => {
   }
 });
 
+// POST /api/rh/afd/backfill/reset — limpa o histórico do backfill retroativo
+// (Jun–Nov/2026) exibido na tela "Extração AFD" — a partir de agora o
+// acompanhamento é só a automação diária (/afd/daily/*). Não apaga os
+// arquivos já baixados, só o estado do job que a tela lê.
+router.post('/afd/backfill/reset', async (req, res) => {
+  if (!CLOCK_PROXY_TOKEN) {
+    return res.status(500).json({ error: 'CLOCK_PROXY_TOKEN nao configurado' });
+  }
+  try {
+    const result = await callClockProxy('/rh/afd/backfill/reset', {});
+    res.json(result);
+  } catch (err) {
+    if (err.statusCode && err.statusCode < 500) {
+      return res.status(err.statusCode).json(err.body || { error: err.message });
+    }
+    res.status(502).json({
+      error:  'Falha ao conectar com o clock-proxy',
+      detail: err.message,
+      hint:   `Verifique se o Servidor Skill esta acessivel em ${CLOCK_PROXY_URL}`,
+    });
+  }
+});
+
 // GET /api/rh/afd/backfill — status do ultimo backfill (sem precisar guardar jobId)
 router.get('/afd/backfill', async (req, res) => {
   if (!CLOCK_PROXY_TOKEN) {
@@ -347,6 +372,53 @@ router.get('/afd/backfill', async (req, res) => {
     res.json(result);
   } catch (err) {
     res.status(502).json({ error: 'Falha ao conectar com o clock-proxy', detail: err.message });
+  }
+});
+
+// ── Acompanhamento diário de AFD (02:00) ────────────────────────────────────
+// POST /api/rh/afd/daily/run
+// Body: { date?: 'AAAA-MM-DD' } — dispara manualmente a leitura de um dia
+// específico (default: ontem). O clock-proxy roda o cron diário sozinho às
+// 02:00 — este endpoint é pro disparo manual (ex: dias que ficaram pra trás).
+router.post('/afd/daily/run', async (req, res) => {
+  const { date } = req.body || {};
+  if (!CLOCK_PROXY_TOKEN) {
+    return res.status(500).json({ error: 'CLOCK_PROXY_TOKEN nao configurado' });
+  }
+  try {
+    const { _statusCode, ...result } = await callClockProxy('/rh/afd/daily/run', { date });
+    res.status(202).json(result);
+  } catch (err) {
+    if (err.statusCode && err.statusCode < 500) {
+      return res.status(err.statusCode).json(err.body || { error: err.message });
+    }
+    res.status(502).json({
+      error:  'Falha ao conectar com o clock-proxy',
+      detail: err.message,
+      hint:   `Verifique se o Servidor Skill esta acessivel em ${CLOCK_PROXY_URL}`,
+    });
+  }
+});
+
+// GET /api/rh/afd/daily/log?date=AAAA-MM-DD — log de um dia específico
+// GET /api/rh/afd/daily/log (sem date)       — lista as datas com log disponível
+router.get('/afd/daily/log', async (req, res) => {
+  if (!CLOCK_PROXY_TOKEN) {
+    return res.status(500).json({ error: 'CLOCK_PROXY_TOKEN nao configurado' });
+  }
+  const qs = req.query.date ? `?date=${encodeURIComponent(req.query.date)}` : '';
+  try {
+    const result = await callClockProxy(`/rh/afd/daily/log${qs}`, null, 'GET');
+    res.json(result);
+  } catch (err) {
+    if (err.statusCode === 404) {
+      return res.status(404).json(err.body || { status: 'not_run' });
+    }
+    res.status(502).json({
+      error:  'Falha ao conectar com o clock-proxy',
+      detail: err.message,
+      hint:   `Verifique se o Servidor Skill esta acessivel em ${CLOCK_PROXY_URL}`,
+    });
   }
 });
 

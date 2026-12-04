@@ -6,6 +6,7 @@ vi.mock('../api', () => ({
     rh: {
       startAfdBackfill:     vi.fn(),
       getAfdBackfillStatus: vi.fn(),
+      resetAfdBackfill:     vi.fn(),
     },
   },
 }))
@@ -107,5 +108,72 @@ describe('AfdBackfill — tabela de progresso', () => {
     api.rh.getAfdBackfillStatus.mockResolvedValue(JOB_EM_ANDAMENTO)
     render(<AfdBackfill />)
     await waitFor(() => expect(screen.getByRole('button', { name: /em andamento/i })).toBeDisabled())
+  })
+
+  it('backfill em andamento → botão de resetar nem aparece (evita resetar durante a extração)', async () => {
+    api.rh.getAfdBackfillStatus.mockResolvedValue(JOB_EM_ANDAMENTO)
+    render(<AfdBackfill />)
+    await waitFor(() => expect(screen.getByRole('button', { name: /em andamento/i })).toBeInTheDocument())
+    expect(screen.queryByRole('button', { name: /resetar histórico/i })).not.toBeInTheDocument()
+  })
+})
+
+describe('AfdBackfill — resetar histórico', () => {
+  const JOB_CONCLUIDO = {
+    status: 'done',
+    startedAt: '2026-11-20T10:00:00.000Z',
+    items: [
+      { ip: '192.168.14.151', store: 'Metro', year: 2026, month: 6, status: 'done', filePath: 'Z:\\x\\Ponto_Metro.txt' },
+    ],
+  }
+
+  it('sem job anterior → botão de resetar nem aparece', async () => {
+    api.rh.getAfdBackfillStatus.mockResolvedValue({ status: 'none' })
+    render(<AfdBackfill />)
+    await waitFor(() => expect(screen.getByText(/nenhuma extração retroativa rodada ainda/i)).toBeInTheDocument())
+    expect(screen.queryByRole('button', { name: /resetar histórico/i })).not.toBeInTheDocument()
+  })
+
+  it('confirma e clica em "Resetar histórico" → chama resetAfdBackfill e reconsulta o status', async () => {
+    window.confirm = vi.fn(() => true)
+    api.rh.getAfdBackfillStatus.mockResolvedValue(JOB_CONCLUIDO)
+    api.rh.resetAfdBackfill.mockResolvedValue({ ok: true })
+
+    render(<AfdBackfill />)
+    await waitFor(() => expect(screen.getByRole('button', { name: /resetar histórico/i })).toBeInTheDocument())
+
+    // Só muda a resposta da próxima consulta depois que o estado "concluído"
+    // já renderizou — senão o 2º valor é consumido cedo demais (o efeito
+    // re-pollа sempre que job?.status muda, não só a cada 4s).
+    api.rh.getAfdBackfillStatus.mockResolvedValue({ status: 'none' })
+    fireEvent.click(screen.getByRole('button', { name: /resetar histórico/i }))
+
+    expect(window.confirm).toHaveBeenCalled()
+    await waitFor(() => expect(api.rh.resetAfdBackfill).toHaveBeenCalled())
+    await waitFor(() => expect(screen.getByText(/nenhuma extração retroativa rodada ainda/i)).toBeInTheDocument())
+  })
+
+  it('cancela a confirmação → não chama resetAfdBackfill', async () => {
+    window.confirm = vi.fn(() => false)
+    api.rh.getAfdBackfillStatus.mockResolvedValue(JOB_CONCLUIDO)
+
+    render(<AfdBackfill />)
+    await waitFor(() => expect(screen.getByRole('button', { name: /resetar histórico/i })).toBeInTheDocument())
+    fireEvent.click(screen.getByRole('button', { name: /resetar histórico/i }))
+
+    expect(window.confirm).toHaveBeenCalled()
+    expect(api.rh.resetAfdBackfill).not.toHaveBeenCalled()
+  })
+
+  it('reset falha → exibe banner de erro', async () => {
+    window.confirm = vi.fn(() => true)
+    api.rh.getAfdBackfillStatus.mockResolvedValue(JOB_CONCLUIDO)
+    api.rh.resetAfdBackfill.mockRejectedValue(new Error('Não dá pra resetar com um backfill em andamento.'))
+
+    render(<AfdBackfill />)
+    await waitFor(() => expect(screen.getByRole('button', { name: /resetar histórico/i })).toBeInTheDocument())
+    fireEvent.click(screen.getByRole('button', { name: /resetar histórico/i }))
+
+    await waitFor(() => expect(screen.getByText(/não dá pra resetar com um backfill em andamento/i)).toBeInTheDocument())
   })
 })
