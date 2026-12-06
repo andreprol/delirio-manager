@@ -141,7 +141,8 @@ $syncScript = "mkdir -p /opt/dt-manager/public/downloads && curl -sf '$exeUrl' -
 foreach ($vm in @("vm-dt-manager", "vm-dt-manager-2")) {
     Write-Host "  -> $vm" -ForegroundColor Cyan
     $result = az vm run-command invoke --resource-group rg-dt-manager --name $vm --command-id RunShellScript --scripts $syncScript --query "value[0].message" -o tsv
-    if ($result -notmatch "OK_SYNC") { throw "Falha ao sincronizar $vm`: $result" }
+    $resultStr = $result -join "`n" # az pode devolver array (multilinha); -notmatch em array sempre verdadeiro
+    if ($resultStr -notmatch "OK_SYNC") { throw "Falha ao sincronizar $vm`: $resultStr" }
 }
 az storage blob delete --container-name $blobContainer --name $exeBlobName -o none
 az storage blob delete --container-name $blobContainer --name $ymlBlobName -o none
