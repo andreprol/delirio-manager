@@ -16,7 +16,7 @@ const (
 	ServiceName        = "DelirioAgent"
 	ServiceDisplayName = "Delirio Manager Agent"
 	ServiceDescription = "Agente de monitoramento Delirio Tropical. Coleta metricas do sistema e executa comandos remotos autorizados pelo servidor central."
-	Version            = "1.10.7" // minor: mousewheel -- rolagem do operador (mouse/trackpad) encaminhada pro remoto via MOUSEEVENTF_WHEEL, antes só dava pra arrastar a barra manualmente
+	Version            = "1.10.8" // fix: self-heal de recovery (restart on failure) do proprio servico a cada start -- AUXILIAR-ASS parou (saida limpa 0x0) e nao reiniciou sozinho
 )
 
 func main() {
@@ -119,11 +119,8 @@ func installService() error {
 	defer s.Close()
 
 	// Configura recuperacao automatica em caso de falha
-	s.SetRecoveryActions([]mgr.RecoveryAction{ //nolint:errcheck
-		{Type: mgr.ServiceRestart, Delay: 5000},  // 5s
-		{Type: mgr.ServiceRestart, Delay: 10000}, // 10s
-		{Type: mgr.ServiceRestart, Delay: 30000}, // 30s
-	}, 86400) // reset contador apos 1 dia
+	s.SetRecoveryActions(recoveryActions(), 86400) //nolint:errcheck // reset contador apos 1 dia
+	s.SetRecoveryActionsOnNonCrashFailures(true)   //nolint:errcheck
 
 	// Registra no Event Log do Windows
 	eventlog.InstallAsEventCreate(ServiceName, eventlog.Error|eventlog.Warning|eventlog.Info) //nolint:errcheck
