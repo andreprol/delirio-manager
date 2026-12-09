@@ -92,3 +92,11 @@ delirio-caixa/.secrets/
 # Delirio Manager — segredos (adminSecret local, NUNCA commitar -- repo é
 # público no GitHub, ver 14/09/2026 no topo deste arquivo)
 /.secrets/
+
+# Delirio Manager — prototipo driver IDD (agent/driver-idd/): build artifacts
+# do MSBuild/WDK, nunca o codigo fonte (Driver.cpp/.h, .sln, .vcxproj ficam).
+agent/driver-idd/**/x64/
+agent/driver-idd/**/.vs/
+agent/driver-idd/**/obj/
+agent/driver-idd/**/*.pdb
+agent/driver-idd/**/*.cer

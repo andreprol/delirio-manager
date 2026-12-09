@@ -64,6 +64,19 @@ func newDXGIScreenCapturerStub() (screenCapturer, error) {
 	return nil, errors.New("captura DXGI ainda não implementada neste build")
 }
 
+// newIddScreenCapturerFn: mesmo papel de newDXGIScreenCapturerFn, pro
+// backend IDD (screencapture_idd_windows.go) — IDD é tentado ANTES de DXGI
+// na cadeia (ver newScreenCapturer), por ser o único dos 3 backends que não
+// depende do desktop/sessão ativa (ver screencapture_idd_windows.go pro
+// porquê). Stub aqui garante que, se por algum motivo o arquivo _windows.go
+// não for linkado, a cadeia cai pra DXGI sem quebrar — mesma defesa já
+// usada pro DXGI vs. GDI.
+var newIddScreenCapturerFn = newIddScreenCapturerStub
+
+func newIddScreenCapturerStub() (screenCapturer, error) {
+	return nil, errors.New("captura IDD ainda não implementada neste build")
+}
+
 // newScreenCapturer escolhe o backend de captura: tenta DXGI primeiro, cai
 // pro GDI em qualquer falha (criação ou bounds mismatch) — nunca propaga
 // erro pro chamador, o pior caso sempre converge pro GDI já validado em
@@ -81,6 +94,20 @@ func newScreenCapturer() (capturer screenCapturer, backend string) {
 // mockável lá, e não deveria virar var só por causa deste teste — é código
 // de produção real, compartilhado com input_windows.go).
 func newScreenCapturerWithGDIBounds(gdiBounds func() (int, int)) (capturer screenCapturer, backend string) {
+	if iddCap, err := newIddScreenCapturerFn(); err == nil {
+		iddW, iddH := iddCap.Bounds()
+		gdiW, gdiH := gdiBounds()
+		if iddW == gdiW && iddH == gdiH {
+			return iddCap, "idd"
+		}
+		logWarn(fmt.Sprintf(
+			"captura: IDD reporta %dx%d mas a tela real (GDI) é %dx%d — caindo pra DXGI/GDI",
+			iddW, iddH, gdiW, gdiH))
+		iddCap.Close()
+	} else {
+		logWarn(fmt.Sprintf("captura: IDD indisponível (%v) — usando DXGI/GDI", err))
+	}
+
 	dxgiCap, err := newDXGIScreenCapturerFn()
 	if err != nil {
 		logWarn(fmt.Sprintf("captura: DXGI indisponível (%v) — usando GDI", err))

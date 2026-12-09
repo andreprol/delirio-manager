@@ -32,7 +32,21 @@ func withDXGIStub(t *testing.T, fn func() (screenCapturer, error)) {
 	t.Cleanup(func() { newDXGIScreenCapturerFn = original })
 }
 
+// withIddStub: mesmo papel de withDXGIStub, pro backend IDD
+// (screencapture_idd_windows.go) — IDD é tentado ANTES de DXGI em
+// newScreenCapturerWithGDIBounds, então todo teste que exercita essa cadeia
+// precisa mockar newIddScreenCapturerFn, nunca deixar rodar a implementação
+// real (que tentaria SwDeviceCreate de verdade contra um driver que não
+// existe no ambiente de teste/CI).
+func withIddStub(t *testing.T, fn func() (screenCapturer, error)) {
+	t.Helper()
+	original := newIddScreenCapturerFn
+	newIddScreenCapturerFn = fn
+	t.Cleanup(func() { newIddScreenCapturerFn = original })
+}
+
 func TestNewScreenCapturer_DXGIFailsFallsBackToGDI(t *testing.T) {
+	withIddStub(t, func() (screenCapturer, error) { return nil, errors.New("IDD não instalado") })
 	withDXGIStub(t, func() (screenCapturer, error) {
 		return nil, errors.New("sem D3D11 compatível")
 	})
@@ -46,7 +60,29 @@ func TestNewScreenCapturer_DXGIFailsFallsBackToGDI(t *testing.T) {
 	}
 }
 
+// TestNewScreenCapturer_UsesIddWhenAvailable cobre o caso feliz da cadeia:
+// IDD disponível e com bounds batendo com o GDI vence DXGI/GDI — é tentado
+// primeiro em newScreenCapturerWithGDIBounds por ser o único backend que
+// não depende do desktop/sessão ativa (ver screencapture_idd_windows.go).
+func TestNewScreenCapturer_UsesIddWhenAvailable(t *testing.T) {
+	fake := &fakeDXGICapturer{w: 1920, h: 1080}
+	withIddStub(t, func() (screenCapturer, error) { return fake, nil })
+	withDXGIStub(t, func() (screenCapturer, error) {
+		t.Fatal("não deveria nem tentar DXGI quando o IDD já está disponível")
+		return nil, nil
+	})
+
+	cap, backend := newScreenCapturerWithGDIBounds(func() (int, int) { return 1920, 1080 })
+	if backend != "idd" {
+		t.Errorf("backend = %q, want idd", backend)
+	}
+	if cap != screenCapturer(fake) {
+		t.Error("esperava que o capturer devolvido fosse o fake IDD")
+	}
+}
+
 func TestNewScreenCapturer_BoundsMatchUsesDXGI(t *testing.T) {
+	withIddStub(t, func() (screenCapturer, error) { return nil, errors.New("IDD não instalado") })
 	fake := &fakeDXGICapturer{w: 1920, h: 1080}
 	withDXGIStub(t, func() (screenCapturer, error) { return fake, nil })
 
@@ -68,6 +104,7 @@ func TestNewScreenCapturer_BoundsMatchUsesDXGI(t *testing.T) {
 // numa máquina com GPU dupla), cai pro GDI em vez de deixar captura e
 // clique discordando do tamanho real.
 func TestNewScreenCapturer_BoundsMismatchFallsBackToGDI(t *testing.T) {
+	withIddStub(t, func() (screenCapturer, error) { return nil, errors.New("IDD não instalado") })
 	fake := &fakeDXGICapturer{w: 1024, h: 768}
 	withDXGIStub(t, func() (screenCapturer, error) { return fake, nil })
 
