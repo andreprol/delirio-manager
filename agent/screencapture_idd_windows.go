@@ -7,6 +7,7 @@ import (
 	"image"
 	"image/jpeg"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -71,7 +72,15 @@ type iddFrameHeader struct {
 	FrameSeq    uint64
 }
 
-const iddFrameHeaderSize = 32 // sizeof(iddFrameHeader) — checado em init()
+const iddFrameHeaderSize = 32
+
+// iddDriverHardwareID TEM que bater com o hw-id do [Models] do .inf instalado
+// (agent/driver-idd/IddSampleDriver/IddSampleDriver.inf: "IddSampleDriver").
+// Antes era "DelirioIddDriver": o Windows criava o software device SEM driver
+// nenhum -> nunca havia adapter IddCx nem monitor (visto ao vivo 10/12/2026
+// na AUXILIAR-ASS: QDC_ALL_PATHS nunca subia). Quando o driver for renomeado
+// pra versão definitiva, mudar os dois lados juntos.
+const iddDriverHardwareID = "IddSampleDriver" // sizeof(iddFrameHeader) — checado em init()
 
 func init() {
 	if unsafe.Sizeof(iddFrameHeader{}) != iddFrameHeaderSize {
@@ -88,10 +97,137 @@ var (
 	procWaitForSingleObject = kernel32.NewProc("WaitForSingleObject")
 	procReleaseMutex        = kernel32.NewProc("ReleaseMutex")
 
-	swdeviceDLL      = syscall.NewLazyDLL("swdevice.dll")
+	// SwDeviceCreate/SwDeviceClose vivem em Cfgmgr32.dll, expostos via o API
+	// Set "api-ms-win-devices-swdevice-l1-1-0.dll" -- esse nome nunca existe
+	// como arquivo real em System32 (contrato virtual, resolvido pelo loader
+	// via apisetschema.dll), diferente de "swdevice.dll" (nome que não existe
+	// em lugar nenhum, nem resolvido pelo API Set).
+	swdeviceDLL        = syscall.NewLazyDLL("api-ms-win-devices-swdevice-l1-1-0.dll")
 	procSwDeviceCreate = swdeviceDLL.NewProc("SwDeviceCreate")
 	procSwDeviceClose  = swdeviceDLL.NewProc("SwDeviceClose")
+
+	procSetDisplayConfig            = user32.NewProc("SetDisplayConfig")
+	procGetDisplayConfigBufferSizes = user32.NewProc("GetDisplayConfigBufferSizes")
+	procQueryDisplayConfig          = user32.NewProc("QueryDisplayConfig")
 )
+
+// iddDisabledInProcess: depois da 1a falha do IDD neste processo, as
+// próximas sessões/reconexões vão direto pra DXGI/GDI -- senão cada
+// reconexão pagaria até ~20s de espera e reaplicaria EXTEND+remoção do
+// monitor (tela piscando no terminal da loja). Achado do code-reviewer 10/12.
+var iddDisabledInProcess atomic.Bool
+
+// iddActive: 1 capturer IDD por processo. Sessão ao vivo + screenshot avulso
+// criando ao mesmo tempo roubariam o callback um do outro e podiam deixar o
+// EXTEND permanente (achado ALTO do code-reviewer, rodada 2). O 2o cai pra
+// DXGI/GDI. Liberado no Close (depois do restore da topologia).
+var iddActive atomic.Bool
+
+func disableIddForProcess(reason string) {
+	if !iddDisabledInProcess.Swap(true) {
+		logWarn("captura IDD: desativada até o agent reiniciar -- " + reason)
+	}
+}
+
+// Flags de SetDisplayConfig (wingdi.h) -- equivalente programático do
+// Win+P -> "Estender".
+const (
+	sdcTopologyInternal = 0x00000001
+	sdcTopologyClone    = 0x00000002
+	sdcTopologyExtend   = 0x00000004
+	sdcTopologyExternal = 0x00000008
+	sdcApply            = 0x00000080
+
+	qdcAllPaths               = 0x00000001
+	qdcDatabaseCurrent        = 0x00000004
+	displayConfigPathInfoSize = 72 // sizeof(DISPLAYCONFIG_PATH_INFO)
+	displayConfigModeInfoSize = 64 // sizeof(DISPLAYCONFIG_MODE_INFO)
+)
+
+// iddCurrentTopology devolve o preset de topologia ativo (INTERNAL/CLONE/
+// EXTEND/EXTERNAL -- mesmos valores das flags SDC_TOPOLOGY_*), lido ANTES
+// de criar o monitor virtual, pra restaurar depois. Sem isso um EXTEND
+// aplicado sobre os monitores físicos (ex.: caixa com 2 telas em Duplicar)
+// ficaria gravado no banco de topologia do Windows mesmo após remover o
+// IDD e após reboot (achado CRÍTICO do code-reviewer 10/12).
+func iddCurrentTopology() (uint32, error) {
+	if err := procGetDisplayConfigBufferSizes.Find(); err != nil {
+		return 0, fmt.Errorf("resolver GetDisplayConfigBufferSizes: %w", err)
+	}
+	if err := procQueryDisplayConfig.Find(); err != nil {
+		return 0, fmt.Errorf("resolver QueryDisplayConfig: %w", err)
+	}
+	var nPaths, nModes uint32
+	r, _, _ := procGetDisplayConfigBufferSizes.Call(qdcDatabaseCurrent,
+		uintptr(unsafe.Pointer(&nPaths)), uintptr(unsafe.Pointer(&nModes)))
+	if int32(r) != 0 {
+		return 0, fmt.Errorf("GetDisplayConfigBufferSizes: erro Win32 %d", int32(r))
+	}
+	paths := make([]byte, (nPaths+1)*displayConfigPathInfoSize)
+	modes := make([]byte, (nModes+1)*displayConfigModeInfoSize)
+	var topo uint32
+	r, _, _ = procQueryDisplayConfig.Call(qdcDatabaseCurrent,
+		uintptr(unsafe.Pointer(&nPaths)), uintptr(unsafe.Pointer(&paths[0])),
+		uintptr(unsafe.Pointer(&nModes)), uintptr(unsafe.Pointer(&modes[0])),
+		uintptr(unsafe.Pointer(&topo)))
+	if int32(r) != 0 {
+		return 0, fmt.Errorf("QueryDisplayConfig: erro Win32 %d", int32(r))
+	}
+	switch topo {
+	case sdcTopologyInternal, sdcTopologyClone, sdcTopologyExtend, sdcTopologyExternal:
+		return topo, nil
+	}
+	return 0, fmt.Errorf("QueryDisplayConfig: topologia desconhecida %d", topo)
+}
+
+// iddPathCount: nº de paths possíveis (QDC_ALL_PATHS) -- sobe quando o
+// monitor virtual chega e volta quando ele sai. Usado pra só estender
+// DEPOIS que o IDD entrou e só restaurar DEPOIS que ele saiu, em vez de
+// estimar por tempo (achados MÉDIO do code-reviewer, rodada 2).
+func iddPathCount() (uint32, error) {
+	var nPaths, nModes uint32
+	for attempt := 0; attempt < 3; attempt++ {
+		r, _, _ := procGetDisplayConfigBufferSizes.Call(qdcAllPaths,
+			uintptr(unsafe.Pointer(&nPaths)), uintptr(unsafe.Pointer(&nModes)))
+		if int32(r) == 0 {
+			return nPaths, nil
+		}
+		if int32(r) != 122 { // ERROR_INSUFFICIENT_BUFFER: hotplug no meio, tenta de novo
+			return 0, fmt.Errorf("GetDisplayConfigBufferSizes(ALL_PATHS): erro Win32 %d", int32(r))
+		}
+	}
+	return 0, errors.New("GetDisplayConfigBufferSizes(ALL_PATHS): topologia mudando sem parar")
+}
+
+// iddApplyTopology aplica um preset SDC_TOPOLOGY_* (restauração).
+func iddApplyTopology(topo uint32) error {
+	r, _, _ := procSetDisplayConfig.Call(0, 0, 0, 0, uintptr(topo|sdcApply))
+	if int32(r) != 0 {
+		return fmt.Errorf("SetDisplayConfig(topologia %d): erro Win32 %d", topo, int32(r))
+	}
+	return nil
+}
+
+// iddExtendDesktop pede ao Windows pra estender a área de trabalho pra todos
+// os monitores conectados, incluindo o virtual recém-criado pelo
+// SwDeviceCreate. Sem isso o monitor IDD existe mas fica FORA da topologia
+// ativa e o DWM nunca chama AssignSwapChain -> driver nunca cria o canal de
+// frame (visto ao vivo na AUXILIAR-ASS 10/12/2026: OpenFileMappingW "arquivo
+// não encontrado", e Configurações de exibição mostrando 1 tela só). O
+// DisplaySwitch /extend da Fase C não resolve: roda antes do device existir
+// (ele só nasce aqui) e como SYSTEM, fora da sessão do usuário. Tem que rodar
+// no companion (sessão interativa), que é quem chama esta função.
+func iddExtendDesktop() error {
+	if err := procSetDisplayConfig.Find(); err != nil {
+		return fmt.Errorf("resolver SetDisplayConfig: %w", err)
+	}
+	ret, _, _ := procSetDisplayConfig.Call(0, 0, 0, 0, sdcTopologyExtend|sdcApply)
+	// LONG: só os 32 bits baixos de RAX valem no x64.
+	if r := int32(ret); r != 0 {
+		return fmt.Errorf("SetDisplayConfig(EXTEND): erro Win32 %d", r)
+	}
+	return nil
+}
 
 const (
 	fileMapWrite  = 0x2
@@ -158,6 +294,12 @@ type iddScreenCapturer struct {
 	bgraBuf []byte
 	rgbaImg *image.RGBA
 
+	// savedTopology: preset SDC_TOPOLOGY_* de antes do monitor virtual;
+	// extended: nós aplicamos EXTEND (só então Close restaura).
+	savedTopology uint32
+	basePaths     uint32 // QDC_ALL_PATHS antes do monitor virtual
+	extended      bool
+
 	closed bool
 	mu     sync.Mutex // CaptureJPEG/Close nunca devem correr concorrentemente — mesma cautela de runtime.LockOSThread no DXGI, aqui por outro motivo (handles do Windows não são seguros pra Close() enquanto uma captura está em andamento)
 
@@ -202,6 +344,76 @@ func iddCreateCallback(hSwDevice uintptr, createResult uintptr, pContext uintptr
 // newScreenCapturerWithGDIBounds (screencapture_backend_windows.go) decide
 // o fallback pra DXGI/GDI, igual já faz hoje entre DXGI e GDI.
 func newIddScreenCapturer() (*iddScreenCapturer, error) {
+	if iddDisabledInProcess.Load() {
+		return nil, errors.New("IDD desativada neste processo após falha anterior")
+	}
+	if !iddActive.CompareAndSwap(false, true) {
+		return nil, errors.New("IDD já em uso por outra captura neste processo")
+	}
+	c, err := newIddScreenCapturerOnce()
+	if err != nil {
+		// caminhos de erro já chamaram c.Close() (que libera) quando havia
+		// device; Store(false) aqui cobre os que falham antes disso.
+		iddActive.Store(false)
+		disableIddForProcess(err.Error())
+	}
+	return c, err
+}
+
+// iddResolveSwDeviceProcs: Load/Find explícitos (erro, nunca panic) -- ver
+// comentário em newIddScreenCapturerOnce.
+func iddResolveSwDeviceProcs() error {
+	if err := swdeviceDLL.Load(); err != nil {
+		return fmt.Errorf("carregar %s: %w", swdeviceDLL.Name, err)
+	}
+	if err := procSwDeviceCreate.Find(); err != nil {
+		return fmt.Errorf("resolver SwDeviceCreate: %w", err)
+	}
+	if err := procSwDeviceClose.Find(); err != nil {
+		return fmt.Errorf("resolver SwDeviceClose: %w", err)
+	}
+	return nil
+}
+
+// snapshotTopology guarda a topologia e a contagem de paths ANTES do
+// monitor virtual existir: é isso que Close restaura/espera. Sem conseguir
+// ler, não arrisca mexer na topologia: aborta o IDD.
+func (c *iddScreenCapturer) snapshotTopology() error {
+	topo, err := iddCurrentTopology()
+	if err != nil {
+		return fmt.Errorf("ler topologia atual (necessária pra restaurar depois): %w", err)
+	}
+	basePaths, err := iddPathCount()
+	if err != nil {
+		return fmt.Errorf("contar paths de vídeo antes do IDD: %w", err)
+	}
+	c.savedTopology = topo
+	c.basePaths = basePaths
+	return nil
+}
+
+// waitIddCreateCallback espera a confirmação assíncrona do SwDeviceCreate.
+func waitIddCreateCallback() error {
+	select {
+	case err := <-iddPendingCreateResult:
+		return err
+	case <-time.After(10 * time.Second):
+		return errors.New("SwDeviceCreate: timeout esperando confirmação do device")
+	}
+}
+
+func newIddScreenCapturerOnce() (*iddScreenCapturer, error) {
+	// LazyDLL.Load()/LazyProc.Find() devolvem error; LazyProc.Call sozinho
+	// faz panic se o DLL/símbolo não resolver -- diferente de user32/kernel32/
+	// gdi32 (sempre presentes, panic aceitável), o API Set do swdevice pode
+	// faltar em builds/edições específicas. Checar aqui ANTES de qualquer
+	// Call real garante que essa função sempre devolve error (nunca panic),
+	// preservando o fallback pra DXGI/GDI que newScreenCapturerWithGDIBounds
+	// espera (achado em code review, 10/12/2026).
+	if err := iddResolveSwDeviceProcs(); err != nil {
+		return nil, err
+	}
+
 	instanceID, err := syscall.UTF16FromString("DelirioIddDriver")
 	if err != nil {
 		return nil, fmt.Errorf("instanceID UTF16: %w", err)
@@ -212,8 +424,8 @@ func newIddScreenCapturer() (*iddScreenCapturer, error) {
 	}
 	c := &iddScreenCapturer{
 		instanceIDBuf:    instanceID,
-		hardwareIDsBuf:   utf16MultiSz("DelirioIddDriver"),
-		compatibleIDsBuf: utf16MultiSz("DelirioIddDriver"),
+		hardwareIDsBuf:   utf16MultiSz(iddDriverHardwareID),
+		compatibleIDsBuf: utf16MultiSz(iddDriverHardwareID),
 		descriptionBuf:   description,
 	}
 
@@ -224,6 +436,17 @@ func newIddScreenCapturer() (*iddScreenCapturer, error) {
 		PszzCompatibleIDs:    &c.compatibleIDsBuf[0],
 		CapabilityFlags:      swDeviceCapabilitiesSilentInstall | swDeviceCapabilitiesNoDisplayInUI | swDeviceCapabilitiesDriverRequired,
 		PszDeviceDescription: &c.descriptionBuf[0],
+	}
+
+	if err := c.snapshotTopology(); err != nil {
+		return nil, err
+	}
+
+	// Resultado atrasado de uma criação anterior que deu timeout não pode
+	// ser lido como se fosse desta (canal com buffer 1).
+	select {
+	case <-iddPendingCreateResult:
+	default:
 	}
 
 	enumeratorName, _ := syscall.UTF16PtrFromString("DelirioIddDriver")
@@ -243,18 +466,14 @@ func newIddScreenCapturer() (*iddScreenCapturer, error) {
 		return nil, fmt.Errorf("SwDeviceCreate: HRESULT 0x%08X (driver IDD instalado?)", uint32(ret))
 	}
 
-	select {
-	case err := <-iddPendingCreateResult:
-		if err != nil {
-			return nil, err
-		}
-	case <-time.After(10 * time.Second):
-		return nil, errors.New("SwDeviceCreate: timeout esperando confirmação do device")
-	}
 	c.hSwDevice = hSwDevice
+	if err := waitIddCreateCallback(); err != nil {
+		c.Close() // não vaza o handle do device
+		return nil, err
+	}
 
 	if err := c.openFrameChannel(); err != nil {
-		c.closeSwDevice()
+		c.Close() // remove o monitor E restaura a topologia original
 		return nil, err
 	}
 
@@ -268,11 +487,32 @@ func newIddScreenCapturer() (*iddScreenCapturer, error) {
 // PRIMEIRO frame real do DWM (AssignSwapChain), o que pode demorar alguns
 // segundos — por isso o retry com pequeno backoff abaixo.
 func (c *iddScreenCapturer) openFrameChannel() error {
-	const retries = 25
+	// 10s no total: o monitor virtual precisa chegar (IddCxMonitorArrival),
+	// entrar na topologia via iddExtendDesktop e o DWM assignar o swap-chain.
+	const retries = 50
 	const retryDelay = 200 * time.Millisecond
+	// Reaplica o EXTEND a cada ~2s: logo após SwDeviceCreate o monitor pode
+	// ainda não ter chegado, e EXTEND aplicado antes disso não o inclui.
+	// SetDisplayConfig(EXTEND) é idempotente com a topologia já estendida.
+	const extendEvery = 10
+	// 1o EXTEND só após ~1s: aplicado antes do monitor virtual chegar ele
+	// mexeria só nos monitores físicos (achado CRÍTICO do code-reviewer).
+	const extendFirstAt = 5
 
 	var lastErr error
 	for i := 0; i < retries; i++ {
+		if i >= extendFirstAt && (i-extendFirstAt)%extendEvery == 0 {
+			// Só estende com o monitor virtual já presente -- senão o EXTEND
+			// valeria pro conjunto só de monitores físicos e ficaria gravado.
+			if n, perr := iddPathCount(); perr != nil || n <= c.basePaths {
+				logInfo(fmt.Sprintf("captura IDD: monitor virtual ainda não apareceu (paths %d, antes %d, err %v)", n, c.basePaths, perr))
+			} else if err := iddExtendDesktop(); err != nil {
+				logWarn(fmt.Sprintf("captura IDD: tentativa %d de estender a área de trabalho falhou: %v", (i-extendFirstAt)/extendEvery+1, err))
+			} else {
+				c.extended = true
+				logInfo(fmt.Sprintf("captura IDD: área de trabalho estendida (tentativa %d, topologia original %d)", (i-extendFirstAt)/extendEvery+1, c.savedTopology))
+			}
+		}
 		if err := c.tryOpenFrameChannel(); err != nil {
 			lastErr = err
 			time.Sleep(retryDelay)
@@ -281,6 +521,22 @@ func (c *iddScreenCapturer) openFrameChannel() error {
 		return nil
 	}
 	return fmt.Errorf("canal de frame IDD nunca ficou disponível (driver sem swap-chain assignado?): %w", lastErr)
+}
+
+// readIddHeaderDims lê Width/Height sob o mutex do driver (consistentes
+// entre si); 0x0 se o mutex não vier a tempo.
+func readIddHeaderDims(hMutex uintptr, header *iddFrameHeader) (w, h uint32) {
+	wr, _, _ := procWaitForSingleObject.Call(hMutex, iddMutexWaitTimeoutMs)
+	if wr != waitObject0 && wr != waitAbandoned {
+		return 0, 0
+	}
+	w, h = header.Width, header.Height
+	procReleaseMutex.Call(hMutex) //nolint:errcheck // best-effort
+	return w, h
+}
+
+func iddDimsValid(w, h int) bool {
+	return w > 0 && h > 0 && w <= iddFrameMaxWidth && h <= iddFrameMaxHeight
 }
 
 func (c *iddScreenCapturer) tryOpenFrameChannel() error {
@@ -323,10 +579,25 @@ func (c *iddScreenCapturer) tryOpenFrameChannel() error {
 		return fmt.Errorf("seção de memória com magic inválido (0x%08X) — driver incompatível ou corrompido", header.Magic)
 	}
 
+	// Bounds() logo após a criação: newScreenCapturerWithGDIBounds compara
+	// com o GDI ANTES do primeiro CaptureJPEG -- sem isto c.width/height
+	// ficavam 0x0 e o IDD era recusado sempre, mesmo com frames chegando.
+	// Lido sob o mutex do driver (Width/Height consistentes entre si); 0 =
+	// seção criada mas sem frame escrito ainda -> erro, o retry continua.
+	w, h := readIddHeaderDims(hMutex, header)
+	if !iddDimsValid(int(w), int(h)) {
+		procCloseHandle.Call(hEvent)    //nolint:errcheck // best-effort
+		procCloseHandle.Call(hMutex)    //nolint:errcheck // best-effort
+		procUnmapViewOfFile.Call(pView) //nolint:errcheck // best-effort
+		procCloseHandle.Call(hMapping)  //nolint:errcheck // best-effort
+		return fmt.Errorf("canal IDD aberto mas sem frame válido ainda (%dx%d)", w, h)
+	}
+
 	c.hMapping = hMapping
 	c.pView = pView
 	c.hMutex = hMutex
 	c.hFrameEvent = hEvent
+	c.width, c.height = int(w), int(h)
 	return nil
 }
 
@@ -363,6 +634,30 @@ func (c *iddScreenCapturer) CaptureJPEG(quality int) ([]byte, error) {
 // c.mu (Go) protege contra 2 goroutines chamando CaptureJPEG ao mesmo
 // tempo no mesmo capturer (não deveria acontecer hoje, mas é barato
 // garantir).
+// validateIddFrame: header corrompido/de outra versão do driver não pode
+// fazer o unsafe.Slice de copyFrameLocked ler fora da view nem o convert dar
+// panic de índice.
+func validateIddFrame(width, height, pitch int) error {
+	if width <= 0 || height <= 0 || pitch <= 0 {
+		return errors.New("captura IDD: driver ainda não escreveu nenhum frame válido")
+	}
+	if !iddDimsValid(width, height) || pitch < width*4 || pitch*height > iddFrameMaxWidth*iddFrameMaxHeight*4 {
+		return fmt.Errorf("captura IDD: header de frame inválido (%dx%d pitch %d)", width, height, pitch)
+	}
+	return nil
+}
+
+// ensureFrameBuffers (re)aloca os buffers quando dimensão/pitch mudam.
+func (c *iddScreenCapturer) ensureFrameBuffers(width, height, pitch int) {
+	// rgbaImg == nil: dimensões já vieram do header em tryOpenFrameChannel,
+	// mas os buffers só são alocados aqui, no primeiro frame.
+	if width != c.width || height != c.height || c.rgbaImg == nil || len(c.bgraBuf) != pitch*height {
+		c.width, c.height = width, height
+		c.bgraBuf = make([]byte, pitch*height)
+		c.rgbaImg = image.NewRGBA(image.Rect(0, 0, width, height))
+	}
+}
+
 func (c *iddScreenCapturer) copyFrameLocked() error {
 	waitResult, _, _ := procWaitForSingleObject.Call(c.hMutex, iddMutexWaitTimeoutMs)
 	if waitResult != waitObject0 && waitResult != waitAbandoned {
@@ -372,8 +667,8 @@ func (c *iddScreenCapturer) copyFrameLocked() error {
 
 	header := (*iddFrameHeader)(unsafe.Pointer(c.pView))
 	width, height, pitch := int(header.Width), int(header.Height), int(header.PitchBytes)
-	if width <= 0 || height <= 0 || pitch <= 0 {
-		return errors.New("captura IDD: driver ainda não escreveu nenhum frame válido")
+	if err := validateIddFrame(width, height, pitch); err != nil {
+		return err
 	}
 	if header.FrameSeq == c.lastFrameSeq && c.gotFirstFrame {
 		// Evento disparou mas FrameSeq não mudou — não deveria acontecer
@@ -383,11 +678,7 @@ func (c *iddScreenCapturer) copyFrameLocked() error {
 	}
 	c.lastFrameSeq = header.FrameSeq
 
-	if width != c.width || height != c.height {
-		c.width, c.height = width, height
-		c.bgraBuf = make([]byte, pitch*height)
-		c.rgbaImg = image.NewRGBA(image.Rect(0, 0, width, height))
-	}
+	c.ensureFrameBuffers(width, height, pitch)
 
 	payload := unsafe.Slice((*byte)(unsafe.Pointer(uintptr(unsafe.Pointer(c.pView))+iddFrameHeaderSize)), pitch*height)
 	copy(c.bgraBuf, payload)
@@ -421,6 +712,8 @@ func (c *iddScreenCapturer) convertBgraToRgba(width, height, pitch int) {
 }
 
 func (c *iddScreenCapturer) Bounds() (width, height int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	return c.width, c.height
 }
 
@@ -459,6 +752,32 @@ func (c *iddScreenCapturer) Close() {
 		c.hMapping = 0
 	}
 	c.closeSwDevice()
+	c.restoreTopologyLocked()
+	iddActive.Store(false)
+}
+
+// restoreTopologyLocked devolve a topologia de antes do monitor virtual
+// (só se nós aplicamos EXTEND). Chamado depois de remover o device, pra o
+// preset valer pro conjunto de monitores FÍSICOS.
+func (c *iddScreenCapturer) restoreTopologyLocked() {
+	if !c.extended || c.savedTopology == 0 {
+		return
+	}
+	c.extended = false
+	// SwDeviceClose é assíncrono pro subsistema de vídeo: espera o monitor
+	// virtual sair (contagem de paths volta à de antes) antes de reaplicar o
+	// preset, senão ele valeria pro conjunto {físicos + IDD}. Até ~3s.
+	for i := 0; i < 30; i++ {
+		if n, err := iddPathCount(); err == nil && n <= c.basePaths {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if err := iddApplyTopology(c.savedTopology); err != nil {
+		logWarn(fmt.Sprintf("captura IDD: falha restaurando topologia original %d: %v", c.savedTopology, err))
+		return
+	}
+	logInfo(fmt.Sprintf("captura IDD: topologia original %d restaurada", c.savedTopology))
 }
 
 // newIddScreenCapturerReal adapta newIddScreenCapturer pra screenCapturer

@@ -73,6 +73,10 @@ func newDXGIScreenCapturerStub() (screenCapturer, error) {
 // usada pro DXGI vs. GDI.
 var newIddScreenCapturerFn = newIddScreenCapturerStub
 
+// iddTopologySettleDelay: espera após fechar o IDD antes de criar o DXGI
+// (var só pra teste poder zerar).
+var iddTopologySettleDelay = 1500 * time.Millisecond
+
 func newIddScreenCapturerStub() (screenCapturer, error) {
 	return nil, errors.New("captura IDD ainda não implementada neste build")
 }
@@ -104,6 +108,11 @@ func newScreenCapturerWithGDIBounds(gdiBounds func() (int, int)) (capturer scree
 			"captura: IDD reporta %dx%d mas a tela real (GDI) é %dx%d — caindo pra DXGI/GDI",
 			iddW, iddH, gdiW, gdiH))
 		iddCap.Close()
+		disableIddForProcess(fmt.Sprintf("tamanho %dx%d diferente da tela real %dx%d", iddW, iddH, gdiW, gdiH))
+		// Remover o monitor virtual + restaurar topologia reconfigura o
+		// vídeo; DXGI criado no meio disso tende a falhar (DuplicateOutput)
+		// e cair pro GDI à toa (achado MÉDIO do code-reviewer 10/12).
+		time.Sleep(iddTopologySettleDelay)
 	} else {
 		logWarn(fmt.Sprintf("captura: IDD indisponível (%v) — usando DXGI/GDI", err))
 	}
