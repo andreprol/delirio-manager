@@ -42,7 +42,7 @@
     Assembleia -- Andre escolhe o ID exato na hora (19h, loja vazia).
 #>
 param(
-    [Parameter(Mandatory)][ValidateSet("A", "B", "C", "D", "E")][string]$Phase,
+    [Parameter(Mandatory)][ValidateSet("A", "B", "C", "D", "E", "U")][string]$Phase,
     [Parameter(Mandatory)][string]$MachineId,
     [switch]$Confirm,
     [string]$ServidorURL = "https://dt-manager.brazilsouth.cloudapp.azure.com",
@@ -51,11 +51,16 @@ param(
     [string]$AdminSecretPath = (Join-Path $PSScriptRoot "..\.secrets\admin-secret.txt"),
     [string]$DriverDir = (Join-Path $PSScriptRoot "..\agent\driver-idd\x64\Debug\IddSampleDriver"),
     [string]$AgentExePath = (Join-Path $PSScriptRoot "..\agent\delirio-agent-idd-test.exe"),
+    # Cert de teste gerado pelo MSBuild (WDKTestCert <host>). Sem confiar ele em
+    # Root+TrustedPublisher o pnputil falha com CERT_E_UNTRUSTEDROOT (visto ao
+    # vivo em AUXILIAR-ASS 09/12 e ESTOQUE-ASS 10/12).
+    [string]$CertPath = (Join-Path $PSScriptRoot "..\agent\driver-idd\x64\Debug\IddSampleDriver.cer"),
     # Fase C: URLs impressas pela Fase A (evita editar o script na mao).
     [string]$InfUrl,
     [string]$DllUrl,
     [string]$CatUrl,
-    [string]$AgentUrl
+    [string]$AgentUrl,
+    [string]$CertUrl
 )
 
 $ErrorActionPreference = "Stop"
@@ -117,15 +122,23 @@ switch ($Phase) {
         Write-Host "FASE A: upload driver + agent de teste pro blob, checagem de testsigning atual." -ForegroundColor Cyan
         if (-not (Test-Path (Join-Path $DriverDir "IddSampleDriver.inf"))) { throw "Driver nao buildado em $DriverDir" }
         if (-not (Test-Path $AgentExePath)) { throw "Agent de teste nao encontrado em $AgentExePath" }
+        if (-not (Test-Path $CertPath)) { throw "Cert de teste nao encontrado em $CertPath" }
 
         $stamp = Get-Date -Format yyyyMMdd-HHmmss
         $infUrl = Upload-ToBlob (Join-Path $DriverDir "IddSampleDriver.inf") "idd-test-$stamp.inf"
         $dllUrl = Upload-ToBlob (Join-Path $DriverDir "IddSampleDriver.dll") "idd-test-$stamp.dll"
         $catUrl = Upload-ToBlob (Join-Path $DriverDir "iddsampledriver.cat") "idd-test-$stamp.cat"
         $agentUrl = Upload-ToBlob $AgentExePath "idd-test-agent-$stamp.exe"
+        $certUrl = Upload-ToBlob $CertPath "idd-test-cert-$stamp.cer"
 
         Write-Host "`nURLs geradas (validas 3h) -- salve pra usar na Fase C:" -ForegroundColor Green
-        @{ inf = $infUrl; dll = $dllUrl; cat = $catUrl; agent = $agentUrl } | ConvertTo-Json | Write-Host
+        $urls = [ordered]@{ inf = $infUrl; dll = $dllUrl; cat = $catUrl; agent = $agentUrl; cert = $certUrl }
+        $urls | ConvertTo-Json | Write-Host
+        # Fase C le daqui sozinha (copiar SAS de print/terminal na mao corrompe a assinatura).
+        # .secrets/ esta no .gitignore -- SAS de leitura, 3h, mas nao vai pro repo publico.
+        $urlsFile = Join-Path $PSScriptRoot "..\.secrets\idd-urls-$MachineId.json"
+        $urls | ConvertTo-Json | Set-Content -Path $urlsFile -Encoding UTF8
+        Write-Host "URLs salvas em $urlsFile (Fase C usa automaticamente)." -ForegroundColor Green
 
         $status = Invoke-RemoteScript -Script 'bcdedit /enum | Select-String "testsigning"'
         Write-Host "`nTestsigning atual na maquina alvo:" -ForegroundColor Cyan
@@ -142,8 +155,14 @@ switch ($Phase) {
 
     "C" {
         Write-Host "FASE C: instala driver + troca agent.exe." -ForegroundColor Cyan
-        if (-not $InfUrl -or -not $DllUrl -or -not $CatUrl -or -not $AgentUrl) {
-            throw "Passe -InfUrl/-DllUrl/-CatUrl/-AgentUrl com o que a Fase A imprimiu."
+        $urlsFile = Join-Path $PSScriptRoot "..\.secrets\idd-urls-$MachineId.json"
+        if (-not $InfUrl -and (Test-Path $urlsFile)) {
+            $u = Get-Content $urlsFile -Raw | ConvertFrom-Json
+            $InfUrl = $u.inf; $DllUrl = $u.dll; $CatUrl = $u.cat; $AgentUrl = $u.agent; $CertUrl = $u.cert
+            Write-Host "URLs lidas de $urlsFile (gravado $((Get-Item $urlsFile).LastWriteTime), SAS vale 3h)." -ForegroundColor Cyan
+        }
+        if (-not $InfUrl -or -not $DllUrl -or -not $CatUrl -or -not $AgentUrl -or -not $CertUrl) {
+            throw "Rode a Fase A antes (grava $urlsFile) ou passe -InfUrl/-DllUrl/-CatUrl/-AgentUrl/-CertUrl."
         }
         if (-not $Confirm) { throw "Instala driver nao assinado numa maquina real. Rode com -Confirm." }
 
@@ -156,53 +175,120 @@ switch ($Phase) {
         # verdade, estender manualmente (fisicamente ou via RDP/Zamak real)
         # antes de testar de novo -- nao e bug deste script, e limitacao
         # conhecida do mecanismo.
+        # URL entra literal no script que roda como SYSTEM: so aceitar SAS do nosso blob.
+        $urlPattern = '^https://' + [regex]::Escape("$StorageAccount.blob.core.windows.net/$Container/") + '[\w\-.]+\?[\w%&=:\-.]+$'
+        foreach ($u in @($InfUrl, $DllUrl, $CatUrl, $AgentUrl, $CertUrl)) {
+            if ($u -notmatch $urlPattern) { throw "URL fora do padrao esperado do blob: $u" }
+        }
         $remote = @'
 $ErrorActionPreference = "Stop"
-$tmpDir = "$env:TEMP\idd-test"
+$ProgressPreference = "SilentlyContinue"   # barra de progresso deixa Invoke-WebRequest MUITO lento no PS 5.1 (timeout do agent e 30s)
+$tmpDir = "$env:windir\Temp\idd-test"
 New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
-Invoke-WebRequest -Uri "__INF_URL__" -OutFile "$tmpDir\IddSampleDriver.inf" -TimeoutSec 20
-Invoke-WebRequest -Uri "__DLL_URL__" -OutFile "$tmpDir\IddSampleDriver.dll" -TimeoutSec 20
-Invoke-WebRequest -Uri "__CAT_URL__" -OutFile "$tmpDir\iddsampledriver.cat" -TimeoutSec 20
-Invoke-WebRequest -Uri "__AGENT_URL__" -OutFile "$tmpDir\delirio-agent-idd-test.exe" -TimeoutSec 20
-'@
-        $remote = $remote.Replace('__INF_URL__', $InfUrl).Replace('__DLL_URL__', $DllUrl).Replace('__CAT_URL__', $CatUrl).Replace('__AGENT_URL__', $AgentUrl)
-        $remote += @'
+$logFile = "$tmpDir\fase-c.log"
+function Log([string]$m) { $l = "[$(Get-Date -Format 'HH:mm:ss')] $m"; Add-Content -Path $logFile -Value $l; Write-Output $l }
 
-$pnpOut = pnputil /add-driver "$tmpDir\IddSampleDriver.inf" /install 2>&1
-Write-Output "pnputil: $pnpOut"
-if ($LASTEXITCODE -ne 0) { throw "pnputil /add-driver falhou (exit $LASTEXITCODE): $pnpOut" }
-
-$len = (Get-Item "$tmpDir\delirio-agent-idd-test.exe").Length
-if ($len -lt 1000000) { throw "download do agent suspeito: $len bytes" }
 $svc = Get-WmiObject Win32_Service -Filter "Name='DelirioAgent'"
 if (-not $svc) { throw "Servico DelirioAgent nao encontrado" }
 if ($svc.PathName -notmatch '^"([^"]+)"') { throw "PathName inesperado: $($svc.PathName)" }
 $exePath = $matches[1]
 $oldPath = "$exePath.idd-test-backup"
+# Rodar a Fase C 2x sobrescreveria o backup do agent ORIGINAL com o exe de teste.
+if (Test-Path $oldPath) { throw "backup ja existe em $oldPath -- Fase C ja aplicada nesta maquina, rode a Fase E antes de repetir" }
+
+Invoke-WebRequest -UseBasicParsing -Uri "__INF_URL__" -OutFile "$tmpDir\IddSampleDriver.inf" -TimeoutSec 20
+Invoke-WebRequest -UseBasicParsing -Uri "__DLL_URL__" -OutFile "$tmpDir\IddSampleDriver.dll" -TimeoutSec 20
+Invoke-WebRequest -UseBasicParsing -Uri "__CAT_URL__" -OutFile "$tmpDir\iddsampledriver.cat" -TimeoutSec 20
+Invoke-WebRequest -UseBasicParsing -Uri "__CERT_URL__" -OutFile "$tmpDir\IddSampleDriver.cer" -TimeoutSec 20
+Invoke-WebRequest -UseBasicParsing -Uri "__AGENT_URL__" -OutFile "$tmpDir\delirio-agent-idd-test.exe" -TimeoutSec 20
+$len = (Get-Item "$tmpDir\delirio-agent-idd-test.exe").Length
+if ($len -lt 1000000) { throw "download do agent suspeito: $len bytes" }
+Log "downloads ok (agent $len bytes)"
+
+# Nativos com EAP=Continue: no PS 5.1, stderr via 2>&1 sob Stop vira excecao
+# antes do check de $LASTEXITCODE (mensagem inutil).
+$ErrorActionPreference = "Continue"
+foreach ($store in @("Root", "TrustedPublisher")) {
+    $certOut = certutil -addstore -f $store "$tmpDir\IddSampleDriver.cer" 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "certutil -addstore $store falhou (exit $LASTEXITCODE): $certOut" }
+}
+Log "cert de teste confiado (Root+TrustedPublisher)"
+$pnpOut = pnputil /add-driver "$tmpDir\IddSampleDriver.inf" /install 2>&1
+Log "pnputil (exit $LASTEXITCODE): $pnpOut"
+if ($LASTEXITCODE -ne 0) { throw "pnputil /add-driver falhou (exit $LASTEXITCODE): $pnpOut" }
+DisplaySwitch.exe /extend
+$ErrorActionPreference = "Stop"
+
 $targetPid = $svc.ProcessId
-Remove-Item $oldPath -Force -ErrorAction SilentlyContinue
 Rename-Item $exePath $oldPath -Force
 Move-Item "$tmpDir\delirio-agent-idd-test.exe" $exePath -Force
+Log "OK: agent de teste em $exePath (original em $oldPath). Matando agent atual (PID $targetPid) -- esta saida pode nao voltar pro servidor, ver $logFile"
+# POR ULTIMO: mata o proprio agent que esta executando este script.
 if ($targetPid -and $targetPid -ne 0) { Stop-Process -Id $targetPid -Force -ErrorAction SilentlyContinue }
-
-DisplaySwitch.exe /extend
-Write-Output "OK: driver instalado, agent de teste em $exePath (original em $oldPath), display estendido"
 '@
-        $remoteFilled = $remote
-        $remoteB64 = [System.Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($remoteFilled))
+        $remote = $remote.Replace('__INF_URL__', $InfUrl).Replace('__DLL_URL__', $DllUrl).Replace('__CAT_URL__', $CatUrl).Replace('__AGENT_URL__', $AgentUrl).Replace('__CERT_URL__', $CertUrl)
+        $remoteB64 = [System.Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($remote))
         $cmd = '$b="{0}";$s=[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($b));Invoke-Expression $s' -f $remoteB64
         Invoke-RemoteScript -Script $cmd -WaitTimeoutSec 40
+        Write-Host "`n'sem resposta' aqui e ESPERADO (o script mata o agent no fim pra trocar o exe). NAO rode a Fase C de novo -- confirme o agent voltando online no dashboard e rode a Fase D (ela mostra $env:windir\Temp\idd-test\fase-c.log)." -ForegroundColor Yellow
+    }
+
+    "U" {
+        # Fase U: troca SO o agent de teste por um build novo (driver/cert/
+        # testsigning ja aplicados pela Fase C). Nao toca no backup do agent
+        # ORIGINAL (.idd-test-backup) -- a Fase E continua restaurando ele.
+        Write-Host "FASE U: atualiza so o agent de teste (rode a Fase A antes pra subir o exe novo)." -ForegroundColor Cyan
+        $urlsFile = Join-Path $PSScriptRoot "..\.secrets\idd-urls-$MachineId.json"
+        if (-not $AgentUrl -and (Test-Path $urlsFile)) {
+            $AgentUrl = (Get-Content $urlsFile -Raw | ConvertFrom-Json).agent
+            Write-Host "URL do agent lida de $urlsFile (gravado $((Get-Item $urlsFile).LastWriteTime), SAS vale 3h)." -ForegroundColor Cyan
+        }
+        if (-not $AgentUrl) { throw "Rode a Fase A antes ou passe -AgentUrl." }
+        $urlPattern = '^https://' + [regex]::Escape("$StorageAccount.blob.core.windows.net/$Container/") + '[\w\-.]+\?[\w%&=:\-.]+$'
+        if ($AgentUrl -notmatch $urlPattern) { throw "URL fora do padrao esperado do blob: $AgentUrl" }
+        if (-not $Confirm) { throw "Troca o agent em execucao numa maquina real. Rode com -Confirm." }
+        $remote = @'
+$ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
+$tmpDir = "$env:windir\Temp\idd-test"
+New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+$logFile = "$tmpDir\fase-u.log"
+function Log([string]$m) { $l = "[$(Get-Date -Format 'HH:mm:ss')] $m"; Add-Content -Path $logFile -Value $l; Write-Output $l }
+$svc = Get-WmiObject Win32_Service -Filter "Name='DelirioAgent'"
+if (-not $svc) { throw "Servico DelirioAgent nao encontrado" }
+if ($svc.PathName -notmatch '^"([^"]+)"') { throw "PathName inesperado: $($svc.PathName)" }
+$exePath = $matches[1]
+if (-not (Test-Path "$exePath.idd-test-backup")) { throw "sem $exePath.idd-test-backup -- Fase C nao aplicada aqui, use a Fase C" }
+Invoke-WebRequest -UseBasicParsing -Uri "__AGENT_URL__" -OutFile "$tmpDir\delirio-agent-idd-test.exe" -TimeoutSec 20
+$len = (Get-Item "$tmpDir\delirio-agent-idd-test.exe").Length
+if ($len -lt 1000000) { throw "download do agent suspeito: $len bytes" }
+$prevPath = "$exePath.idd-test-prev"
+if (Test-Path $prevPath) { Remove-Item $prevPath -Force }
+$targetPid = $svc.ProcessId
+Rename-Item $exePath $prevPath -Force
+Move-Item "$tmpDir\delirio-agent-idd-test.exe" $exePath -Force
+Log "OK: agent de teste novo ($len bytes) em $exePath (build anterior em $prevPath). Matando agent atual (PID $targetPid)"
+if ($targetPid -and $targetPid -ne 0) { Stop-Process -Id $targetPid -Force -ErrorAction SilentlyContinue }
+'@
+        $remote = $remote.Replace('__AGENT_URL__', $AgentUrl)
+        $remoteB64 = [System.Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($remote))
+        $cmd = '$b="{0}";$s=[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($b));Invoke-Expression $s' -f $remoteB64
+        Invoke-RemoteScript -Script $cmd -WaitTimeoutSec 40
+        Write-Host "`n'sem resposta'/504 aqui e ESPERADO (agent morto pra trocar o exe). Espere voltar online e rode a Fase D." -ForegroundColor Yellow
     }
 
     "D" {
         Write-Host "FASE D: abra uma sessao de Acesso Remoto pra esta maquina no dashboard AGORA, espere ~5s, depois confirme aqui." -ForegroundColor Cyan
         Read-Host "Sessao aberta? Enter pra checar o log"
         $script = @'
-$candidates = @("$env:ProgramFiles\DelirioAgent\companion.log", "$env:TEMP\companion.log")
+$candidates = @("$env:ProgramFiles\DelirioAgent\companion.log", "$env:TEMP\companion.log", "$env:windir\Temp\idd-test\fase-c.log", "$env:windir\Temp\idd-test\fase-u.log", "$env:windir\Temp\idd-test\rollback.log")
+# Filtra: o GDI loga 1 aviso BI_BITFIELDS por frame e afoga o -Tail (visto
+# ao vivo 10/12). So as linhas que dizem QUAL backend e POR QUE.
+$pat = '(?i)idd|backend de captura|Companion iniciado|DXGI|session-zero|SwDevice'
 foreach ($p in $candidates) {
     if (Test-Path $p) {
         Write-Output "--- $p ---"
-        Get-Content $p -Tail 30
+        Select-String -Path $p -Pattern $pat | Select-Object -Last 25 | ForEach-Object { $_.Line }
     }
 }
 '@
@@ -214,30 +300,74 @@ foreach ($p in $candidates) {
     "E" {
         if (-not $Confirm) { throw "Fase E desliga testsigning + REBOOT (HIGH risk) e restaura o agent original. Rode com -Confirm, sempre ANTES da loja reabrir, independente do resultado do teste." }
         Write-Host "FASE E: rollback -- restaura agent.exe original, remove driver, desliga testsigning, reboot." -ForegroundColor Yellow
+        # Ordem pensada pra NADA impedir o testsigning off nem o reboot:
+        # EAP=Continue + try/catch em cada bloco, testsigning off PRIMEIRO
+        # (so vale no reboot, ordem nao muda o efeito), reboot agendado antes
+        # de restaurar o agent, e o agent NAO e morto -- o reboot sobe o exe
+        # original, e a saida inteira volta pro servidor.
         $script = @'
-$ErrorActionPreference = "Stop"
-$svc = Get-WmiObject Win32_Service -Filter "Name='DelirioAgent'"
-if (-not $svc) { throw "Servico DelirioAgent nao encontrado" }
-if ($svc.PathName -notmatch '^"([^"]+)"') { throw "PathName inesperado: $($svc.PathName)" }
-$exePath = $matches[1]
-$backupPath = "$exePath.idd-test-backup"
-if (Test-Path $backupPath) {
-    $targetPid = $svc.ProcessId
-    $failedPath = "$exePath.idd-test-failed"
-    Remove-Item $failedPath -Force -ErrorAction SilentlyContinue
-    Rename-Item $exePath $failedPath -Force
-    Rename-Item $backupPath $exePath -Force
-    if ($targetPid -and $targetPid -ne 0) { Stop-Process -Id $targetPid -Force -ErrorAction SilentlyContinue }
-    Write-Output "agent.exe original restaurado (exe de teste renomeado pra $failedPath)"
-} else {
-    Write-Output "AVISO: backup do agent original nao encontrado em $backupPath -- nao restaurado"
-}
-$pub = (pnputil /enum-drivers | Select-String -Pattern "IddSampleDriver.inf" -Context 2,0)
-Write-Output "drivers publicados com IddSampleDriver: $pub"
-bcdedit /set testsigning off
-shutdown /r /t 60 /c "Teste IDD Delirio Manager - rollback, reboot programado"
+$ErrorActionPreference = "Continue"
+$tmpDir = "$env:windir\Temp\idd-test"
+New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+$logFile = "$tmpDir\rollback.log"
+function Log([string]$m) { $l = "[$(Get-Date -Format 'HH:mm:ss')] $m"; Add-Content -Path $logFile -Value $l; Write-Output $l }
+
+$bcdOut = bcdedit /set testsigning off 2>&1
+Log "bcdedit testsigning off (exit $LASTEXITCODE): $bcdOut"
+
+try {
+    $blocks = ((pnputil /enum-drivers) -join "`n") -split "`n\s*`n"
+    $achou = 0
+    foreach ($b in $blocks) {
+        if ($b -match '(?i)iddsampledriver\.inf' -and $b -match '(?i)(oem\d+\.inf)') {
+            $oem = $matches[1]; $achou++
+            $delOut = pnputil /delete-driver $oem /uninstall /force 2>&1
+            Log "pnputil /delete-driver $oem (exit $LASTEXITCODE): $delOut"
+        }
+    }
+    if ($achou -eq 0) { Log "nenhum driver IddSampleDriver publicado" }
+} catch { Log "AVISO: remocao do driver falhou: $($_.Exception.Message)" }
+
+# Cert de teste como raiz confiavel numa maquina de loja nao pode ficar pra tras.
+# Preferir thumbprint do .cer baixado na Fase C; fallback por Subject.
+try {
+    $thumb = $null
+    if (Test-Path "$tmpDir\IddSampleDriver.cer") {
+        $thumb = (New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 "$tmpDir\IddSampleDriver.cer").Thumbprint
+    }
+    foreach ($store in @("Root", "TrustedPublisher")) {
+        $alvos = @(Get-ChildItem "Cert:\LocalMachine\$store" | Where-Object { ($thumb -and $_.Thumbprint -eq $thumb) -or $_.Subject -like "*WDKTestCert*" })
+        if ($alvos.Count -eq 0) { Log "AVISO: nenhum cert de teste encontrado em $store" }
+        foreach ($c in $alvos) {
+            try { Remove-Item $c.PSPath -Force -ErrorAction Stop; Log "cert removido de ${store}: $($c.Subject) $($c.Thumbprint)" }
+            catch { Log "AVISO: falha removendo cert de ${store}: $($_.Exception.Message)" }
+        }
+    }
+} catch { Log "AVISO: remocao do cert falhou: $($_.Exception.Message)" }
+
+$shOut = shutdown /r /t 90 /c "Teste IDD Delirio Manager - rollback, reboot programado" 2>&1
+Log "shutdown /r /t 90 agendado (exit $LASTEXITCODE): $shOut"
+
+try {
+    $svc = Get-WmiObject Win32_Service -Filter "Name='DelirioAgent'"
+    if (-not $svc -or $svc.PathName -notmatch '^"([^"]+)"') { throw "servico/PathName inesperado: $($svc.PathName)" }
+    $exePath = $matches[1]
+    $backupPath = "$exePath.idd-test-backup"
+    if (Test-Path $backupPath) {
+        $failedPath = "$exePath.idd-test-failed"
+        if (Test-Path $failedPath) { Remove-Item $failedPath -Force -ErrorAction Stop }
+        # renomear o exe EM EXECUCAO e permitido (deletar nao) -- ver memoria
+        Rename-Item $exePath $failedPath -Force -ErrorAction Stop
+        Rename-Item $backupPath $exePath -Force -ErrorAction Stop
+        Log "agent original restaurado em $exePath (teste em $failedPath); sobe no reboot"
+        # build de teste anterior deixado pela Fase U (nao esta em execucao)
+        if (Test-Path "$exePath.idd-test-prev") { Remove-Item "$exePath.idd-test-prev" -Force -ErrorAction SilentlyContinue }
+    } else {
+        Log "AVISO: backup do agent original nao encontrado em $backupPath -- nao restaurado"
+    }
+} catch { Log "AVISO: restauracao do agent falhou: $($_.Exception.Message)" }
 '@
-        Invoke-RemoteScript -Script $script
-        Write-Host "Rollback disparado (restaura agent + desliga testsigning + reboot). Remova o driver manualmente (pnputil /delete-driver oemXX.inf) se o enum-drivers acima mostrar ele publicado -- o nome oemXX.inf muda a cada instalacao." -ForegroundColor Yellow
+        Invoke-RemoteScript -Script $script -WaitTimeoutSec 40
+        Write-Host "Rollback disparado (testsigning off + remove driver + remove cert de teste + restaura agent + reboot em 90s). Confira cada linha acima; copia tambem em $env:windir\Temp\idd-test\rollback.log na maquina (Fase D le depois do reboot)." -ForegroundColor Yellow
     }
 }
