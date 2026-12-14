@@ -30,7 +30,9 @@ beforeEach(() => {
   leaderElection.isLeader.mockReturnValue(true);
   db.getBlockedIps.mockResolvedValue([{ ip: '8.8.8.8' }, { ip: '1.1.1.1' }, { ip: '8.8.8.8' }]);
   db.getAllMachines.mockResolvedValue([]);
-  global.fetch = jest.fn().mockResolvedValue(jsonResponse(200, { count: 2, changed: true }));
+  global.fetch = jest.fn().mockImplementation(async (url) => (String(url).endsWith('/machines')
+    ? jsonResponse(200, { site: 'x', matched: 3, moved: 1, unknown: 2, rejected: [] })
+    : jsonResponse(200, { count: 2, changed: true })));
 });
 
 describe('pushStore', () => {
@@ -38,7 +40,7 @@ describe('pushStore', () => {
     const r = await sync.pushStore('escritorio_central');
 
     expect(r).toEqual({ store: 'escritorio_central', ok: true, count: 2, changed: true, rejectedCount: 0, rejected: [],
-      roster: { ok: true, matched: undefined, moved: undefined, unknown: undefined } });
+      roster: { ok: true, matched: 3, moved: 1, unknown: 2 } });
     const [url, opts] = global.fetch.mock.calls[0];
     expect(url).toBe('https://central.test/api/sites/escritorio_central/blocklist');
     expect(opts.method).toBe('PUT');
@@ -58,13 +60,16 @@ describe('pushStore', () => {
     global.fetch.mockRejectedValue(new Error('The operation was aborted due to timeout'));
     const r = await sync.pushStore('tijuca');
     expect(r).toMatchObject({ ok: false, error: expect.stringContaining('timeout') });
+    expect(r.roster.ok).toBe(false); // central fora do ar: o roster tambem tenta (e falha) de forma independente
   });
 
   it('banco falha: devolve erro, nao lanca', async () => {
     db.getBlockedIps.mockRejectedValue(new Error('connection refused'));
     const r = await sync.pushStore('tijuca');
     expect(r).toMatchObject({ ok: false, error: 'connection refused' });
-    expect(global.fetch).not.toHaveBeenCalled();
+    // a lista negra nao chegou ao central; so o roster (independente) foi enviado
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+    expect(global.fetch.mock.calls[0][0]).toMatch(/\/machines$/);
   });
 
   it('sem URL/chave configuradas: nao chama o central', async () => {
@@ -113,6 +118,29 @@ describe('pushStore -- lista de maquinas (roster)', () => {
 });
 
 describe('pushStore -- roster, falhas', () => {
+  it('lista negra recusada (HTTP 500): roster ainda enviado e reportado', async () => {
+    global.fetch.mockImplementation(async (url) => (String(url).endsWith('/machines')
+      ? jsonResponse(200, { matched: 5, moved: 0, unknown: 1 })
+      : jsonResponse(500, {})));
+    const r = await sync.pushStore('assembleia');
+    expect(r.ok).toBe(false);
+    expect(r.error).toContain('HTTP 500');
+    expect(r.roster).toEqual({ ok: true, matched: 5, moved: 0, unknown: 1 });
+    expect(global.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('getBlockedIps lancando: roster ainda enviado e reportado', async () => {
+    db.getBlockedIps.mockRejectedValue(new Error('banco fora'));
+    db.getAllMachines.mockResolvedValue([{ id: 'u1', hostname: 'BOH-ASS', location: 'Assembleia' }]);
+    const r = await sync.pushStore('assembleia');
+    expect(r).toMatchObject({ ok: false, error: 'banco fora' });
+    expect(r.roster.ok).toBe(true);
+    expect(JSON.parse(global.fetch.mock.calls[0][1].body)).toEqual({ machines: [{ externalId: 'u1', hostname: 'BOH-ASS' }] });
+  });
+
+});
+
+describe('pushStore -- roster, falhas do roster', () => {
   it('central fora do ar so no roster: lista negra continua ok', async () => {
     global.fetch
       .mockResolvedValueOnce(jsonResponse(200, { count: 2, changed: true }))
@@ -166,7 +194,7 @@ describe('notifyStoresChanged', () => {
   it('envia cada loja uma vez, mesmo repetida', async () => {
     const pending = sync.notifyStoresChanged(['tijuca', 'tijuca', 'gavea']);
     await Promise.all(pending);
-    expect(global.fetch).toHaveBeenCalledTimes(4) // 2 lojas x (lista negra + roster);
+    expect(global.fetch).toHaveBeenCalledTimes(4); // 2 lojas x (lista negra + roster)
   });
 
   it('envios da mesma loja saem em ordem (um so comeca quando o anterior termina)', async () => {
@@ -214,7 +242,7 @@ describe('resyncAll', () => {
       .mockResolvedValue(jsonResponse(200, { count: 2, changed: false }));
     const results = await sync.resyncAll();
     expect(results).toHaveLength(10);
-    expect(global.fetch).toHaveBeenCalledTimes(19); // 10 listas negras + 9 rosters (1 loja falhou antes)
+    expect(global.fetch).toHaveBeenCalledTimes(20); // 10 listas negras + 10 rosters (roster sai mesmo com a lista negra falha)
     expect(logger.warn).toHaveBeenCalledTimes(1);
     expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('1/10'));
   });

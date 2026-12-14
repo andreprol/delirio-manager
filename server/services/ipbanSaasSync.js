@@ -72,9 +72,8 @@ async function pushRoster(storeKey, config) {
   }
 }
 
-// Envia a lista atual de UMA loja. Nunca lanca: devolve { store, ok, ... }.
-async function pushStore(storeKey, config = getConfig()) {
-  if (!config) return { store: storeKey, ok: false, error: 'IPBAN_SAAS_URL/IPBAN_SAAS_API_KEY ausentes' };
+// Envia a lista negra de UMA loja. Nunca lanca: devolve { store, ok, ... }.
+async function pushBlocklist(storeKey, config) {
   try {
     const rows = await db.getBlockedIps(storeKey);
     const ips = [...new Set(rows.map((r) => r.ip))];
@@ -86,25 +85,37 @@ async function pushStore(storeKey, config = getConfig()) {
     });
     if (!res.ok) return { store: storeKey, ok: false, error: await describeFailure(res) };
     const body = await res.json();
-    const roster = await pushRoster(storeKey, config);
     return {
       store: storeKey, ok: true, count: body.count, changed: body.changed,
-      rejectedCount: body.rejectedCount || 0, rejected: body.rejected || [], roster,
+      rejectedCount: body.rejectedCount || 0, rejected: body.rejected || [],
     };
   } catch (err) {
     return { store: storeKey, ok: false, error: err.message };
   }
 }
 
-function logResult(r) {
-  if (!r.ok) logger.warn(`[IPBAN-SAAS] envio da loja ${r.store} falhou: ${r.error} -- reenvio automatico em ate 15 min`);
-  else if (r.changed) logger.info(`[IPBAN-SAAS] loja ${r.store}: ${r.count} IPs enviados ao central`);
-  if (r.ok && r.roster && !r.roster.ok) {
-    logger.warn(`[IPBAN-SAAS] loja ${r.store}: envio da lista de maquinas falhou: ${r.roster.error}`);
-  }
+// Lista negra e roster sao envios independentes: o roster sai mesmo se a lista
+// negra falhou (e vice-versa). `ok` continua refletindo so a lista negra.
+async function pushStore(storeKey, config = getConfig()) {
+  if (!config) return { store: storeKey, ok: false, error: 'IPBAN_SAAS_URL/IPBAN_SAAS_API_KEY ausentes' };
+  const result = await pushBlocklist(storeKey, config);
+  result.roster = await pushRoster(storeKey, config);
+  return result;
+}
+
+function logRejected(r) {
   if (r.ok && r.rejectedCount > 0) {
     logger.warn(`[IPBAN-SAAS] loja ${r.store}: central descartou ${r.rejectedCount} item(ns) que nao sao IP publico unico (ex.: ${r.rejected.slice(0, 5).join(', ')})`);
   }
+}
+
+function logResult(r) {
+  if (!r.ok) logger.warn(`[IPBAN-SAAS] envio da loja ${r.store} falhou: ${r.error} -- reenvio automatico em ate 15 min`);
+  else if (r.changed) logger.info(`[IPBAN-SAAS] loja ${r.store}: ${r.count} IPs enviados ao central`);
+  if (r.roster && !r.roster.ok) {
+    logger.warn(`[IPBAN-SAAS] loja ${r.store}: envio da lista de maquinas falhou: ${r.roster.error}`);
+  }
+  logRejected(r);
 }
 
 // Fila por loja (envio apos mudanca E reenvio periodico): dois envios da mesma
@@ -152,11 +163,11 @@ async function resyncAll() {
   if (failed.length) {
     logger.warn(`[IPBAN-SAAS] reenvio: ${failed.length}/${results.length} lojas falharam -- ${failed.map((r) => `${r.store}: ${r.error}`).join(' | ')}`);
   }
-  const rosterFailed = results.filter((r) => r.ok && r.roster && !r.roster.ok);
+  const rosterFailed = results.filter((r) => r.roster && !r.roster.ok);
   if (rosterFailed.length) {
     logger.warn(`[IPBAN-SAAS] reenvio: lista de maquinas falhou em ${rosterFailed.length}/${results.length} lojas -- ${rosterFailed.map((r) => `${r.store}: ${r.roster.error}`).join(' | ')}`);
   }
-  results.filter((r) => r.ok && r.rejectedCount > 0).forEach(logResult);
+  results.forEach(logRejected);
   const changed = results.filter((r) => r.ok && r.changed);
   if (changed.length) {
     logger.info(`[IPBAN-SAAS] reenvio atualizou ${changed.map((r) => `${r.store}(${r.count})`).join(', ')}`);
