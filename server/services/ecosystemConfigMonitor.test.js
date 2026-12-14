@@ -32,6 +32,7 @@ describe('ecosystemConfigMonitor', () => {
       'DATABASE-URL':      'postgresql://fake',
       'BLOB-STORAGE-ACCOUNT-KEY': 'blob-key-value',
       'PFSENSE-ADMIN-PASS': 'pfsense-pass-value',
+      'IPBAN-SAAS-API-KEY': 'ipban-key-value',
     };
     return values[kvName];
   }
@@ -43,6 +44,7 @@ describe('ecosystemConfigMonitor', () => {
     process.env.DATABASE_URL      = 'postgresql://fake';
     process.env.BLOB_STORAGE_ACCOUNT_KEY = 'blob-key-value';
     process.env.PFSENSE_ADMIN_PASS = 'pfsense-pass-value';
+    process.env.IPBAN_SAAS_API_KEY = 'ipban-key-value';
     getSecretMock.mockImplementation((name) => Promise.resolve({ value: valueFor(name) }));
 
     await monitor.checkOnce();
@@ -74,6 +76,7 @@ describe('ecosystemConfigMonitor', () => {
     process.env.DATABASE_URL      = valueFor('DATABASE-URL');
     process.env.BLOB_STORAGE_ACCOUNT_KEY = valueFor('BLOB-STORAGE-ACCOUNT-KEY');
     process.env.PFSENSE_ADMIN_PASS = valueFor('PFSENSE-ADMIN-PASS');
+    process.env.IPBAN_SAAS_API_KEY = valueFor('IPBAN-SAAS-API-KEY');
   }
 
   it('ADMIN_SECRET ausente/vazio no Key Vault -- alerta "missing"', async () => {

@@ -55,10 +55,24 @@ fetch_from_keyvault() {
     | node -e "let d='';process.stdin.on('data',c=>d+=c);process.stdin.on('end',()=>{try{console.log(JSON.parse(d).access_token||'')}catch{console.log('')}})") || return 1
   if [ -z "$TOKEN" ]; then return 1; fi
 
-  node -e "require('$SECRETS_JSON').forEach(s => console.log(s.envVar + '|' + s.keyVaultName))" > "$TMP_LIST"
+  node -e "require('$SECRETS_JSON').forEach(s => console.log(s.envVar + '|' + s.keyVaultName + '|' + (s.optional === true ? 'opcional' : '')))" > "$TMP_LIST"
 
   : > "$TMP_ENV"
-  while IFS='|' read -r ENV_VAR KV_NAME; do
+  while IFS='|' read -r ENV_VAR KV_NAME OPTIONAL; do
+    # Segredo "optional": true (so liga uma feature) ausente no Key Vault NAO
+    # pode derrubar o carregamento dos obrigatorios -- so avisa e segue.
+    # curl -f devolve erro em 404 (segredo inexistente); por isso o || vira
+    # VALUE vazio aqui em vez de return 1.
+    if [ "$OPTIONAL" = "opcional" ]; then
+      VALUE=$(curl -s -f -H "Authorization: Bearer $TOKEN" "$KEYVAULT_URL/secrets/$KV_NAME?api-version=7.4" \
+        | node -e "let d='';process.stdin.on('data',c=>d+=c);process.stdin.on('end',()=>{try{console.log(JSON.parse(d).value||'')}catch{console.log('')}})") || VALUE=""
+      if [ -z "$VALUE" ]; then
+        echo "[load-secrets] AVISO: $KV_NAME (opcional) ausente no Key Vault $KEYVAULT_NAME -- feature dependente fica desligada." >&2
+        continue
+      fi
+      printf 'export %s=%q\n' "$ENV_VAR" "$VALUE" >> "$TMP_ENV"
+      continue
+    fi
     VALUE=$(curl -s -f -H "Authorization: Bearer $TOKEN" "$KEYVAULT_URL/secrets/$KV_NAME?api-version=7.4" \
       | node -e "let d='';process.stdin.on('data',c=>d+=c);process.stdin.on('end',()=>{try{console.log(JSON.parse(d).value||'')}catch{console.log('')}})") || return 1
     if [ -z "$VALUE" ]; then

@@ -220,4 +220,14 @@ describe('listIps', () => {
     portal.execPhp.mockResolvedValueOnce('[]');
     await expect(blocklist.listIps('tij.delirio.com.br:50100')).resolves.toEqual([]);
   });
+
+  it('resposta ilegivel (ruido de PHP) lanca erro em vez de virar lista vazia', async () => {
+    portal.execPhp.mockResolvedValueOnce('Warning: something <br>');
+    await expect(blocklist.listIps('tij.delirio.com.br:50100')).rejects.toThrow(/ilegivel/);
+  });
+
+  it('JSON que nao e lista lanca erro', async () => {
+    portal.execPhp.mockResolvedValueOnce('{"erro":1}');
+    await expect(blocklist.listIps('tij.delirio.com.br:50100')).rejects.toThrow(/inesperada/);
+  });
 });

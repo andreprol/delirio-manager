@@ -21,6 +21,7 @@ const longTransactionMonitor = require('./services/longTransactionMonitor');
 const leaderElection      = require('./services/leaderElection');
 const machineRekeyWorker  = require('./services/machineRekeyWorker');
 const ecosystemConfigMonitor = require('./services/ecosystemConfigMonitor');
+const ipbanSaasSync = require('./services/ipbanSaasSync');
 const { checkRequiredSecretsAtBoot } = require('./services/requiredSecretsCheck');
 
 const PORT = process.env.PORT || 3847;
@@ -78,6 +79,7 @@ server.listen(PORT, async () => {
   logger.info('Ecosystem config drift monitor iniciado', { interval: '30min' });
   machineRekeyWorker.start();
   logger.info('Machine rekey worker iniciado (Fase B assincrona)', { interval: '10s' });
+  ipbanSaasSync.start();
 
   // zamakService, activityRetention e dbSizeMonitor disparam um "catch up se
   // atrasado" IMEDIATO e síncrono ao serem agendados, que checa isLeader().
@@ -322,6 +324,7 @@ process.on('SIGTERM', async () => {
   activityRetention.stop();
   dbSizeMonitor.stop();
   machineRekeyWorker.stop();
+  ipbanSaasSync.stop();
   await leaderElection.stop();
   server.close(() => process.exit(0));
 });

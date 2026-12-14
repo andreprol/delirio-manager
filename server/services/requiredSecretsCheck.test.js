@@ -1,8 +1,8 @@
 'use strict';
 
 // Testa services/requiredSecretsCheck.js contra o required-secrets.json REAL
-// do projeto (6 entradas hoje: ADMIN_SECRET, CLOCK_PROXY_TOKEN, CLOCK_PROXY_URL,
-// DATABASE_URL, BLOB_STORAGE_ACCOUNT_KEY, PFSENSE_ADMIN_PASS) — exatamente a
+// do projeto (7 entradas hoje: ADMIN_SECRET, CLOCK_PROXY_TOKEN, CLOCK_PROXY_URL,
+// DATABASE_URL, BLOB_STORAGE_ACCOUNT_KEY, PFSENSE_ADMIN_PASS, IPBAN_SAAS_API_KEY) — exatamente a
 // lista que o boot do server.js usa, pra pegar se alguém tirar uma entrada
 // sem querer.
 
@@ -14,7 +14,7 @@ function loadModule({ adminSecretPresent = true } = {}) {
   return require('./requiredSecretsCheck');
 }
 
-const ALL_ENV_VARS = ['ADMIN_SECRET', 'CLOCK_PROXY_TOKEN', 'CLOCK_PROXY_URL', 'DATABASE_URL', 'BLOB_STORAGE_ACCOUNT_KEY', 'PFSENSE_ADMIN_PASS'];
+const ALL_ENV_VARS = ['ADMIN_SECRET', 'CLOCK_PROXY_TOKEN', 'CLOCK_PROXY_URL', 'DATABASE_URL', 'BLOB_STORAGE_ACCOUNT_KEY', 'PFSENSE_ADMIN_PASS', 'IPBAN_SAAS_API_KEY'];
 
 describe('requiredSecretsCheck', () => {
   const savedEnv = { ...process.env };
@@ -34,11 +34,12 @@ describe('requiredSecretsCheck', () => {
       process.env.DATABASE_URL = 'postgres://x';
       process.env.BLOB_STORAGE_ACCOUNT_KEY = 'x';
       process.env.PFSENSE_ADMIN_PASS = 'x';
+      process.env.IPBAN_SAAS_API_KEY = 'x';
       const { getMissingRequiredSecrets } = loadModule({ adminSecretPresent: true });
       expect(getMissingRequiredSecrets()).toEqual([]);
     });
 
-    it('todos ausentes → retorna as 6 entradas do required-secrets.json', () => {
+    it('todos ausentes → retorna as 7 entradas do required-secrets.json', () => {
       const { getMissingRequiredSecrets } = loadModule({ adminSecretPresent: false });
       const missing = getMissingRequiredSecrets().map(m => m.envVar);
       expect(missing).toEqual(expect.arrayContaining(ALL_ENV_VARS));
@@ -50,6 +51,7 @@ describe('requiredSecretsCheck', () => {
       process.env.CLOCK_PROXY_URL = 'http://x';
       process.env.DATABASE_URL = 'postgres://x';
       process.env.PFSENSE_ADMIN_PASS = 'x';
+      process.env.IPBAN_SAAS_API_KEY = 'x';
       const { getMissingRequiredSecrets } = loadModule({ adminSecretPresent: true });
       const missing = getMissingRequiredSecrets();
       expect(missing).toHaveLength(1);
@@ -62,6 +64,7 @@ describe('requiredSecretsCheck', () => {
       process.env.DATABASE_URL = 'postgres://x';
       process.env.BLOB_STORAGE_ACCOUNT_KEY = 'x';
       process.env.PFSENSE_ADMIN_PASS = 'x';
+      process.env.IPBAN_SAAS_API_KEY = 'x';
       // process.env.ADMIN_SECRET continua ausente — só o mock de loadAdminSecret() o resolve
       const { getMissingRequiredSecrets } = loadModule({ adminSecretPresent: true });
       expect(getMissingRequiredSecrets()).toEqual([]);
@@ -74,10 +77,23 @@ describe('requiredSecretsCheck', () => {
       process.env.CLOCK_PROXY_URL = 'http://x';
       process.env.DATABASE_URL = 'postgres://x';
       process.env.BLOB_STORAGE_ACCOUNT_KEY = 'x';
+      process.env.IPBAN_SAAS_API_KEY = 'x';
       const { getMissingRequiredSecrets } = loadModule({ adminSecretPresent: true });
       const missing = getMissingRequiredSecrets();
       expect(missing).toHaveLength(1);
       expect(missing[0].envVar).toBe('PFSENSE_ADMIN_PASS');
+    });
+
+    it('IPBAN_SAAS_API_KEY ausente sozinho é detectado (envio ao IPBan SaaS, 14/12/2026)', () => {
+      process.env.CLOCK_PROXY_TOKEN = 'x';
+      process.env.CLOCK_PROXY_URL = 'http://x';
+      process.env.DATABASE_URL = 'postgres://x';
+      process.env.BLOB_STORAGE_ACCOUNT_KEY = 'x';
+      process.env.PFSENSE_ADMIN_PASS = 'x';
+      const { getMissingRequiredSecrets } = loadModule({ adminSecretPresent: true });
+      const missing = getMissingRequiredSecrets();
+      expect(missing).toHaveLength(1);
+      expect(missing[0].envVar).toBe('IPBAN_SAAS_API_KEY');
     });
   });
 
@@ -92,6 +108,7 @@ describe('requiredSecretsCheck', () => {
       process.env.DATABASE_URL = 'postgres://x';
       process.env.BLOB_STORAGE_ACCOUNT_KEY = 'x';
       process.env.PFSENSE_ADMIN_PASS = 'x';
+      process.env.IPBAN_SAAS_API_KEY = 'x';
       const { checkRequiredSecretsAtBoot } = loadModule({ adminSecretPresent: true });
       const logger = makeLogger();
       const sendAlert = jest.fn().mockResolvedValue({});
@@ -105,6 +122,7 @@ describe('requiredSecretsCheck', () => {
       process.env.DATABASE_URL = 'postgres://x';
       process.env.BLOB_STORAGE_ACCOUNT_KEY = 'x';
       process.env.PFSENSE_ADMIN_PASS = 'x';
+      process.env.IPBAN_SAAS_API_KEY = 'x';
       const { checkRequiredSecretsAtBoot } = loadModule({ adminSecretPresent: true });
       const logger = makeLogger();
       const sendAlert = jest.fn().mockResolvedValue({});
@@ -121,6 +139,7 @@ describe('requiredSecretsCheck', () => {
       process.env.DATABASE_URL = 'postgres://x';
       process.env.BLOB_STORAGE_ACCOUNT_KEY = 'x';
       process.env.PFSENSE_ADMIN_PASS = 'x';
+      process.env.IPBAN_SAAS_API_KEY = 'x';
       const { checkRequiredSecretsAtBoot } = loadModule({ adminSecretPresent: false });
       const logger = makeLogger();
       const sendAlert = jest.fn().mockResolvedValue({});
@@ -136,6 +155,7 @@ describe('requiredSecretsCheck', () => {
       process.env.CLOCK_PROXY_URL = 'http://x';
       process.env.DATABASE_URL = 'postgres://x';
       process.env.PFSENSE_ADMIN_PASS = 'x';
+      process.env.IPBAN_SAAS_API_KEY = 'x';
       const { checkRequiredSecretsAtBoot } = loadModule({ adminSecretPresent: true });
       const logger = makeLogger();
       const sendAlert = jest.fn().mockResolvedValue({});
@@ -151,6 +171,7 @@ describe('requiredSecretsCheck', () => {
       process.env.CLOCK_PROXY_URL = 'http://x';
       process.env.DATABASE_URL = 'postgres://x';
       process.env.PFSENSE_ADMIN_PASS = 'x';
+      process.env.IPBAN_SAAS_API_KEY = 'x';
       const { checkRequiredSecretsAtBoot } = loadModule({ adminSecretPresent: true });
       const logger = makeLogger();
       const sendAlert = jest.fn().mockRejectedValue(new Error('Resend fora do ar'));

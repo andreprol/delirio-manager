@@ -15,6 +15,8 @@ const { adminAuth } = require('../middleware/adminAuth');
 const { asyncHandler } = require('../middleware/asyncHandler');
 const { PFSENSE_STORES, getStoreByKey } = require('../config/pfsenseStores');
 const blocklist = require('../services/pfsenseBlocklist');
+const ipbanSaasSync = require('../services/ipbanSaasSync');
+const logger = require('../services/logger');
 
 router.use(adminAuth);
 
@@ -49,6 +51,13 @@ router.get('/search', asyncHandler(async (req, res) => {
 function respondMultiStore(res, results) {
   const allOk = results.every((r) => r.ok);
   res.status(allOk ? 200 : 207).json({ ok: allOk, results });
+  // Depois da resposta: lojas onde algo mudou vao pro IPBan SaaS (no-op se a
+  // flag estiver desligada; erro so vai pro log).
+  try {
+    ipbanSaasSync.notifyStoresChanged(results.filter((r) => r.ok).map((r) => r.store));
+  } catch (err) {
+    logger.warn(`[IPBAN-SAAS] falha ao agendar envio: ${err.message}`);
+  }
 }
 
 // Bloqueia todos os `ips` numa única loja abrindo UMA sessão (não 1 login

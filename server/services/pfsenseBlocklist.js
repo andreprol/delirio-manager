@@ -275,7 +275,16 @@ async function getWanIpOrThrow(session, domain) {
 async function listIps(domain) {
   return withSession(domain, async (session) => {
     const raw = await execPhp(session, PHP_LIST_IPS);
-    try { return JSON.parse(raw); } catch { return []; }
+    // Resposta ilegivel NAO vira lista vazia: o /sync apagaria o cache da loja
+    // e (com o IPBan SaaS) limparia a lista negra de todas as maquinas dela.
+    let ips;
+    try { ips = JSON.parse(raw); } catch {
+      throw new Error(`Resposta ilegivel do pfSense ${domain} ao listar IPs -- loja nao sincronizada`);
+    }
+    if (!Array.isArray(ips)) {
+      throw new Error(`Resposta inesperada do pfSense ${domain} ao listar IPs -- loja nao sincronizada`);
+    }
+    return ips;
   });
 }
 

@@ -18,6 +18,9 @@ jest.mock('../services/pfsenseBlocklist', () => ({
   listIps:            jest.fn().mockResolvedValue([]),
 }));
 
+jest.mock('../services/ipbanSaasSync', () => ({ notifyStoresChanged: jest.fn(() => []) }));
+
+const ipbanSaasSync = require('../services/ipbanSaasSync');
 const ADMIN_SECRET = 'segredo-123';
 
 function makeApp() {
@@ -202,5 +205,29 @@ describe('GET /api/ip-block/search', () => {
     const res = await request(app).get('/api/ip-block/search?ip=194.165.16.166').set('x-admin-secret', ADMIN_SECRET);
     expect(res.status).toBe(200);
     expect(res.body).toHaveLength(1);
+  });
+});
+
+describe('envio ao IPBan SaaS depois de mexer nas lojas', () => {
+  it('bloqueio com sucesso avisa so as lojas que deram certo', async () => {
+    const blocklist = require('../services/pfsenseBlocklist');
+    blocklist.addIpsToStore
+      .mockResolvedValueOnce([{ ip: '194.165.16.166', ok: true }])
+      .mockRejectedValueOnce(Object.assign(new Error('offline'), { statusCode: 504 }));
+    const app = makeApp();
+    const res = await request(app).post('/api/ip-block/block')
+      .set('x-admin-secret', ADMIN_SECRET)
+      .send({ ip: '194.165.16.166', stores: ['tijuca', 'gavea'] });
+    expect(res.status).toBe(207);
+    expect(ipbanSaasSync.notifyStoresChanged).toHaveBeenCalledWith(['tijuca']);
+  });
+
+  it('erro no envio ao IPBan nao muda a resposta do pfSense', async () => {
+    ipbanSaasSync.notifyStoresChanged.mockImplementationOnce(() => { throw new Error('nao deveria propagar'); });
+    const app = makeApp();
+    const res = await request(app).post('/api/ip-block/unblock')
+      .set('x-admin-secret', ADMIN_SECRET)
+      .send({ ip: '8.8.8.8', stores: ['tijuca'] });
+    expect(res.status).toBe(200);
   });
 });

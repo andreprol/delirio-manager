@@ -38,6 +38,10 @@ module.exports = {
       FEATURE_LIVE_ACCESS: 'true',
       FEATURE_PONTO_REMOTO: 'true',
       FEATURE_IP_BLOCK: 'true',
+      // Envia a lista do Bloqueio de IPs ao central do IPBan SaaS (services/ipbanSaasSync.js).
+      // Kill switch: 'false' + safe-restart para de enviar; nao mexe no que ja foi aplicado.
+      FEATURE_IPBAN_SAAS_SYNC: 'true',
+      IPBAN_SAAS_URL: 'https://ipban.softwareinovations.com.br',
       PORT:     3847,
       DB_PATH:  '/opt/dt-manager/data/dt-manager.db',
       NCR_MONITOR_ENABLED: 'false',
@@ -47,6 +51,9 @@ module.exports = {
       CLOCK_PROXY_URL:    process.env.CLOCK_PROXY_URL,
       DATABASE_URL:       process.env.DATABASE_URL,
       PFSENSE_ADMIN_PASS: process.env.PFSENSE_ADMIN_PASS,
+      // Fora do guard acima de proposito: sem a chave so o envio ao IPBan SaaS
+      // para (com aviso no log); o resto do servidor sobe normal.
+      IPBAN_SAAS_API_KEY: process.env.IPBAN_SAAS_API_KEY,
     },
     error_file: '/opt/dt-manager/logs/error.log',
     out_file:   '/opt/dt-manager/logs/out.log',
