@@ -265,7 +265,7 @@ async function isDeletedMachine(id) {
 }
 
 async function updateMachine(id, fields) {
-  const allowed = ['display_name', 'location', 'critica', 'subnet', 'ip_interno', 'mac', 'agent_version', 'motherboard', 'os_version'];
+  const allowed = ['display_name', 'location', 'critica', 'subnet', 'ip_interno', 'mac', 'agent_version', 'motherboard', 'os_version', 'ipban_status', 'ipban_detail'];
   const keys = Object.keys(fields).filter(k => allowed.includes(k));
   if (!keys.length) return;
   const set = keys.map((k, i) => `${k}=$${i + 1}`).join(', ');

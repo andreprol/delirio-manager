@@ -186,3 +186,7 @@ describe('validateHeartbeat', () => {
   });
 
 });
+
+it('validateHeartbeat ignora o campo ipban (cosmético, tratado em services/ipbanStatus)', () => {
+  expect(validateHeartbeat({ ipban: { ipban: 'paused', companion: 1 } })).toEqual([]);
+});

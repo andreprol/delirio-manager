@@ -86,15 +86,16 @@ var (
 
 // HeartbeatPayload e o JSON enviado ao servidor a cada ciclo.
 type HeartbeatPayload struct {
-	MachineID   string    `json:"machineId"`
-	Token       string    `json:"token"`
-	Hostname    string    `json:"hostname"`
-	Version     string    `json:"agentVersion"`
-	Metrics     *Metrics  `json:"metrics"`
-	WolEnabled  *bool     `json:"wolEnabled,omitempty"`
-	Motherboard string    `json:"motherboard,omitempty"`
-	OsVersion   string    `json:"osVersion,omitempty"`
-	DrStatus    *DRStatus `json:"dr_status,omitempty"`
+	MachineID   string       `json:"machineId"`
+	Token       string       `json:"token"`
+	Hostname    string       `json:"hostname"`
+	Version     string       `json:"agentVersion"`
+	Metrics     *Metrics     `json:"metrics"`
+	WolEnabled  *bool        `json:"wolEnabled,omitempty"`
+	Motherboard string       `json:"motherboard,omitempty"`
+	OsVersion   string       `json:"osVersion,omitempty"`
+	DrStatus    *DRStatus    `json:"dr_status,omitempty"`
+	IPBan       *IPBanStatus `json:"ipban,omitempty"`
 }
 
 // HeartbeatResponse e a resposta do servidor ao heartbeat.
@@ -598,6 +599,7 @@ func (a *Agent) sendHeartbeat() {
 		WolEnabled:  a.wolEnabled,
 		Motherboard: a.motherboard,
 		OsVersion:   a.osVersion,
+		IPBan:       collectIPBanStatus(),
 	}
 
 	if isVeeamInstalled() {

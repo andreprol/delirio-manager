@@ -178,6 +178,8 @@ function buildMachineStatus(m) {
     wolStatus:    m.wol_status    || 'unknown',
     motherboard:  m.motherboard   || '',
     osVersion:    m.os_version    || '',
+    ipbanStatus:  m.ipban_status  || null,
+    ipbanDetail:  m.ipban_detail  || null,
   };
 }
 

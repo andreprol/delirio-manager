@@ -11,6 +11,7 @@ const { clearOfflineCooldown } = require('../services/alertEngine');
 const ncrMonitor = require('../services/ncrMonitor');
 const { maybeAutoSendDanfe } = require('../services/nfceAutoEmail');
 const { asyncHandler } = require('../middleware/asyncHandler');
+const { updateIpbanStatus } = require('../services/ipbanStatus');
 
 // Rate limit de registro: máximo 10 por IP a cada 30 min
 // Mitiga token theft via POST /api/register (endpoint sem auth).
@@ -217,7 +218,7 @@ async function updateHardwareInfo(machineId, machine, { motherboard, osVersion, 
   return getUpdatedWolStatus(machine, wolEnabled);
 }
 
-function broadcastMachineUpdate(machine, metrics, osVersion, currentWolStatus) {
+function broadcastMachineUpdate(machine, metrics, osVersion, currentWolStatus, ipbanUpd = {}) {
   broadcast('machine:update', {
     machineId:   machine.id,
     displayName: machine.display_name || machine.hostname,
@@ -227,6 +228,8 @@ function broadcastMachineUpdate(machine, metrics, osVersion, currentWolStatus) {
     wolStatus:   currentWolStatus,
     motherboard: machine.motherboard,
     osVersion:   osVersion || machine.os_version || '',
+    ipbanStatus: ipbanUpd.ipban_status ?? machine.ipban_status ?? null,
+    ipbanDetail: ipbanUpd.ipban_detail ?? machine.ipban_detail ?? null,
   });
 }
 
@@ -269,7 +272,10 @@ router.post('/heartbeat', agentAuth, asyncHandler(async (req, res) => {
 
     const currentWolStatus = await updateHardwareInfo(machine.id, machine, req.body);
 
-    broadcastMachineUpdate(machine, metrics, osVersion, currentWolStatus);
+    // Selo IPBan: gravado à parte e à prova de erro (ver services/ipbanStatus.js).
+    const ipbanUpd = await updateIpbanStatus(db, machine, req.body.ipban);
+
+    broadcastMachineUpdate(machine, metrics, osVersion, currentWolStatus, ipbanUpd);
 
     const drStatus = req.body.dr_status;
     if (drStatus) {

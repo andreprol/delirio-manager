@@ -63,6 +63,8 @@ export function useMachines() {
             lastMetrics: msg.data.metrics  || updated[idx].lastMetrics,
             wol_status:  msg.data.wolStatus ?? msg.data.wol_status ?? updated[idx].wolStatus,
             motherboard: msg.data.motherboard ?? updated[idx].motherboard,
+            ipbanStatus: 'ipbanStatus' in msg.data ? msg.data.ipbanStatus : updated[idx].ipbanStatus,
+            ipbanDetail: 'ipbanDetail' in msg.data ? msg.data.ipbanDetail : updated[idx].ipbanDetail,
           })
           return updated
         })

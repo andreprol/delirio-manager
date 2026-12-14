@@ -360,3 +360,30 @@ describe('MachineCard — acesso remoto', () => {
     expect(window.electronAPI.openLiveSessionWindow).not.toHaveBeenCalled()
   })
 })
+
+// ── Selo IPBan ────────────────────────────────────────────────────────────────
+
+describe('MachineCard — selo IPBan', () => {
+  it('mostra IPBan OK em verde quando os serviços rodam', () => {
+    render(<MachineCard machine={makeMachine({ ipbanStatus: 'ok', ipbanDetail: 'IPBan: running, Companion: running' })} onCommand={noop} />)
+    const badge = screen.getByTestId('ipban-badge')
+    expect(badge).toHaveTextContent('IPBan OK')
+    expect(badge).toHaveStyle({ color: '#22c55e' })
+    expect(badge).toHaveAttribute('title', 'IPBan: running, Companion: running')
+  })
+
+  it('mostra IPBan OFF em vermelho com o serviço parado no tooltip', () => {
+    render(<MachineCard machine={makeMachine({ ipbanStatus: 'off', ipbanDetail: 'IPBan: running, Companion: stopped' })} onCommand={noop} />)
+    const badge = screen.getByTestId('ipban-badge')
+    expect(badge).toHaveTextContent('IPBan OFF')
+    expect(badge).toHaveStyle({ color: '#ef4444' })
+    expect(badge.getAttribute('title')).toContain('Companion: stopped')
+  })
+
+  it.each([['absent'], [null], [undefined], ['valor-desconhecido'], ['constructor'], ['toString']])(
+    'não mostra selo quando ipbanStatus=%s', (ipbanStatus) => {
+      render(<MachineCard machine={makeMachine({ ipbanStatus })} onCommand={noop} />)
+      expect(screen.queryByTestId('ipban-badge')).toBeNull()
+    }
+  )
+})

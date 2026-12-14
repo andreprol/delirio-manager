@@ -7,6 +7,13 @@ import { getVersionBadgeStatus } from '../versionCompare'
 const STATUS_COLOR = { online: '#22c55e', offline: '#ef4444', unknown: '#6b7280' }
 const STATUS_LABEL = { online: 'Online', offline: 'Offline', unknown: 'Desconhecido' }
 
+// Selo do IPBan SaaS (produto separado). 'absent'/null = não instalado ou
+// agent antigo que não reporta -- sem selo.
+const IPBAN_BADGE = {
+  ok:  { color: '#22c55e', label: 'IPBan OK' },
+  off: { color: '#ef4444', label: 'IPBan OFF' },
+}
+
 const WOL_BADGE = {
   unknown:          null,
   driver_disabled:  { color: '#ef4444', label: 'WoL ✗',     title: 'Driver Windows desabilitado — agente tentou habilitar' },
@@ -31,6 +38,8 @@ export function MachineCard({ machine, onCommand, onWol, onMoveToGroup, onDelete
   const [loading,     setLoading]     = useState(false)
   const [contextMenu, setContextMenu] = useState(null)
   const [activeTab,     setActiveTab]     = useState('metrics')
+  // Object.hasOwn: 'constructor'/'toString' vindos do servidor não casam o prototype.
+  const ipbanBadge = Object.hasOwn(IPBAN_BADGE, machine.ipbanStatus ?? '') ? IPBAN_BADGE[machine.ipbanStatus] : null
   const [eventsUnread,  setEventsUnread]  = useState(machine.winEventsUnread || 0)
   const [insightsUnread, setInsightsUnread] = useState(0)
   const [drLoading, setDrLoading] = useState(false)
@@ -222,6 +231,19 @@ export function MachineCard({ machine, onCommand, onWol, onMoveToGroup, onDelete
             </span>
           )
         })()}
+        {ipbanBadge && (
+          <span
+            data-testid="ipban-badge"
+            title={machine.ipbanDetail || ''}
+            style={{
+              fontSize: '10px', padding: '1px 5px', borderRadius: '4px', cursor: 'default',
+              marginLeft: '4px',
+              background: ipbanBadge.color + '22',
+              color: ipbanBadge.color,
+              border: `1px solid ${ipbanBadge.color}55`,
+            }}
+          >{ipbanBadge.label}</span>
+        )}
         {DR_BADGE[machine.dr_setup] && (
           <span
             title={DR_BADGE[machine.dr_setup].title}
