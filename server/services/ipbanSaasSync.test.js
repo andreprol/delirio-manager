@@ -1,6 +1,6 @@
 'use strict';
 
-jest.mock('../db-pg', () => ({ getBlockedIps: jest.fn() }));
+jest.mock('../db-pg', () => ({ getBlockedIps: jest.fn(), getAllMachines: jest.fn() }));
 jest.mock('./leaderElection', () => ({ isLeader: jest.fn(() => true) }));
 jest.mock('./logger', () => ({ info: jest.fn(), warn: jest.fn(), error: jest.fn() }));
 
@@ -29,6 +29,7 @@ beforeEach(() => {
   process.env.IPBAN_SAAS_API_KEY = 'ipbt_test';
   leaderElection.isLeader.mockReturnValue(true);
   db.getBlockedIps.mockResolvedValue([{ ip: '8.8.8.8' }, { ip: '1.1.1.1' }, { ip: '8.8.8.8' }]);
+  db.getAllMachines.mockResolvedValue([]);
   global.fetch = jest.fn().mockResolvedValue(jsonResponse(200, { count: 2, changed: true }));
 });
 
@@ -36,7 +37,8 @@ describe('pushStore', () => {
   it('envia PUT com a lista sem repeticao e a chave no Authorization', async () => {
     const r = await sync.pushStore('escritorio_central');
 
-    expect(r).toEqual({ store: 'escritorio_central', ok: true, count: 2, changed: true, rejectedCount: 0, rejected: [] });
+    expect(r).toEqual({ store: 'escritorio_central', ok: true, count: 2, changed: true, rejectedCount: 0, rejected: [],
+      roster: { ok: true, matched: undefined, moved: undefined, unknown: undefined } });
     const [url, opts] = global.fetch.mock.calls[0];
     expect(url).toBe('https://central.test/api/sites/escritorio_central/blocklist');
     expect(opts.method).toBe('PUT');
@@ -73,6 +75,87 @@ describe('pushStore', () => {
   });
 });
 
+describe('pushStore -- lista de maquinas (roster)', () => {
+  const machines = [
+    { id: 'u1', hostname: 'BOH-ASS', location: 'Assembleia' },
+    { id: 'u2', hostname: 'CAIXA-ASS', location: ' Assembleia ' },
+    { id: 'u3', hostname: 'BOH-GAV', location: 'Gávea' },
+    { id: 'u4', hostname: 'TESTE', location: 'Manutenção' },
+    { id: 'u5', hostname: 'x', location: 'assembleia' },
+    { id: 'u6', hostname: '', location: 'Assembleia' },
+    { id: null, hostname: 'SEM-ID', location: 'Assembleia' },
+  ];
+
+  it('envia so as maquinas da loja (location exata) com id e hostname', async () => {
+    db.getAllMachines.mockResolvedValue(machines);
+    global.fetch
+      .mockResolvedValueOnce(jsonResponse(200, { count: 2, changed: false }))
+      .mockResolvedValueOnce(jsonResponse(200, { site: 'assembleia', matched: 2, moved: 0, unknown: 0, rejected: [] }));
+    const r = await sync.pushStore('assembleia');
+
+    const [url, opts] = global.fetch.mock.calls[1];
+    expect(url).toBe('https://central.test/api/sites/assembleia/machines');
+    expect(opts.method).toBe('PUT');
+    expect(opts.headers.Authorization).toBe('Bearer ipbt_test');
+    expect(JSON.parse(opts.body)).toEqual({ machines: [
+      { externalId: 'u1', hostname: 'BOH-ASS' },
+      { externalId: 'u2', hostname: 'CAIXA-ASS' },
+    ] });
+    expect(r.roster).toEqual({ ok: true, matched: 2, moved: 0, unknown: 0 });
+  });
+
+  it('loja sem maquinas manda lista vazia', async () => {
+    db.getAllMachines.mockResolvedValue(machines);
+    await sync.pushStore('citta');
+    expect(JSON.parse(global.fetch.mock.calls[1][1].body)).toEqual({ machines: [] });
+  });
+
+});
+
+describe('pushStore -- roster, falhas', () => {
+  it('central fora do ar so no roster: lista negra continua ok', async () => {
+    global.fetch
+      .mockResolvedValueOnce(jsonResponse(200, { count: 2, changed: true }))
+      .mockRejectedValueOnce(new Error('ECONNRESET'));
+    const r = await sync.pushStore('assembleia');
+    expect(r.ok).toBe(true);
+    expect(r.roster).toEqual({ ok: false, error: 'ECONNRESET' });
+  });
+
+  it('roster recusado (404) vira roster.ok false com o status', async () => {
+    global.fetch
+      .mockResolvedValueOnce(jsonResponse(200, { count: 2, changed: true }))
+      .mockResolvedValueOnce(jsonResponse(404, { error: 'site' }));
+    const r = await sync.pushStore('assembleia');
+    expect(r.ok).toBe(true);
+    expect(r.roster.ok).toBe(false);
+    expect(r.roster.error).toContain('HTTP 404');
+  });
+
+  it('getAllMachines lancando: roster ok false, lista negra segue', async () => {
+    db.getAllMachines.mockRejectedValue(new Error('db caiu'));
+    const r = await sync.pushStore('assembleia');
+    expect(r.ok).toBe(true);
+    expect(r.roster).toEqual({ ok: false, error: 'db caiu' });
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('falha do roster vira aviso no log', async () => {
+    global.fetch
+      .mockResolvedValueOnce(jsonResponse(200, { count: 2, changed: false }))
+      .mockRejectedValueOnce(new Error('ECONNRESET'));
+    await Promise.all(sync.notifyStoresChanged(['assembleia']));
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('lista de maquinas'));
+  });
+
+  it('flag desligada: notify nao envia nada (nem roster)', async () => {
+    process.env.FEATURE_IPBAN_SAAS_SYNC = 'false';
+    sync.notifyStoresChanged(['assembleia']);
+    expect(global.fetch).not.toHaveBeenCalled();
+    expect(db.getAllMachines).not.toHaveBeenCalled();
+  });
+});
+
 describe('notifyStoresChanged', () => {
   it('flag desligada: nao chama nada', async () => {
     process.env.FEATURE_IPBAN_SAAS_SYNC = 'false';
@@ -83,7 +166,7 @@ describe('notifyStoresChanged', () => {
   it('envia cada loja uma vez, mesmo repetida', async () => {
     const pending = sync.notifyStoresChanged(['tijuca', 'tijuca', 'gavea']);
     await Promise.all(pending);
-    expect(global.fetch).toHaveBeenCalledTimes(2);
+    expect(global.fetch).toHaveBeenCalledTimes(4) // 2 lojas x (lista negra + roster);
   });
 
   it('envios da mesma loja saem em ordem (um so comeca quando o anterior termina)', async () => {
@@ -131,7 +214,7 @@ describe('resyncAll', () => {
       .mockResolvedValue(jsonResponse(200, { count: 2, changed: false }));
     const results = await sync.resyncAll();
     expect(results).toHaveLength(10);
-    expect(global.fetch).toHaveBeenCalledTimes(10);
+    expect(global.fetch).toHaveBeenCalledTimes(19); // 10 listas negras + 9 rosters (1 loja falhou antes)
     expect(logger.warn).toHaveBeenCalledTimes(1);
     expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('1/10'));
   });

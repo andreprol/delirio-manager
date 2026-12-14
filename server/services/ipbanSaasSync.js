@@ -48,6 +48,30 @@ async function describeFailure(res) {
   return `HTTP ${res.status}${detail ? `: ${detail}` : ''}`;
 }
 
+// Envia ao central quais maquinas estao na loja (location == nome da loja), para
+// o central atribuir cada maquina ao site certo. Nunca lanca.
+async function pushRoster(storeKey, config) {
+  try {
+    const store = PFSENSE_STORES.find((s) => s.key === storeKey);
+    if (!store) return { ok: false, error: 'loja desconhecida' };
+    const all = await db.getAllMachines();
+    const machines = all
+      .filter((m) => m && m.id && m.hostname && String(m.location).trim() === store.name)
+      .map((m) => ({ externalId: m.id, hostname: m.hostname }));
+    const res = await fetch(`${config.url}/api/sites/${encodeURIComponent(storeKey)}/machines`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${config.apiKey}` },
+      body: JSON.stringify({ machines }),
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+    if (!res.ok) return { ok: false, error: await describeFailure(res) };
+    const body = await res.json();
+    return { ok: true, matched: body.matched, moved: body.moved, unknown: body.unknown };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+}
+
 // Envia a lista atual de UMA loja. Nunca lanca: devolve { store, ok, ... }.
 async function pushStore(storeKey, config = getConfig()) {
   if (!config) return { store: storeKey, ok: false, error: 'IPBAN_SAAS_URL/IPBAN_SAAS_API_KEY ausentes' };
@@ -62,9 +86,10 @@ async function pushStore(storeKey, config = getConfig()) {
     });
     if (!res.ok) return { store: storeKey, ok: false, error: await describeFailure(res) };
     const body = await res.json();
+    const roster = await pushRoster(storeKey, config);
     return {
       store: storeKey, ok: true, count: body.count, changed: body.changed,
-      rejectedCount: body.rejectedCount || 0, rejected: body.rejected || [],
+      rejectedCount: body.rejectedCount || 0, rejected: body.rejected || [], roster,
     };
   } catch (err) {
     return { store: storeKey, ok: false, error: err.message };
@@ -74,6 +99,9 @@ async function pushStore(storeKey, config = getConfig()) {
 function logResult(r) {
   if (!r.ok) logger.warn(`[IPBAN-SAAS] envio da loja ${r.store} falhou: ${r.error} -- reenvio automatico em ate 15 min`);
   else if (r.changed) logger.info(`[IPBAN-SAAS] loja ${r.store}: ${r.count} IPs enviados ao central`);
+  if (r.ok && r.roster && !r.roster.ok) {
+    logger.warn(`[IPBAN-SAAS] loja ${r.store}: envio da lista de maquinas falhou: ${r.roster.error}`);
+  }
   if (r.ok && r.rejectedCount > 0) {
     logger.warn(`[IPBAN-SAAS] loja ${r.store}: central descartou ${r.rejectedCount} item(ns) que nao sao IP publico unico (ex.: ${r.rejected.slice(0, 5).join(', ')})`);
   }
@@ -123,6 +151,10 @@ async function resyncAll() {
   const failed = results.filter((r) => !r.ok);
   if (failed.length) {
     logger.warn(`[IPBAN-SAAS] reenvio: ${failed.length}/${results.length} lojas falharam -- ${failed.map((r) => `${r.store}: ${r.error}`).join(' | ')}`);
+  }
+  const rosterFailed = results.filter((r) => r.ok && r.roster && !r.roster.ok);
+  if (rosterFailed.length) {
+    logger.warn(`[IPBAN-SAAS] reenvio: lista de maquinas falhou em ${rosterFailed.length}/${results.length} lojas -- ${rosterFailed.map((r) => `${r.store}: ${r.roster.error}`).join(' | ')}`);
   }
   results.filter((r) => r.ok && r.rejectedCount > 0).forEach(logResult);
   const changed = results.filter((r) => r.ok && r.changed);
