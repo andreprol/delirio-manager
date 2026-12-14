@@ -364,8 +364,27 @@ describe('MachineCard — acesso remoto', () => {
 // ── Selo IPBan ────────────────────────────────────────────────────────────────
 
 describe('MachineCard — selo IPBan', () => {
-  it('mostra IPBan OK em verde quando os serviços rodam', () => {
+  // Selo só aparece com o card aberto (fechado poluía a grade).
+  function renderOpen(machine) {
+    const utils = render(<MachineCard machine={machine} onCommand={noop} />)
+    fireEvent.click(utils.container.querySelector('.mc'))
+    return utils
+  }
+
+  it('não mostra o selo com o card fechado, mesmo com status ok', () => {
     render(<MachineCard machine={makeMachine({ ipbanStatus: 'ok', ipbanDetail: 'IPBan: running, Companion: running' })} onCommand={noop} />)
+    expect(screen.queryByTestId('ipban-badge')).toBeNull()
+  })
+
+  it('some de novo ao fechar o card', () => {
+    const { container } = renderOpen(makeMachine({ ipbanStatus: 'ok' }))
+    expect(screen.getByTestId('ipban-badge')).toBeInTheDocument()
+    fireEvent.click(container.querySelector('.mc'))
+    expect(screen.queryByTestId('ipban-badge')).toBeNull()
+  })
+
+  it('mostra IPBan OK em verde quando os serviços rodam', () => {
+    renderOpen(makeMachine({ ipbanStatus: 'ok', ipbanDetail: 'IPBan: running, Companion: running' }))
     const badge = screen.getByTestId('ipban-badge')
     expect(badge).toHaveTextContent('IPBan OK')
     expect(badge).toHaveStyle({ color: '#22c55e' })
@@ -373,7 +392,7 @@ describe('MachineCard — selo IPBan', () => {
   })
 
   it('mostra IPBan OFF em vermelho com o serviço parado no tooltip', () => {
-    render(<MachineCard machine={makeMachine({ ipbanStatus: 'off', ipbanDetail: 'IPBan: running, Companion: stopped' })} onCommand={noop} />)
+    renderOpen(makeMachine({ ipbanStatus: 'off', ipbanDetail: 'IPBan: running, Companion: stopped' }))
     const badge = screen.getByTestId('ipban-badge')
     expect(badge).toHaveTextContent('IPBan OFF')
     expect(badge).toHaveStyle({ color: '#ef4444' })
@@ -381,8 +400,8 @@ describe('MachineCard — selo IPBan', () => {
   })
 
   it.each([['absent'], [null], [undefined], ['valor-desconhecido'], ['constructor'], ['toString']])(
-    'não mostra selo quando ipbanStatus=%s', (ipbanStatus) => {
-      render(<MachineCard machine={makeMachine({ ipbanStatus })} onCommand={noop} />)
+    'não mostra selo quando ipbanStatus=%s, nem com o card aberto', (ipbanStatus) => {
+      renderOpen(makeMachine({ ipbanStatus }))
       expect(screen.queryByTestId('ipban-badge')).toBeNull()
     }
   )

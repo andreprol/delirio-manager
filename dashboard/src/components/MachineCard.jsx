@@ -231,7 +231,8 @@ export function MachineCard({ machine, onCommand, onWol, onMoveToGroup, onDelete
             </span>
           )
         })()}
-        {ipbanBadge && (
+        {/* Selo IPBan só com o card aberto: fechado polui a grade (pedido do André 14/12). */}
+        {expanded && ipbanBadge && (
           <span
             data-testid="ipban-badge"
             title={machine.ipbanDetail || ''}
