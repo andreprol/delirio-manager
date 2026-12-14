@@ -16,7 +16,7 @@ const (
 	ServiceName        = "DelirioAgent"
 	ServiceDisplayName = "Delirio Manager Agent"
 	ServiceDescription = "Agente de monitoramento Delirio Tropical. Coleta metricas do sistema e executa comandos remotos autorizados pelo servidor central."
-	Version            = "1.10.8" // fix: self-heal de recovery (restart on failure) do proprio servico a cada start -- AUXILIAR-ASS parou (saida limpa 0x0) e nao reiniciou sozinho
+	Version            = "1.10.9" // fix: coleta do Windows Event Log nunca funcionou (XPath com 31 IDs recusado pelo Windows) -- consultas por provider, newest-first, UTF-16, ciclo horario com cursor
 )
 
 func main() {

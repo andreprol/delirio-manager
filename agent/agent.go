@@ -210,7 +210,7 @@ func (a *Agent) start() error {
 	}
 
 	safeGo("lhm", func() { ensureLHM(a.cfg.ServerURL) })
-	safeGo("bootEvents", a.collectAndSendBootEvents)
+	safeGo("winEvents", a.winEventsLoop)
 	safeGo("wolStatus", a.collectWolStatus)
 
 	return nil
@@ -224,43 +224,69 @@ func (a *Agent) collectWolStatus() {
 	logInfo(fmt.Sprintf("WoL driver: %v | Placa: %s | SO: %s", enabled, a.motherboard, a.osVersion))
 }
 
-// collectAndSendBootEvents waits for the agent to have a valid token, then
-// collects Windows Event Log entries from the period since last heartbeat.
-func (a *Agent) collectAndSendBootEvents() {
-	// Wait up to 30s for token (ensures server knows this machine)
-	for i := 0; i < 10; i++ {
-		if a.cfg.Token != "" {
-			break
-		}
+// winEventsLoop coleta o Windows Event Log logo no start do agente (pega os
+// eventos de boot/queda desde o último ciclo antes de desligar) e depois a
+// cada winEventsInterval. Antes de 14/12/2026 só rodava uma vez no boot.
+//
+// O cursor fica só nesta goroutine (lido 1x do config no start) e é
+// persistido em config.json via saveConfigPreservingDiskEdits, que regrava
+// só este campo por cima do disco — não briga com o heartbeat.
+func (a *Agent) winEventsLoop() {
+	// Espera o token (até 60s) — sem ele o servidor recusa o POST.
+	for i := 0; i < 20 && a.cfg.Token == ""; i++ {
 		time.Sleep(3 * time.Second)
 	}
-	if a.cfg.Token == "" {
-		logWarn("collectBootEvents: no token after 30s, skipping event collection")
+
+	// Espalha a frota: release-auto.ps1 reinicia ~130 agentes em ~40s, e
+	// sem isto todos mandariam POST /api/win-events no mesmo minuto, toda
+	// hora (o 1º ciclo, com 24h de janela, é o lote mais pesado). O ticker
+	// herda o deslocamento, então os ciclos seguintes também ficam espalhados.
+	select {
+	case <-time.After(winEventsStartJitter()):
+	case <-a.stopCh:
 		return
 	}
 
-	// Determine collection window
-	since := time.Now().Add(-2 * time.Hour) // default: last 2 hours
-	if a.cfg.LastHeartbeatAt != "" {
-		if t, err := time.Parse(time.RFC3339, a.cfg.LastHeartbeatAt); err == nil {
-			since = t
+	cursor := parseCursor(a.cfg.LastEventsCollectedAt)
+	cursor = a.winEventsTick(cursor)
+	ticker := time.NewTicker(winEventsInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			cursor = a.winEventsTick(cursor)
+		case <-a.stopCh:
+			return
 		}
 	}
+}
 
-	logInfo(fmt.Sprintf("Collecting Windows events since %s...", since.Format(time.RFC3339)))
-
-	events, err := collectWindowsEvents(since)
+// winEventsTick roda um ciclo e devolve o cursor (novo, ou o mesmo se
+// falhou). Panic não derruba o loop.
+func (a *Agent) winEventsTick(cursor time.Time) (next time.Time) {
+	next = cursor
+	defer func() {
+		if r := recover(); r != nil {
+			logError(fmt.Sprintf("winEvents panic: %v — tenta de novo no próximo ciclo", r))
+		}
+	}()
+	if a.cfg.Token == "" {
+		logWarn("winEvents: sem token ainda, pulando ciclo")
+		return cursor
+	}
+	n, err := runWinEventsCycle(cursor, time.Now(), collectWindowsEvents, a.sendEvents)
 	if err != nil {
-		logWarn(fmt.Sprintf("Error collecting events: %v", err))
-		return
+		logWarn(fmt.Sprintf("winEvents: %v — cursor mantido em %s", err, cursor.Format(time.RFC3339)))
+		return cursor
 	}
-
-	if err := a.sendEvents(events); err != nil {
-		logWarn(fmt.Sprintf("Error sending events: %v", err))
-		return
+	if n.Equal(cursor) {
+		return cursor
 	}
-
-	logInfo(fmt.Sprintf("Sent %d Windows events to server", len(events)))
+	nStr := n.UTC().Format(time.RFC3339Nano)
+	if err := saveConfigPreservingDiskEdits(a.cfg, func(fresh *Config) { fresh.LastEventsCollectedAt = nStr }); err != nil {
+		logWarn(fmt.Sprintf("winEvents: falha ao salvar cursor (%v) — próximo restart pode reenviar eventos", err))
+	}
+	return n
 }
 
 // heartbeatJitterPct espalha heartbeat/polling de agentes que reiniciam

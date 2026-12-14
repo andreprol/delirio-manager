@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sync"
 	"time"
 )
 
@@ -18,6 +19,11 @@ type Config struct {
 	IntervalSecs    int    `json:"intervalSecs"`
 	PollSecs        int    `json:"pollSecs"`
 	LastHeartbeatAt string `json:"lastHeartbeatAt"` // RFC3339, empty = first run
+
+	// LastEventsCollectedAt é o cursor da coleta do Windows Event Log
+	// (RFC3339Nano, TimeCreated do último evento enviado). Só winEventsLoop
+	// escreve. Vazio = nunca coletou (busca as últimas 24h).
+	LastEventsCollectedAt string `json:"lastEventsCollectedAt,omitempty"`
 
 	// FeatureLiveAccess liga/desliga Acesso Remoto (Normal/Shadow) NESTE
 	// agente — lido do config.json em vez de env var do processo (era
@@ -193,6 +199,22 @@ func loadConfig() (*Config, error) {
 // saveConfig grava atomicamente (write tmp → rename) para evitar
 // config.json truncado/corrompido em caso de crash durante a escrita.
 func saveConfig(cfg *Config) error {
+	configWriteMu.Lock()
+	defer configWriteMu.Unlock()
+	return saveConfigUnlocked(cfg)
+}
+
+// configWriteMu serializa as gravações de config.json DENTRO do processo
+// do serviço. Desde 14/12/2026 há dois escritores periódicos (heartbeat
+// ~30s e winEventsLoop 1h): sem a trava, um podia reler o disco antes da
+// gravação do outro e regravar o valor velho por cima (cursor de eventos
+// voltando = eventos duplicados), ou os dois escreverem o mesmo .tmp ao
+// mesmo tempo (arquivo misturado/corrompido → loadConfig cai em
+// defaultConfig com MachineID novo). Não cobre outro PROCESSO (companion,
+// PowerShell externo) — isso continua como antes.
+var configWriteMu sync.Mutex
+
+func saveConfigUnlocked(cfg *Config) error {
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
@@ -217,7 +239,7 @@ type configStore interface {
 type fileConfigStore struct{}
 
 func (fileConfigStore) LoadReadOnly() (*Config, error) { return loadConfigReadOnly() }
-func (fileConfigStore) Save(cfg *Config) error         { return saveConfig(cfg) }
+func (fileConfigStore) Save(cfg *Config) error         { return saveConfigUnlocked(cfg) } // chamador segura configWriteMu
 
 // configStoreImpl é var (não const) pra ser substituível em teste — mesmo
 // padrão de captureScreenJPEGFn/startLiveSessionFn já usado neste pacote.
@@ -268,6 +290,8 @@ func loadFreshConfigWithRetry() (*Config, error) {
 // (fallback) — igual o comportamento de antes desta função existir, só que
 // agora avisado via logWarn em vez de silencioso.
 func saveConfigPreservingDiskEdits(fallback *Config, apply func(fresh *Config)) error {
+	configWriteMu.Lock()
+	defer configWriteMu.Unlock()
 	cfg, err := loadFreshConfigWithRetry()
 	if err != nil {
 		logWarn(fmt.Sprintf("saveConfigPreservingDiskEdits: releitura do disco falhou (%v) — usando snapshot em memória, pode sobrescrever edição externa concorrente", err))
