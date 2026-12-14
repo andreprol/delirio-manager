@@ -91,7 +91,7 @@ describe('pushStore -- lista de maquinas (roster)', () => {
     { id: null, hostname: 'SEM-ID', location: 'Assembleia' },
   ];
 
-  it('envia so as maquinas da loja (location exata) com id e hostname', async () => {
+  it('envia so as maquinas da loja (location normalizada) com id e hostname', async () => {
     db.getAllMachines.mockResolvedValue(machines);
     global.fetch
       .mockResolvedValueOnce(jsonResponse(200, { count: 2, changed: false }))
@@ -105,6 +105,7 @@ describe('pushStore -- lista de maquinas (roster)', () => {
     expect(JSON.parse(opts.body)).toEqual({ machines: [
       { externalId: 'u1', hostname: 'BOH-ASS' },
       { externalId: 'u2', hostname: 'CAIXA-ASS' },
+      { externalId: 'u5', hostname: 'x' }, // caixa nao importa mais
     ] });
     expect(r.roster).toEqual({ ok: true, matched: 2, moved: 0, unknown: 0 });
   });
@@ -115,6 +116,40 @@ describe('pushStore -- lista de maquinas (roster)', () => {
     expect(JSON.parse(global.fetch.mock.calls[1][1].body)).toEqual({ machines: [] });
   });
 
+});
+
+describe('pushStore -- roster, nomes de loja normalizados', () => {
+  const machines = [
+    { id: 'a1', hostname: 'ASS-1', location: 'Assembléia' },
+    { id: 'c1', hostname: 'CIT-1', location: 'Cittá' },
+    { id: 'g1', hostname: 'GAV-1', location: ' gávea ' },
+    { id: 'm1', hostname: 'MANUT', location: 'Manutenção' },
+    { id: 'n1', hostname: 'NIT-1', location: 'Niterói Plaza' },
+  ];
+  const sentTo = async (key) => {
+    db.getAllMachines.mockResolvedValue(machines);
+    global.fetch.mockClear();
+    await sync.pushStore(key);
+    return JSON.parse(global.fetch.mock.calls[1][1].body).machines.map((m) => m.externalId);
+  };
+
+  it('Assembléia -> assembleia, Cittá -> citta, " gávea " -> gavea', async () => {
+    expect(await sentTo('assembleia')).toEqual(['a1']);
+    expect(await sentTo('citta')).toEqual(['c1']);
+    expect(await sentTo('gavea')).toEqual(['g1']);
+  });
+
+  it('Manutencao nao casa com loja nenhuma; outra loja nao recebe maquina alheia', async () => {
+    const all = [];
+    for (const store of ['assembleia', 'citta', 'gavea', 'tijuca', 'barra_shopping']) all.push(...await sentTo(store));
+    expect(all).not.toContain('m1');
+    expect(await sentTo('tijuca')).toEqual([]);
+  });
+
+  it('normalizeStoreName: sem acento, minusculo, trim', () => {
+    expect(sync.normalizeStoreName('  Città ')).toBe('citta');
+    expect(sync.normalizeStoreName(null)).toBe('');
+  });
 });
 
 describe('pushStore -- roster, falhas', () => {

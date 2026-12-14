@@ -50,13 +50,19 @@ async function describeFailure(res) {
 
 // Envia ao central quais maquinas estao na loja (location == nome da loja), para
 // o central atribuir cada maquina ao site certo. Nunca lanca.
+// machines.location vem digitado a mao ("Assembléia", "Cittá"): compara sem
+// acento, sem diferenca de caixa e sem espacos nas pontas.
+function normalizeStoreName(value) {
+  return String(value ?? '').trim().normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+}
+
 async function pushRoster(storeKey, config) {
   try {
     const store = PFSENSE_STORES.find((s) => s.key === storeKey);
     if (!store) return { ok: false, error: 'loja desconhecida' };
     const all = await db.getAllMachines();
     const machines = all
-      .filter((m) => m && m.id && m.hostname && String(m.location).trim() === store.name)
+      .filter((m) => m && m.id && m.hostname && normalizeStoreName(m.location) === normalizeStoreName(store.name))
       .map((m) => ({ externalId: m.id, hostname: m.hostname }));
     const res = await fetch(`${config.url}/api/sites/${encodeURIComponent(storeKey)}/machines`, {
       method: 'PUT',
@@ -194,4 +200,4 @@ function stop() {
   state.timer = null;
 }
 
-module.exports = { start, stop, notifyStoresChanged, resyncAll, pushStore };
+module.exports = { start, stop, notifyStoresChanged, resyncAll, pushStore, normalizeStoreName };
