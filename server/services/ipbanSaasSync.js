@@ -118,7 +118,7 @@ function logRejected(r) {
   }
   // Maquina recusada no roster nunca e movida pro site da loja no central.
   if (r.roster && r.roster.ok && r.roster.rejected > 0) {
-    logger.warn(`[IPBAN-SAAS] loja ${r.store}: central recusou ${r.roster.rejected} maquina(s) da lista de maquinas (id/hostname invalido) -- essas nao sao movidas pra loja`);
+    logger.warn(`[IPBAN-SAAS] loja ${r.store}: central recusou ${r.roster.rejected} maquina(s) da lista de maquinas (id/hostname invalido ou repetido) -- essas nao sao movidas pra loja`);
   }
 }
 
