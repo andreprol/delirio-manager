@@ -82,6 +82,90 @@ describe('addIp', () => {
   });
 });
 
+// Script PHP que o bloqueio em lote manda ao pfSense (2a chamada; a 1a le o IP WAN).
+async function phpDoLote() {
+  portal.execPhp
+    .mockResolvedValueOnce('187.102.149.158') // WAN ip
+    .mockResolvedValueOnce('OK');
+  await blocklist.addIpsToStore('ec.delirio.com.br:50100', ['1.1.1.1']);
+  return portal.execPhp.mock.calls[1][1];
+}
+
+describe('regra de bloqueio enviada ao pfSense (incidente 15/12/2026: floating sem direction travava o pf)', () => {
+  it('declara direction "in" e desliga reply-to (sem isso o pf recusa o ruleset inteiro)', async () => {
+    const php = await phpDoLote();
+    expect(php).toContain("'direction' => 'in'");
+    expect(php).toContain("'disablereplyto' => 'yes'");
+  });
+
+  it('mantem floating + quick, no topo, preservando o tracker antigo', async () => {
+    const php = await phpDoLote();
+    expect(php).toContain("'floating' => 'yes'");
+    expect(php).toContain("'quick' => 'yes'");
+    expect(php).toContain("'type' => 'block'");
+    expect(php).toContain('array_unshift($config[\'filter\'][\'rule\'], $myRule)');
+    expect(php).toContain('$oldTracker');
+  });
+
+  it('desbloqueio nao recria a regra, mas conserta a antiga no lugar (direction/reply-to)', async () => {
+    portal.execPhp.mockResolvedValueOnce(JSON.stringify(['1.1.1.1']));
+    await blocklist.removeIpsFromStore('ec.delirio.com.br:50100', ['1.1.1.1']);
+    const php = portal.execPhp.mock.calls[0][1];
+    expect(php).not.toContain('$myRule');
+    expect(php).not.toContain('array_unshift');
+    expect(php).toContain("$dmR['direction'] = 'in'");
+    expect(php).toContain('$dmRuleFixed');
+  });
+});
+
+describe('reload do pf sincrono e conferido (incidente 15/12/2026: filter_configure() devolvia OK com o pf recusando)', () => {
+  it('recarrega de forma sincrona e valida o ruleset com pfctl -nf (nunca filter_configure() em background)', async () => {
+    const php = await phpDoLote();
+    expect(php).toContain('filter_configure_sync()');
+    expect(php).not.toMatch(/filter_configure\(\)/);
+    expect(php).toContain('pfctl -nf');
+  });
+
+});
+
+describe('falha do pf vira erro, nunca sucesso falso (incidente 15/12/2026)', () => {
+  it('bloqueio: pfSense recusando as regras vira falha por IP, nao OK', async () => {
+    portal.execPhp
+      .mockResolvedValueOnce('187.102.149.158')
+      .mockResolvedValueOnce('###DM_RESULT###FAIL:pfSense recusou as regras: rules.debug:219: direction must be explicit');
+    const res = await blocklist.addIpsToStore('ec.delirio.com.br:50100', ['1.1.1.1']);
+    expect(res[0].ok).toBe(false);
+    expect(res[0].error).toMatch(/direction must be explicit/);
+  });
+
+  it('confere que a regra nova esta CARREGADA (pfctl -sr, <block_range> sem reply-to), nao so que o arquivo e valido', async () => {
+    const php = await phpDoLote();
+    expect(php).toContain('pfctl -sr');
+    expect(php).toContain("strpos($dmL, '<block_range>')");
+    expect(php).toContain("strpos($dmL, 'reply-to') === false");
+  });
+
+  it('desbloqueio confere o pf SEMPRE, fora do if de mudanca (2a tentativa apos FAIL nao vira sucesso falso)', async () => {
+    portal.execPhp.mockResolvedValueOnce('###DM_RESULT###[]');
+    await blocklist.removeIpsFromStore('ec.delirio.com.br:50100', ['1.1.1.1']);
+    const php = portal.execPhp.mock.calls[0][1];
+    expect(php).toMatch(/filter_configure_sync\(\);\s*\}[\s\S]*pfctl -nf/);
+  });
+
+  it('removeIp (wrapper) lanca erro quando o pf recusa, nao devolve ok', async () => {
+    portal.execPhp.mockResolvedValueOnce('###DM_RESULT###FAIL:regra de bloqueio nao esta carregada no pf (pfctl -sr)');
+    await expect(blocklist.removeIp('ec.delirio.com.br:50100', '1.1.1.1')).rejects.toThrow(/nao esta carregada/);
+  });
+
+  it('desbloqueio: pfSense recusando as regras vira falha por IP, nao "removido"', async () => {
+    portal.execPhp.mockResolvedValueOnce('###DM_RESULT###FAIL:pfSense recusou as regras: x');
+    const res = await blocklist.removeIpsFromStore('ec.delirio.com.br:50100', ['1.1.1.1', 'nao-ip']);
+    expect(res[0]).toMatchObject({ ip: '1.1.1.1', ok: false });
+    expect(res[0].error).toMatch(/recusou as regras/);
+    expect(res[1]).toMatchObject({ ip: 'nao-ip', ok: false, statusCode: 400 });
+  });
+});
+
 describe('addIpsToStore — 1 sessão por loja pra N IPs', () => {
   it('abre UMA sessão e faz UMA chamada EXECPHP só pro lote inteiro (não 1 write+reload por IP)', async () => {
     portal.execPhp

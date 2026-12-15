@@ -113,6 +113,10 @@ if (!$found) {
 // ARQUITETURAL do pfSense: nenhuma regra em $config['filter']['rule'],
 // floating+quick ou não, consegue ser avaliada antes de uma regra pass
 // NAT-associada. Mexer só nesse array nunca resolve o caso RDP.
+// ⚠️ RESSALVA 15/12/2026: esse teste de 04/12 foi feito com o pf JA recusando
+// o ruleset (regra floating sem direction, ver PHP_ENSURE_RULE) -- a regra de
+// bloqueio nunca chegou a carregar, entao a conclusao acima pode estar errada.
+// Retestar o caso RDP depois que as lojas voltarem a carregar regras.
 // Mantido mesmo assim porque é estritamente melhor que o append-no-fim
 // original pra QUALQUER tráfego que não bata numa porta com NAT port-forward
 // configurado -- só não cobre o vetor específico do incidente. Resolver o
@@ -148,14 +152,76 @@ $config['filter']['rule'] = array_values(array_filter($config['filter']['rule'],
   return !(isset($r['type']) && $r['type'] === 'block'
       && isset($r['source']['address']) && $r['source']['address'] === '${ALIAS_NAME}');
 }));
+// 'direction' + 'disablereplyto' (incidente 15/12/2026): floating sem direction
+// vira "any" e, numa interface WAN com gateway, o pfSense gera
+// "block quick on {wan} reply-to (...)" -- o pf recusa ("direction must be
+// explicit with rules that specify routing") e NAO carrega o ruleset inteiro;
+// fica preso no ultimo que carregou. Aconteceu nas 10 lojas de 04/12 a 15/12:
+// nenhuma mudanca de regra/NAT (nem este bloqueio) entrou em vigor nesse periodo.
+// 'in' = trafego que chega pela WAN (o que a regra quer barrar); reply-to nao
+// serve pra nada em regra block.
 $myRule = array(
-  'type' => 'block', 'interface' => 'wan', 'floating' => 'yes', 'quick' => 'yes', 'ipprotocol' => 'inet',
+  'type' => 'block', 'interface' => 'wan', 'floating' => 'yes', 'quick' => 'yes',
+  'direction' => 'in', 'disablereplyto' => 'yes', 'ipprotocol' => 'inet',
   'source' => array('address' => '${ALIAS_NAME}'),
   'destination' => array('network' => 'lan'),
   'descr' => 'Delirio Manager - bloqueio de IPs (forca bruta) - NAO EDITAR VIA GUI, gerenciado pelo Delirio Manager',
   'tracker' => $oldTracker !== null ? $oldTracker : (string) time(),
 );
 array_unshift($config['filter']['rule'], $myRule);`;
+
+// Conserta NO LUGAR uma regra block_range antiga (sem direction/reply-to
+// desligado) sem recriar nem mudar de posicao -- usado no desbloqueio, que
+// tambem roda filter_configure e, com a regra quebrada no config.xml, nunca
+// conseguiria recarregar o pf (achado do code-reviewer, 15/12/2026).
+const PHP_FIX_EXISTING_RULE = `
+$dmRuleFixed = false;
+$dmHasRule = false;
+if (is_array($config['filter']['rule'])) {
+  foreach ($config['filter']['rule'] as &$dmR) {
+    if (isset($dmR['type']) && $dmR['type'] === 'block'
+        && isset($dmR['source']['address']) && $dmR['source']['address'] === '${ALIAS_NAME}') {
+      $dmHasRule = true;
+      if (($dmR['direction'] ?? '') !== 'in' || !isset($dmR['disablereplyto'])) {
+        $dmR['direction'] = 'in';
+        $dmR['disablereplyto'] = 'yes';
+        $dmRuleFixed = true;
+      }
+    }
+  }
+  unset($dmR);
+}`;
+
+// filter_configure() so agenda o reload em background: se o pfctl recusar,
+// o EXECPHP devolvia 'OK' do mesmo jeito -- foi isso que escondeu o incidente
+// de 04/12 a 15/12/2026. Por isso o reload e SINCRONO e sempre conferido.
+const PHP_RELOAD = `
+filter_configure_sync();`;
+
+// Confere (sem carregar nada) duas coisas e deixa $dmReloadFail = null (ok)
+// ou a mensagem de erro:
+// 1) 'pfctl -nf rules.debug': o arquivo gerado e aceito -- da a mensagem real
+//    do pf quando nao e.
+// 2) se a regra existe no config, ela esta CARREGADA no kernel: linha com
+//    <block_range> e SEM reply-to. O -n nao pega falha de carga (ex.: limite
+//    de table-entries) nem reload que saiu cedo; e o ruleset antigo (pre
+//    15/12/2026) tinha a regra com reply-to, entao so <block_range> nao basta.
+// Precisa de $dmHasRule definido antes.
+const PHP_VERIFY_LOADED = `
+global $g;
+$dmRulesFile = (isset($g['tmp_path']) ? $g['tmp_path'] : '/tmp') . '/rules.debug';
+$dmOut = array(); $dmRc = 0;
+exec('/sbin/pfctl -nf ' . escapeshellarg($dmRulesFile) . ' 2>&1', $dmOut, $dmRc);
+$dmReloadFail = ($dmRc === 0) ? null : ('pfSense recusou as regras: ' . implode(' | ', array_slice($dmOut, 0, 3)));
+if ($dmReloadFail === null && $dmHasRule) {
+  $dmSr = array();
+  exec('/sbin/pfctl -sr 2>/dev/null', $dmSr);
+  $dmLoaded = false;
+  foreach ($dmSr as $dmL) {
+    if (strpos($dmL, '<${ALIAS_NAME}>') !== false && strpos($dmL, 'reply-to') === false) { $dmLoaded = true; break; }
+  }
+  if (!$dmLoaded) $dmReloadFail = 'regra de bloqueio nao esta carregada no pf (pfctl -sr)';
+}`;
 
 // Aplica um LOTE de IPs numa chamada EXECPHP só -- um único write_config()+
 // filter_configure() pro lote inteiro, em vez de um por IP. Incidente real
@@ -173,8 +239,10 @@ $ips = ${ipsLit};
 ${PHP_UPSERT_ALIAS}
 ${PHP_ENSURE_RULE}
 write_config('Delirio Manager: bloqueio de IP via dashboard (lote)');
-filter_configure();
-echo '${RESULT_MARKER}OK';
+${PHP_RELOAD}
+$dmHasRule = true;
+${PHP_VERIFY_LOADED}
+echo '${RESULT_MARKER}' . ($dmReloadFail === null ? 'OK' : 'FAIL:' . $dmReloadFail);
 `;
 }
 
@@ -199,11 +267,19 @@ if (is_array($config['aliases']['alias'])) {
   }
   unset($a);
 }
-if (count($removedIps) > 0) {
+${PHP_FIX_EXISTING_RULE}
+if (count($removedIps) > 0 || $dmRuleFixed) {
   write_config('Delirio Manager: desbloqueio de IP via dashboard (lote)');
-  filter_configure();
+  ${PHP_RELOAD}
 }
-echo '${RESULT_MARKER}' . json_encode($removedIps);
+// Sempre confere, mesmo sem mudanca: numa 2a tentativa depois de um FAIL o
+// alias ja esta gravado ($removedIps vazio) e pular a conferencia devolveria
+// sucesso falso -- e o dashboard apagaria o registro com o pf ainda preso no
+// ruleset antigo (achado do code-reviewer, 2a rodada).
+// Se o timeout HTTP (30s) estourar, o PHP segue rodando no pfSense: o config
+// pode ficar aplicado com o painel mostrando falha. Repetir e seguro.
+${PHP_VERIFY_LOADED}
+echo '${RESULT_MARKER}' . ($dmReloadFail === null ? json_encode($removedIps) : 'FAIL:' . $dmReloadFail);
 `;
 }
 
@@ -334,6 +410,14 @@ async function removeIpsFromStore(domain, ips) {
     }
     if (toRemove.length) {
       const raw = afterMarker(await execPhp(session, phpRemoveIps(toRemove)));
+      if (raw.startsWith('FAIL:')) {
+        // config.xml ja foi gravado, mas o pf nao carregou -- nao confirmar o
+        // desbloqueio (quem chama mantem o registro no banco e mostra o erro).
+        for (const ip of toRemove) {
+          resultByIp.set(ip, { ip, ok: false, error: `Falha ao aplicar desbloqueio em ${domain}: ${raw.slice(5)}` });
+        }
+        return ips.map((ip) => resultByIp.get(ip));
+      }
       let removed;
       try { removed = new Set(JSON.parse(raw)); } catch { removed = new Set(); }
       for (const ip of toRemove) resultByIp.set(ip, { ip, ok: true, removed: removed.has(ip) });
@@ -355,6 +439,7 @@ async function addIp(domain, ip) {
 async function removeIp(domain, ip) {
   if (!isValidIpv4(ip)) { const e = new Error(`IP inválido: ${ip}`); e.statusCode = 400; throw e; }
   const [result] = await removeIpsFromStore(domain, [ip]);
+  if (!result.ok) { const e = new Error(result.error); e.statusCode = result.statusCode || 500; throw e; }
   return { ok: true, removed: result.removed };
 }
 
