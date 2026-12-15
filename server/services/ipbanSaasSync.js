@@ -72,7 +72,10 @@ async function pushRoster(storeKey, config) {
     });
     if (!res.ok) return { ok: false, error: await describeFailure(res) };
     const body = await res.json();
-    return { ok: true, matched: body.matched, moved: body.moved, unknown: body.unknown };
+    // Central devolve `rejected` como contagem (itens sem externalId/hostname
+    // valido); aceita lista tambem, por garantia.
+    const rejected = Array.isArray(body.rejected) ? body.rejected.length : (Number(body.rejected) || 0);
+    return { ok: true, matched: body.matched, moved: body.moved, unknown: body.unknown, rejected };
   } catch (err) {
     return { ok: false, error: err.message };
   }
@@ -112,6 +115,10 @@ async function pushStore(storeKey, config = getConfig()) {
 function logRejected(r) {
   if (r.ok && r.rejectedCount > 0) {
     logger.warn(`[IPBAN-SAAS] loja ${r.store}: central descartou ${r.rejectedCount} item(ns) que nao sao IP publico unico (ex.: ${r.rejected.slice(0, 5).join(', ')})`);
+  }
+  // Maquina recusada no roster nunca e movida pro site da loja no central.
+  if (r.roster && r.roster.ok && r.roster.rejected > 0) {
+    logger.warn(`[IPBAN-SAAS] loja ${r.store}: central recusou ${r.roster.rejected} maquina(s) da lista de maquinas (id/hostname invalido) -- essas nao sao movidas pra loja`);
   }
 }
 

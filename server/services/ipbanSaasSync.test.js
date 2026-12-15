@@ -40,7 +40,7 @@ describe('pushStore', () => {
     const r = await sync.pushStore('escritorio_central');
 
     expect(r).toEqual({ store: 'escritorio_central', ok: true, count: 2, changed: true, rejectedCount: 0, rejected: [],
-      roster: { ok: true, matched: 3, moved: 1, unknown: 2 } });
+      roster: { ok: true, matched: 3, moved: 1, unknown: 2, rejected: 0 } });
     const [url, opts] = global.fetch.mock.calls[0];
     expect(url).toBe('https://central.test/api/sites/escritorio_central/blocklist');
     expect(opts.method).toBe('PUT');
@@ -107,7 +107,7 @@ describe('pushStore -- lista de maquinas (roster)', () => {
       { externalId: 'u2', hostname: 'CAIXA-ASS' },
       { externalId: 'u5', hostname: 'x' }, // caixa nao importa mais
     ] });
-    expect(r.roster).toEqual({ ok: true, matched: 2, moved: 0, unknown: 0 });
+    expect(r.roster).toEqual({ ok: true, matched: 2, moved: 0, unknown: 0, rejected: 0 });
   });
 
   it('loja sem maquinas manda lista vazia', async () => {
@@ -160,7 +160,7 @@ describe('pushStore -- roster, falhas', () => {
     const r = await sync.pushStore('assembleia');
     expect(r.ok).toBe(false);
     expect(r.error).toContain('HTTP 500');
-    expect(r.roster).toEqual({ ok: true, matched: 5, moved: 0, unknown: 1 });
+    expect(r.roster).toEqual({ ok: true, matched: 5, moved: 0, unknown: 1, rejected: 0 });
     expect(global.fetch).toHaveBeenCalledTimes(2);
   });
 
@@ -263,10 +263,39 @@ describe('notifyStoresChanged -- log', () => {
     await expect(p).resolves.toMatchObject({ ok: true });
   });
 
+  it('maquinas recusadas no roster viram aviso com a loja e a contagem', async () => {
+    global.fetch.mockImplementation(async (url) => (String(url).endsWith('/machines')
+      ? jsonResponse(200, { site: 'tijuca', matched: 1, moved: 0, unknown: 0, rejected: 2 })
+      : jsonResponse(200, { count: 1, changed: false })));
+    const [r] = await Promise.all(sync.notifyStoresChanged(['tijuca']));
+    expect(r.roster.rejected).toBe(2);
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringMatching(/loja tijuca: central recusou 2 maquina/));
+  });
+
+  it('roster sem recusa nao gera aviso', async () => {
+    global.fetch.mockImplementation(async (url) => (String(url).endsWith('/machines')
+      ? jsonResponse(200, { site: 'tijuca', matched: 1, moved: 0, unknown: 0, rejected: 0 })
+      : jsonResponse(200, { count: 1, changed: false })));
+    await Promise.all(sync.notifyStoresChanged(['tijuca']));
+    expect(logger.warn).not.toHaveBeenCalled();
+  });
+
   it('falha do central vira aviso no log', async () => {
     global.fetch.mockRejectedValue(new Error('ECONNREFUSED'));
     await Promise.all(sync.notifyStoresChanged(['tijuca']));
     expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('ECONNREFUSED'));
+  });
+});
+
+describe('resyncAll -- roster recusado', () => {
+  it('reenvio avisa maquinas recusadas no roster por loja', async () => {
+    global.fetch.mockImplementation(async (url) => (String(url).endsWith('/rio_sul/machines')
+      ? jsonResponse(200, { matched: 0, moved: 0, unknown: 0, rejected: 3 })
+      : jsonResponse(200, { count: 2, changed: false, matched: 0, moved: 0, unknown: 0, rejected: 0 })));
+    await sync.resyncAll();
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringMatching(/loja rio_sul: central recusou 3 maquina/));
   });
 });
 
