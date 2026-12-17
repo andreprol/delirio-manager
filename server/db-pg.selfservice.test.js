@@ -3,14 +3,11 @@
 /**
  * Testes de self_service_links (link pessoal da pagina "PC do Escritorio").
  *
- * Duas partes:
- *  1. Unit com `pg` mockado -- roda sempre (sem DATABASE_URL), confere SQL e
- *     contrato de retorno das funcoes de db-pg.js.
- *  2. Integracao contra Postgres real (describeDb) -- pula sem DATABASE_URL,
- *     mesmo padrao de db-pg.machines.test.js.
+ * Unit com `pg` mockado -- roda sempre (sem DATABASE_URL), confere SQL e
+ * contrato de retorno das funcoes de db-pg.js. A integracao contra Postgres
+ * real fica em db-pg.selfservice.realdb.test.js (jest.mock('pg') e hoisted
+ * para o arquivo inteiro, entao nao pode conviver com o banco real).
  */
-
-const crypto = require('crypto');
 
 function setupMockedDb(ctx) {
   beforeEach(() => {
@@ -82,61 +79,5 @@ describe('db-pg self_service_links (pg mockado): leitura', () => {
 
   it('self_service_links NAO esta em MACHINE_CHILD_TABLES_NO_FK (lista de "apagar no dedup")', () => {
     expect(ctx.db.MACHINE_CHILD_TABLES_NO_FK).not.toContain('self_service_links');
-  });
-});
-
-const hash = () => crypto.randomBytes(32).toString('hex');
-
-const hasDb = !!process.env.DATABASE_URL;
-const describeDb = hasDb ? describe : describe.skip;
-
-if (!hasDb) {
-  console.warn('[db-pg.selfservice.test] DATABASE_URL não setada -- parte de integracao pulada');
-}
-
-describeDb('db-pg self_service_links (Postgres real)', () => {
-  let db;
-  const createdIds = [];
-
-  beforeAll(() => { db = require('./db-pg'); });
-  afterEach(async () => {
-    while (createdIds.length) {
-      await db.getPool().query('DELETE FROM self_service_links WHERE id=$1', [createdIds.pop()]);
-    }
-  });
-
-  afterAll(async () => { await db.closePool(); });
-  async function mk(label, tokenHash = hash()) {
-    const { id } = await db.createSelfServiceLink({ label, machineId: 'm-test', tokenHash });
-    createdIds.push(id);
-    return { id, tokenHash };
-  }
-
-  it('criar -> buscar por hash devolve o link', async () => {
-    const { id, tokenHash } = await mk('Kione');
-    const row = await db.getActiveSelfServiceLinkByHash(tokenHash);
-    expect(row).toMatchObject({ id, label: 'Kione', machine_id: 'm-test', revoked_at: null });
-  });
-
-  it('revogar -> busca por hash devolve null', async () => {
-    const { id, tokenHash } = await mk('X');
-    expect(await db.revokeSelfServiceLink(id)).toBe(true);
-    expect(await db.getActiveSelfServiceLinkByHash(tokenHash)).toBeNull();
-    expect(await db.revokeSelfServiceLink(id)).toBe(false);
-  });
-
-  it('listar nao traz token_hash e touch preenche last_used_at', async () => {
-    const { id } = await mk('L');
-    await db.touchSelfServiceLink(id);
-    const rows = await db.listSelfServiceLinks();
-    const mine = rows.find(r => r.id === id);
-    expect(mine).toMatchObject({ id: expect.any(Number) });
-    expect(mine).not.toHaveProperty('token_hash');
-    expect(mine.last_used_at).not.toBeNull();
-  });
-
-  it('token_hash e UNIQUE', async () => {
-    const { tokenHash } = await mk('A');
-    await expect(db.createSelfServiceLink({ label: 'B', machineId: 'm-test', tokenHash })).rejects.toThrow();
   });
 });
