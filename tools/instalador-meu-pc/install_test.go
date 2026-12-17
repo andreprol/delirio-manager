@@ -45,16 +45,19 @@ func TestShortcutContent(t *testing.T) {
 }
 
 type fakeRunner struct {
-	calls      []string
-	failOn     string // prefixo da chamada que falha
-	running    bool
-	svcPolls   int
-	downloaded map[string]string
+	calls     []string
+	failOn    string         // prefixo da chamada que falha
+	stopSeq   []ServiceState // estados devolvidos antes do -install (vazio = Stopped)
+	startSeq  []ServiceState // estados devolvidos depois do -install (vazio = Running)
+	installed bool
 }
 
 func (f *fakeRunner) Run(name string, args ...string) error {
 	c := "run:" + name + " " + strings.Join(args, " ")
 	f.calls = append(f.calls, c)
+	if strings.HasSuffix(c, " -install") {
+		f.installed = true
+	}
 	if f.failOn != "" && strings.HasPrefix(c, f.failOn) {
 		return errors.New("falhou")
 	}
@@ -70,14 +73,18 @@ func (f *fakeRunner) Download(url, dest string) error {
 	return os.WriteFile(dest, []byte("exe"), 0o644)
 }
 
-func (f *fakeRunner) ServiceRunning(name string) (bool, error) {
+func (f *fakeRunner) ServiceState(name string) (ServiceState, error) {
 	f.calls = append(f.calls, "svc:"+name)
-	f.svcPolls++
-	// primeira consulta (espera parar) devolve parado; a final devolve f.running
-	if f.svcPolls == 1 {
-		return false, nil
+	seq, def := &f.stopSeq, StateStopped
+	if f.installed {
+		seq, def = &f.startSeq, StateRunning
 	}
-	return f.running, nil
+	if len(*seq) == 0 {
+		return def, nil
+	}
+	st := (*seq)[0]
+	*seq = (*seq)[1:]
+	return st, nil
 }
 
 func testCfg(t *testing.T) Config {
@@ -94,21 +101,25 @@ func testCfg(t *testing.T) Config {
 
 func TestRunInstallOrder(t *testing.T) {
 	cfg := testCfg(t)
-	os.MkdirAll(cfg.DesktopDir, 0o755)
-	f := &fakeRunner{running: true}
+	f := &fakeRunner{
+		stopSeq:  []ServiceState{StateRunning, StateStopPending, StateStopped},
+		startSeq: []ServiceState{StateOther, StateRunning},
+	}
 	if err := runInstall(f, cfg); err != nil {
 		t.Fatal(err)
 	}
 	exe := filepath.Join(cfg.InstallDir, "delirio-agent.exe")
 	want := []string{
 		"download:" + srv + "/health",
-		"run:sc stop DelirioAgent",
-		"svc:DelirioAgent",
-		"run:taskkill /F /IM delirio-agent.exe",
 		"download:" + srv + "/downloads/delirio-agent.exe",
+		"run:sc stop DelirioAgent",
+		"svc:DelirioAgent", // Running
+		"svc:DelirioAgent", // StopPending: ainda espera
+		"svc:DelirioAgent", // Stopped
 		"run:" + exe + " -server " + srv,
 		"run:" + exe + " -install",
-		"svc:DelirioAgent",
+		"svc:DelirioAgent", // Other
+		"svc:DelirioAgent", // Running
 	}
 	if strings.Join(f.calls, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("ordem errada:\n%s\nwant:\n%s", strings.Join(f.calls, "\n"), strings.Join(want, "\n"))
@@ -120,13 +131,47 @@ func TestRunInstallOrder(t *testing.T) {
 	if err != nil || string(b) != shortcutContent(link) {
 		t.Fatalf("atalho errado: %q %v", b, err)
 	}
+	entries, _ := os.ReadDir(cfg.TempDir)
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "meu-pc-") {
+			t.Fatalf("pasta temporaria nao removida: %s", e.Name())
+		}
+	}
+}
+
+func TestStopWaitTimeoutKillsProcess(t *testing.T) {
+	cfg := testCfg(t)
+	stuck := make([]ServiceState, 100)
+	for i := range stuck {
+		stuck[i] = StateStopPending
+	}
+	f := &fakeRunner{stopSeq: stuck}
+	if err := runInstall(f, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(f.calls, "\n"), "run:taskkill /F /IM delirio-agent.exe") {
+		t.Fatal("deveria matar o processo depois do prazo")
+	}
+}
+
+func TestRunInstallNoTaskkillWhenStopsInTime(t *testing.T) {
+	cfg := testCfg(t)
+	f := &fakeRunner{stopSeq: []ServiceState{StateStopPending, StateStopPending, StateNotInstalled}}
+	if err := runInstall(f, cfg); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range f.calls {
+		if strings.Contains(c, "taskkill") {
+			t.Fatalf("nao devia matar: %v", f.calls)
+		}
+	}
 }
 
 func TestRunInstallTwice(t *testing.T) {
 	cfg := testCfg(t)
 	os.MkdirAll(cfg.DesktopDir, 0o755)
 	for i := 0; i < 2; i++ {
-		f := &fakeRunner{running: true}
+		f := &fakeRunner{}
 		if err := runInstall(f, cfg); err != nil {
 			t.Fatalf("rodada %d: %v", i, err)
 		}
@@ -135,14 +180,14 @@ func TestRunInstallTwice(t *testing.T) {
 
 func TestRunInstallDownloadFails(t *testing.T) {
 	cfg := testCfg(t)
-	f := &fakeRunner{running: true, failOn: "download:" + srv + "/downloads"}
+	f := &fakeRunner{failOn: "download:" + srv + "/downloads"}
 	err := runInstall(f, cfg)
 	if err == nil || !strings.Contains(err.Error(), "baixar o agente") {
 		t.Fatalf("erro esperado citando o passo, got %v", err)
 	}
 	for _, c := range f.calls {
-		if strings.Contains(c, "-install") {
-			t.Fatalf("nao devia instalar: %v", f.calls)
+		if strings.Contains(c, "-install") || strings.Contains(c, "sc stop") || strings.HasPrefix(c, "svc:") {
+			t.Fatalf("nao devia parar nem instalar: %v", f.calls)
 		}
 	}
 }
@@ -162,7 +207,11 @@ func TestRunInstallHealthFails(t *testing.T) {
 func TestRunInstallServiceNotRunning(t *testing.T) {
 	cfg := testCfg(t)
 	os.MkdirAll(cfg.DesktopDir, 0o755)
-	f := &fakeRunner{running: false}
+	stuck := make([]ServiceState, 100)
+	for i := range stuck {
+		stuck[i] = StateStopped
+	}
+	f := &fakeRunner{startSeq: stuck}
 	err := runInstall(f, cfg)
 	if err == nil || !strings.Contains(err.Error(), "serviço") {
 		t.Fatalf("got %v", err)

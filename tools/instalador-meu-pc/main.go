@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -22,6 +23,9 @@ var (
 	serverURL string
 	linkURL   string
 )
+
+// Marcador passado ao relançar elevado; evita loop se o runas não elevar de fato.
+const elevatedMarker = "--elevado"
 
 const title = "PC do Escritório"
 
@@ -60,22 +64,33 @@ func (realRunner) Download(url, dest string) error {
 	return f.Close()
 }
 
-func (realRunner) ServiceRunning(name string) (bool, error) {
+func (realRunner) ServiceState(name string) (ServiceState, error) {
 	m, err := mgr.Connect()
 	if err != nil {
-		return false, err
+		return StateOther, err
 	}
 	defer m.Disconnect()
 	s, err := m.OpenService(name)
 	if err != nil {
-		return false, err
+		if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+			return StateNotInstalled, nil
+		}
+		return StateOther, err
 	}
 	defer s.Close()
 	st, err := s.Query()
 	if err != nil {
-		return false, err
+		return StateOther, err
 	}
-	return st.State == svc.Running, nil
+	switch st.State {
+	case svc.Running:
+		return StateRunning, nil
+	case svc.Stopped:
+		return StateStopped, nil
+	case svc.StopPending:
+		return StateStopPending, nil
+	}
+	return StateOther, nil
 }
 
 func elevated() bool { return windows.GetCurrentProcessToken().IsElevated() }
@@ -87,7 +102,8 @@ func relaunchAsAdmin() error {
 	}
 	verb, _ := windows.UTF16PtrFromString("runas")
 	file, _ := windows.UTF16PtrFromString(exe)
-	return windows.ShellExecute(0, verb, file, nil, nil, windows.SW_NORMAL)
+	args, _ := windows.UTF16PtrFromString(elevatedMarker)
+	return windows.ShellExecute(0, verb, file, args, nil, windows.SW_NORMAL)
 }
 
 func main() {
@@ -96,6 +112,10 @@ func main() {
 		os.Exit(1)
 	}
 	if !elevated() {
+		if len(os.Args) > 1 && os.Args[1] == elevatedMarker {
+			box("Não consegui pedir permissão de administrador. Chame o André.", windows.MB_OK|windows.MB_ICONERROR)
+			os.Exit(1)
+		}
 		if err := relaunchAsAdmin(); err != nil {
 			box("Não consegui pedir permissão para instalar. Chame o André.", windows.MB_OK|windows.MB_ICONERROR)
 			os.Exit(1)

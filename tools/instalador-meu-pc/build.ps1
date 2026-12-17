@@ -15,6 +15,7 @@ if (-not $LinkUrl.StartsWith($prefix) -or $LinkUrl.Length -le $prefix.Length) {
 
 Push-Location $PSScriptRoot
 try {
+    $oldGoos = $env:GOOS; $oldGoarch = $env:GOARCH
     New-Item -ItemType Directory -Force dist | Out-Null
     $env:GOOS = "windows"; $env:GOARCH = "amd64"
     $ld = "-H windowsgui -s -w -X main.serverURL=$ServerUrl -X main.linkURL=$LinkUrl"
@@ -22,4 +23,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "go build falhou" }
     Write-Host "OK: $PSScriptRoot\dist\Instalar-PC-Kione.exe"
 }
-finally { Pop-Location }
+finally {
+    $env:GOOS = $oldGoos; $env:GOARCH = $oldGoarch
+    Pop-Location
+}

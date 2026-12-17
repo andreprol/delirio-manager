@@ -29,8 +29,21 @@ type Config struct {
 type Runner interface {
 	Run(name string, args ...string) error
 	Download(url, dest string) error
-	ServiceRunning(name string) (bool, error)
+	ServiceState(name string) (ServiceState, error)
 }
+
+// ServiceState é o estado do serviço visto pelo instalador.
+type ServiceState int
+
+const (
+	StateNotInstalled ServiceState = iota
+	StateStopped
+	StateStopPending
+	StateRunning
+	StateOther // start pendente, pausado etc.
+)
+
+const waitPolls = 30 // 30 x 500ms = 15s
 
 // stepError diz em qual passo a instalação parou (vai na mensagem pra Kione).
 type stepError struct {
@@ -76,18 +89,23 @@ func copyFile(src, dst string) error {
 	return out.Close()
 }
 
-// stopOldAgent para o serviço (se existir) e espera o processo sair,
-// espelhando o passo 2 do /install.ps1 do servidor.
+// stopOldAgent para o serviço (se existir) e espera ele chegar em Stopped (ou não existir)
+// por até 15s. Só mata o processo se estourar o prazo, para não matar no meio do stop
+// (o serviço tem failure-restart e voltaria travando o exe).
 func stopOldAgent(r Runner, cfg Config) {
 	_ = r.Run("sc", "stop", serviceName) // "não existe" é normal em instalação nova
-	for i := 0; i < 30; i++ {
-		running, err := r.ServiceRunning(serviceName)
-		if err != nil || !running {
+	stopped := false
+	for i := 0; i < waitPolls; i++ {
+		st, err := r.ServiceState(serviceName)
+		if err == nil && (st == StateStopped || st == StateNotInstalled) {
+			stopped = true
 			break
 		}
 		cfg.Sleep(500 * time.Millisecond)
 	}
-	_ = r.Run("taskkill", "/F", "/IM", agentExeName) // sobra de processo; falha = nada rodando
+	if !stopped {
+		_ = r.Run("taskkill", "/F", "/IM", agentExeName)
+	}
 	cfg.Sleep(time.Second)
 }
 
@@ -96,19 +114,23 @@ func runInstall(r Runner, cfg Config) error {
 		return &stepError{"conferir a configuração", err}
 	}
 
-	health := filepath.Join(cfg.TempDir, "delirio-health.tmp")
-	defer os.Remove(health)
-	if err := r.Download(cfg.ServerURL+"/health", health); err != nil {
+	work, err := os.MkdirTemp(cfg.TempDir, "meu-pc-")
+	if err != nil {
+		return &stepError{"preparar a instalação", err}
+	}
+	defer os.RemoveAll(work)
+
+	if err := r.Download(cfg.ServerURL+"/health", filepath.Join(work, "health.tmp")); err != nil {
 		return &stepError{"sem acesso à internet ou ao servidor", err}
 	}
 
-	stopOldAgent(r, cfg)
-
-	tmpExe := filepath.Join(cfg.TempDir, "delirio-agent-novo.exe")
-	defer os.Remove(tmpExe)
+	// Baixa antes de parar o agente antigo: download falho não deixa o PC sem agente.
+	tmpExe := filepath.Join(work, agentExeName)
 	if err := r.Download(cfg.ServerURL+"/downloads/"+agentExeName, tmpExe); err != nil {
 		return &stepError{"baixar o agente", err}
 	}
+
+	stopOldAgent(r, cfg)
 
 	if err := os.MkdirAll(cfg.InstallDir, 0o755); err != nil {
 		return &stepError{"criar a pasta do agente", err}
@@ -125,13 +147,16 @@ func runInstall(r Runner, cfg Config) error {
 		return &stepError{"instalar o serviço", err}
 	}
 
-	cfg.Sleep(4 * time.Second)
-	running, err := r.ServiceRunning(serviceName)
-	if err != nil || !running {
-		if err == nil {
-			err = fmt.Errorf("serviço parado")
+	running := false
+	for i := 0; i < waitPolls; i++ {
+		if st, err := r.ServiceState(serviceName); err == nil && st == StateRunning {
+			running = true
+			break
 		}
-		return &stepError{"o serviço não iniciou", err}
+		cfg.Sleep(500 * time.Millisecond)
+	}
+	if !running {
+		return &stepError{"o serviço não iniciou", fmt.Errorf("serviço não ficou em execução")}
 	}
 
 	if err := os.MkdirAll(cfg.DesktopDir, 0o755); err != nil {
