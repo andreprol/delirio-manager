@@ -1,0 +1,103 @@
+'use strict';
+
+jest.mock('../db-pg', () => ({
+  getMachineById: jest.fn(),
+  getAllMachines: jest.fn(),
+  createCommand:  jest.fn(),
+  setWolStatus:   jest.fn(),
+  addEvent:       jest.fn(),
+}));
+jest.mock('./websocket', () => ({ broadcast: jest.fn() }));
+
+const db = require('../db-pg');
+const { sameSubnet24, pickWolRelay, wakeMachine, WolError } = require('./wolRelay');
+
+const mk = (over) => ({
+  id: 'x', status: 'online', location: 'Escritorio', ip_interno: '192.168.17.20',
+  mac: 'AA:BB:CC:DD:EE:FF', display_name: 'X', ...over,
+});
+
+describe('sameSubnet24', () => {
+  it('mesma /24 => true', () => {
+    expect(sameSubnet24('192.168.17.214', '192.168.17.5')).toBe(true);
+  });
+  it('/24 diferente => false', () => {
+    expect(sameSubnet24('192.168.17.1', '192.168.1.1')).toBe(false);
+  });
+  it('vazio ou invalido => false', () => {
+    expect(sameSubnet24('', '192.168.17.1')).toBe(false);
+    expect(sameSubnet24('abc', '192.168.17.1')).toBe(false);
+    expect(sameSubnet24(null, undefined)).toBe(false);
+    expect(sameSubnet24('', '')).toBe(false);
+  });
+});
+
+describe('pickWolRelay', () => {
+  const target = mk({ id: 'kione', status: 'offline', ip_interno: '192.168.17.214' });
+
+  it('ignora PC de casa (outra /24) e escolhe o da mesma rede', () => {
+    const home = mk({ id: 'PNANDO-ESC', ip_interno: '192.168.0.10' });
+    const esc2 = mk({ id: 'ESC-02', ip_interno: '192.168.17.20' });
+    expect(pickWolRelay(target, [home, esc2, target]).id).toBe('ESC-02');
+  });
+  it('so PNANDO online => null', () => {
+    const home = mk({ id: 'PNANDO-ESC', ip_interno: '192.168.0.10' });
+    expect(pickWolRelay(target, [home, target])).toBeNull();
+  });
+  it('relay sem ip_interno e ignorado', () => {
+    expect(pickWolRelay(target, [mk({ id: 'a', ip_interno: '' })])).toBeNull();
+  });
+  it('relay offline e ignorado', () => {
+    expect(pickWolRelay(target, [mk({ id: 'a', status: 'offline' })])).toBeNull();
+  });
+  it('relay de outro grupo e ignorado', () => {
+    expect(pickWolRelay(target, [mk({ id: 'a', location: 'Outro' })])).toBeNull();
+  });
+  it('nunca devolve o proprio alvo', () => {
+    const selfOnline = mk({ id: 'kione', ip_interno: '192.168.17.214' });
+    expect(pickWolRelay(selfOnline, [selfOnline])).toBeNull();
+  });
+});
+
+describe('wakeMachine', () => {
+  const target = mk({ id: 'kione', status: 'offline', ip_interno: '192.168.17.214' });
+  const relay  = mk({ id: 'ESC-02', ip_interno: '192.168.17.20', mac: '11:22:33:44:55:66' });
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    db.getMachineById.mockImplementation(async (id) => (id === 'kione' ? target : id === 'ESC-02' ? relay : undefined));
+    db.getAllMachines.mockResolvedValue([target, relay]);
+    db.createCommand.mockResolvedValue('cmd-1');
+  });
+
+  const codeOf = async (p) => { try { await p; } catch (e) { return e; } return null; };
+
+  it('alvo inexistente => NOT_FOUND', async () => {
+    const e = await codeOf(wakeMachine('nope'));
+    expect(e).toBeInstanceOf(WolError);
+    expect(e.code).toBe('NOT_FOUND');
+  });
+  it('alvo online => ALREADY_ONLINE', async () => {
+    db.getMachineById.mockResolvedValue({ ...target, status: 'online' });
+    expect((await codeOf(wakeMachine('kione'))).code).toBe('ALREADY_ONLINE');
+  });
+  it('sem mac => NO_MAC', async () => {
+    db.getMachineById.mockResolvedValue({ ...target, mac: '' });
+    expect((await codeOf(wakeMachine('kione'))).code).toBe('NO_MAC');
+  });
+  it('sem ip => NO_TARGET_IP', async () => {
+    db.getMachineById.mockResolvedValue({ ...target, ip_interno: '' });
+    expect((await codeOf(wakeMachine('kione'))).code).toBe('NO_TARGET_IP');
+  });
+  it('sem relay => NO_RELAY', async () => {
+    db.getAllMachines.mockResolvedValue([target]);
+    expect((await codeOf(wakeMachine('kione'))).code).toBe('NO_RELAY');
+    expect(db.createCommand).not.toHaveBeenCalled();
+  });
+  it('feliz: cria comando no relay e marca testing', async () => {
+    const r = await wakeMachine('kione');
+    expect(r).toEqual({ commandId: 'cmd-1', relayId: 'ESC-02' });
+    expect(db.createCommand).toHaveBeenCalledWith('ESC-02', 'wol', { mac: target.mac, targetId: 'kione' });
+    expect(db.setWolStatus).toHaveBeenCalledWith('kione', 'testing', expect.any(String));
+  });
+});

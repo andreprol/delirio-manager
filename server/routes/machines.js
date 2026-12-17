@@ -3,7 +3,7 @@
 const express        = require('express');
 const router         = express.Router();
 const db             = require('../db-pg');
-const { broadcast }  = require('../services/websocket');
+const { markWolTesting } = require('../services/wolRelay');
 const { adminAuth }  = require('../middleware/adminAuth');
 const { asyncHandler } = require('../middleware/asyncHandler');
 
@@ -80,25 +80,6 @@ function getCriticalCheckError(machine, type, confirm) {
   return null;
 }
 
-async function handleWolSetup(machine, params) {
-  const now         = new Date().toISOString();
-  const wolTargetId = params?.targetId || machine.id;
-  await db.setWolStatus(wolTargetId, 'testing', now);
-  await db.addEvent(wolTargetId, 'wol_testing', `WoL iniciado via relay ${machine.id}`);
-  const target = await db.getMachineById(wolTargetId);
-  if (target) {
-    broadcast('machine:update', {
-      machineId:   wolTargetId,
-      displayName: target.display_name || target.hostname,
-      status:      target.status || 'offline',
-      lastSeen:    target.last_seen,
-      wolStatus:   'testing',
-      motherboard: target.motherboard,
-    });
-  }
-  console.log(`[WoL] Teste iniciado para ${wolTargetId} via relay ${machine.id} às ${now}`);
-}
-
 // POST /api/machines/:id/commands
 // Envia um comando para a maquina (reboot, shutdown, wol, cancel-shutdown)
 router.post('/:id/commands', asyncHandler(async (req, res) => {
@@ -119,7 +100,7 @@ router.post('/:id/commands', asyncHandler(async (req, res) => {
   try {
     const commandId = await db.createCommand(machine.id, type, params || {});
 
-    if (type === 'wol') await handleWolSetup(machine, params);
+    if (type === 'wol') await markWolTesting(machine, params?.targetId || machine.id);
 
     await db.addEvent(machine.id, `command_sent`, `Comando ${type} enviado (id: ${commandId})`);
 
