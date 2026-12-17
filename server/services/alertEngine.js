@@ -7,6 +7,7 @@ const db         = require('../db-pg');
 const { broadcast } = require('./websocket');
 const { getBiosGuide } = require('./wolBiosGuide');
 const leaderElection = require('./leaderElection');
+const { pickWolRelay } = require('./wolRelay');
 
 const CHECK_INTERVAL_MS = 30 * 1000;
 const OFFLINE_ALERT_COOLDOWN_MS = 30 * 60 * 1000; // 30 min entre alertas offline por máquina
@@ -261,11 +262,7 @@ async function checkAutoWake() {
   const candidates  = await db.getMachinesOfflineForWake(cutoff);
 
   for (const machine of candidates) {
-    const relay = allMachines.find(m =>
-      m.id       !== machine.id &&
-      m.location === machine.location &&
-      m.status   === 'online'
-    );
+    const relay = pickWolRelay(machine, allMachines);
     if (!relay) {
       console.log(`[AutoWake] Sem relay para ${machine.id} em ${machine.location}`);
       continue;

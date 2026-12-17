@@ -31,13 +31,31 @@ function sameSubnet24(ipA, ipB) {
   return a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
 }
 
+// IPs IPv4 correntes do relay segundo a ultima metrica (ips). ip_interno nunca
+// e substituido depois de privado (routes/agent.js selectNewIp), entao um PC que
+// mudou de rede manteria o IP antigo. Devolve null se nao houver lista utilizavel.
+function currentIpv4s(machine) {
+  let lm = machine.last_metrics;
+  if (typeof lm === 'string') {
+    try { lm = JSON.parse(lm); } catch { return null; }
+  }
+  const ips = lm && Array.isArray(lm.ips) ? lm.ips.filter(ip => parseIPv4(ip)) : [];
+  return ips.length > 0 ? ips : null;
+}
+
+function relayInSubnet(relay, target) {
+  const current = currentIpv4s(relay);
+  if (current) return current.some(ip => sameSubnet24(ip, target.ip_interno));
+  return sameSubnet24(relay.ip_interno, target.ip_interno);
+}
+
 function pickWolRelay(target, machines) {
   if (!target) return null;
   return (machines || []).find(m =>
     m.id !== target.id &&
     m.status === 'online' &&
     m.location === target.location &&
-    sameSubnet24(m.ip_interno, target.ip_interno)
+    relayInSubnet(m, target)
   ) || null;
 }
 

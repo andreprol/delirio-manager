@@ -59,6 +59,29 @@ describe('pickWolRelay', () => {
   });
 });
 
+describe('pickWolRelay: IPs correntes do relay (last_metrics)', () => {
+  const target = mk({ id: 'kione', status: 'offline', ip_interno: '192.168.17.214' });
+  const stale = (lm) => mk({ id: 'mov', ip_interno: '192.168.17.20', last_metrics: lm });
+  it('ip_interno velho 17.x mas IPs correntes so 0.x => excluido (objeto)', () => {
+    expect(pickWolRelay(target, [stale({ ips: ['192.168.0.9'] })])).toBeNull();
+  });
+  it('idem com last_metrics como string JSON', () => {
+    expect(pickWolRelay(target, [stale(JSON.stringify({ ips: ['192.168.0.9'] }))])).toBeNull();
+  });
+  it('qualquer IP corrente na /24 do alvo qualifica (mesmo com ip_interno velho)', () => {
+    const r = mk({ id: 'ok', ip_interno: '192.168.0.5', last_metrics: { ips: ['10.0.0.1', '192.168.17.77', 'fe80::1'] } });
+    expect(pickWolRelay(target, [r]).id).toBe('ok');
+  });
+  it('JSON malformado => cai pro ip_interno', () => {
+    expect(pickWolRelay(target, [stale('{nao-json')]).id).toBe('mov');
+  });
+  it('last_metrics sem lista de ips => cai pro ip_interno', () => {
+    expect(pickWolRelay(target, [stale({ cpuPct: 3 })]).id).toBe('mov');
+    expect(pickWolRelay(target, [stale({ ips: [] })]).id).toBe('mov');
+    expect(pickWolRelay(target, [stale({ ips: null })]).id).toBe('mov');
+  });
+});
+
 describe('wakeMachine', () => {
   const target = mk({ id: 'kione', status: 'offline', ip_interno: '192.168.17.214' });
   const relay  = mk({ id: 'ESC-02', ip_interno: '192.168.17.20', mac: '11:22:33:44:55:66' });

@@ -13,7 +13,7 @@ describe('alertEngine', () => {
   let sendMailMock;
 
   // Configura e re-importa o módulo do zero em cada teste
-  function setupModule({ emailEnabled = false, offlineEnabled, isLeader = true } = {}) {
+  function setupModule({ emailEnabled = false, offlineEnabled, isLeader = true, autoWake = false } = {}) {
     jest.resetModules();
 
     sendMailMock  = jest.fn().mockResolvedValue({});
@@ -36,6 +36,7 @@ describe('alertEngine', () => {
       : { alerts: { email: { enabled: false }, teams: { enabled: false } } };
 
     if (offlineEnabled !== undefined) cfg.alerts.offlineEnabled = offlineEnabled;
+    if (autoWake) cfg.autoWake = { enabled: true };
 
     dbMock = {
       getMachinesStale:          jest.fn(() => []),
@@ -96,6 +97,37 @@ describe('alertEngine', () => {
     it('não chama db.setMachineStatus quando não há máquinas stale', async () => {
       await alertEngine.checkAll();
       expect(dbMock.setMachineStatus).not.toHaveBeenCalled();
+    });
+  });
+
+  // ── checkAutoWake: relay na mesma /24 ─────────────────────────────────────
+  describe('checkAutoWake relay', () => {
+    const TARGET = {
+      id: 'kione', hostname: 'KIONE', display_name: 'Kione', location: 'Escritorio',
+      ip_interno: '192.168.17.214', mac: 'AA:BB:CC:DD:EE:FF', last_seen: '2026-07-10T20:00:00Z',
+    };
+    const peer = (over) => ({
+      id: 'p', hostname: 'P', status: 'online', location: 'Escritorio',
+      ip_interno: '192.168.17.20', last_metrics: null, ...over,
+    });
+
+    beforeEach(() => setupModule({ autoWake: true }));
+
+    it('PC de casa (outra /24) no mesmo grupo NAO e usado como relay', async () => {
+      dbMock.getMachinesOfflineForWake.mockReturnValue([TARGET]);
+      dbMock.getAllMachines.mockReturnValue([peer({ id: 'casa', ip_interno: '192.168.0.10' })]);
+      await alertEngine.checkAll();
+      expect(dbMock.createCommand).not.toHaveBeenCalled();
+    });
+
+    it('par da mesma /24 e usado como relay', async () => {
+      dbMock.getMachinesOfflineForWake.mockReturnValue([TARGET]);
+      dbMock.getAllMachines.mockReturnValue([
+        peer({ id: 'casa', ip_interno: '192.168.0.10' }),
+        peer({ id: 'esc-02' }),
+      ]);
+      await alertEngine.checkAll();
+      expect(dbMock.createCommand).toHaveBeenCalledWith('esc-02', 'wol', { mac: TARGET.mac, targetId: 'kione' });
     });
   });
 
