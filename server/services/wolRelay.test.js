@@ -91,6 +91,36 @@ describe('pickWolRelay: IPs correntes do relay (last_metrics)', () => {
   });
 });
 
+describe('pickWolRelay: IPs correntes do ALVO (ip_interno velho)', () => {
+  // Caso real 17/12/2026: GERENTE-GAV guardado 192.168.20.205, IP atual 192.168.15.208.
+  const real = (ipsList) => JSON.stringify({ cpuPct: 3, ips: JSON.stringify(ipsList) });
+  const relay = mk({ id: 'boh', location: 'Gavea', ip_interno: '192.168.15.253', last_metrics: real(['192.168.15.253']) });
+  it('alvo com ip_interno velho usa o IP corrente da ultima metrica', () => {
+    const t = mk({ id: 'ger', location: 'Gavea', status: 'offline', ip_interno: '192.168.20.205', last_metrics: real(['192.168.15.208']) });
+    expect(pickWolRelay(t, [relay, t]).id).toBe('boh');
+  });
+  it('alvo sem last_metrics proprio pega o da lista (linha de getMachinesOfflineForWake/getMachineById)', () => {
+    const listRow = mk({ id: 'ger', location: 'Gavea', status: 'offline', ip_interno: '192.168.20.205', last_metrics: real(['192.168.15.208']) });
+    const bare = { ...listRow }; delete bare.last_metrics;
+    expect(pickWolRelay(bare, [relay, listRow]).id).toBe('boh');
+  });
+  it('alvo com 2 placas (0.x e 10.x): qualquer uma na /24 do relay qualifica', () => {
+    const r = mk({ id: 'pboh', location: 'Plaza', ip_interno: '192.168.10.253', last_metrics: real(['192.168.10.253']) });
+    const t = mk({ id: 'nutri', location: 'Plaza', status: 'offline', ip_interno: '192.168.0.5', last_metrics: real(['192.168.0.5', '192.168.10.151']) });
+    expect(pickWolRelay(t, [r, t]).id).toBe('pboh');
+  });
+  it('IP de VPN (100.64/10, Tailscale) nao conta como mesma rede', () => {
+    const casa = mk({ id: 'pnando', ip_interno: '192.168.0.18', last_metrics: real(['100.120.161.57', '192.168.0.18']) });
+    const t = mk({ id: 'esc', status: 'offline', ip_interno: '192.168.17.252', last_metrics: real(['100.120.161.9', '192.168.17.252']) });
+    expect(pickWolRelay(t, [casa, t])).toBeNull();
+  });
+  it('IP link-local (169.254) nao conta como mesma rede', () => {
+    const r = mk({ id: 'll', ip_interno: '192.168.0.9', last_metrics: real(['169.254.10.2', '192.168.0.9']) });
+    const t = mk({ id: 'esc', status: 'offline', ip_interno: '192.168.17.214', last_metrics: real(['169.254.10.7', '192.168.17.214']) });
+    expect(pickWolRelay(t, [r, t])).toBeNull();
+  });
+});
+
 describe('wakeMachine', () => {
   const target = mk({ id: 'kione', status: 'offline', ip_interno: '192.168.17.214' });
   const relay  = mk({ id: 'ESC-02', ip_interno: '192.168.17.20', mac: '11:22:33:44:55:66' });
@@ -131,5 +161,18 @@ describe('wakeMachine', () => {
     expect(r).toEqual({ commandId: 'cmd-1', relayId: 'ESC-02' });
     expect(db.createCommand).toHaveBeenCalledWith('ESC-02', 'wol', { mac: target.mac, targetId: 'kione' });
     expect(db.setWolStatus).toHaveBeenCalledWith('kione', 'testing', expect.any(String));
+  });
+});
+
+describe('wakeMachine: IP corrente do alvo', () => {
+  const target = mk({ id: 'kione', status: 'offline', ip_interno: '' });
+  const relay  = mk({ id: 'ESC-02', ip_interno: '192.168.17.20', mac: '11:22:33:44:55:66' });
+  it('ip_interno invalido mas IP corrente na lista => nao e NO_TARGET_IP', async () => {
+    jest.clearAllMocks();
+    const listRow = { ...target, last_metrics: JSON.stringify({ ips: JSON.stringify(['192.168.17.214']) }) };
+    db.getMachineById.mockResolvedValue(target);
+    db.getAllMachines.mockResolvedValue([listRow, relay]);
+    db.createCommand.mockResolvedValue('cmd-2');
+    expect((await wakeMachine('kione')).relayId).toBe('ESC-02');
   });
 });

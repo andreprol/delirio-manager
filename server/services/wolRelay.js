@@ -1,7 +1,7 @@
 'use strict';
 
-// Escolha do relay de Wake-on-LAN: mesmo grupo (location) E mesma /24 do
-// ip_interno do alvo. Evita escolher um PC que fisicamente esta em outra LAN
+// Escolha do relay de Wake-on-LAN: mesmo grupo (location) E alguma /24 em
+// comum entre os IPs de LAN correntes do relay e do alvo. Evita escolher um PC que fisicamente esta em outra LAN
 // (ex.: PC de casa), onde o magic packet nao chega.
 
 const db            = require('../db-pg');
@@ -31,8 +31,18 @@ function sameSubnet24(ipA, ipB) {
   return a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
 }
 
-// IPs IPv4 correntes do relay segundo a ultima metrica (ips). ip_interno nunca
-// e substituido depois de privado (routes/agent.js selectNewIp), entao um PC que
+// IPs fora de LAN: VPN/CGNAT (100.64.0.0/10, ex. Tailscale) e link-local
+// (169.254/16). Dois PCs nessas faixas nao estao na mesma rede fisica.
+function isLanIpv4(ip) {
+  const o = parseIPv4(ip);
+  if (!o) return false;
+  if (o[0] === 100 && o[1] >= 64 && o[1] <= 127) return false;
+  if (o[0] === 169 && o[1] === 254) return false;
+  return true;
+}
+
+// IPs IPv4 correntes segundo a ultima metrica (ips). ip_interno nunca e
+// substituido depois de privado (routes/agent.js selectNewIp), entao um PC que
 // mudou de rede manteria o IP antigo. Devolve null se nao houver lista utilizavel.
 function currentIpv4s(machine) {
   let lm = machine.last_metrics;
@@ -44,23 +54,38 @@ function currentIpv4s(machine) {
   if (typeof raw === 'string') {
     try { raw = JSON.parse(raw); } catch { raw = null; }
   }
-  const ips = Array.isArray(raw) ? raw.filter(ip => parseIPv4(ip)) : [];
+  const ips = Array.isArray(raw) ? raw.filter(isLanIpv4) : [];
   return ips.length > 0 ? ips : null;
 }
 
-function relayInSubnet(relay, target) {
-  const current = currentIpv4s(relay);
-  if (current) return current.some(ip => sameSubnet24(ip, target.ip_interno));
-  return sameSubnet24(relay.ip_interno, target.ip_interno);
+// IPs de LAN do PC: os correntes da ultima metrica; sem eles, o ip_interno.
+function lanIpv4s(machine) {
+  const current = currentIpv4s(machine);
+  if (current) return current;
+  return isLanIpv4(machine.ip_interno) ? [machine.ip_interno] : [];
+}
+
+function sharesSubnet(relay, target) {
+  const targetIps = lanIpv4s(target);
+  return lanIpv4s(relay).some(r => targetIps.some(t => sameSubnet24(r, t)));
+}
+
+// O alvo pode vir sem last_metrics (getMachineById, getMachinesOfflineForWake):
+// nesse caso usa a linha da lista (getAllMachines), que traz a ultima metrica.
+function withMetrics(target, machines) {
+  if (target.last_metrics != null) return target;
+  const row = (machines || []).find(m => m.id === target.id);
+  return row && row.last_metrics != null ? { ...target, last_metrics: row.last_metrics } : target;
 }
 
 function pickWolRelay(target, machines) {
   if (!target) return null;
+  const t = withMetrics(target, machines);
   return (machines || []).find(m =>
-    m.id !== target.id &&
+    m.id !== t.id &&
     m.status === 'online' &&
-    m.location === target.location &&
-    relayInSubnet(m, target)
+    m.location === t.location &&
+    sharesSubnet(m, t)
   ) || null;
 }
 
@@ -87,9 +112,12 @@ async function wakeMachine(targetId) {
   if (!target) throw new WolError('NOT_FOUND', 'Maquina nao encontrada');
   if (target.status === 'online') throw new WolError('ALREADY_ONLINE', 'Maquina ja esta ligada');
   if (!target.mac) throw new WolError('NO_MAC', 'Maquina sem MAC cadastrado');
-  if (!parseIPv4(target.ip_interno)) throw new WolError('NO_TARGET_IP', 'Maquina sem IP interno conhecido');
+  const machines = await db.getAllMachines();
+  if (lanIpv4s(withMetrics(target, machines)).length === 0) {
+    throw new WolError('NO_TARGET_IP', 'Maquina sem IP interno conhecido');
+  }
 
-  const relay = pickWolRelay(target, await db.getAllMachines());
+  const relay = pickWolRelay(target, machines);
   if (!relay) throw new WolError('NO_RELAY', 'Nenhuma maquina online na mesma rede para enviar o WoL');
 
   const commandId = await db.createCommand(relay.id, 'wol', { mac: target.mac, targetId });
