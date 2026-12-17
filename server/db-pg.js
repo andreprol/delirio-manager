@@ -1150,17 +1150,19 @@ async function markAutoEmailFailed(chave, error) {
 // a linha duplicada em `machines`. Exportada (ver module.exports) pra ser a
 // única fonte de verdade também em machineRekeyWorker.js -- não mudar sem
 // revisar os dois lugares.
-// `self_service_links` (link pessoal da pagina PC do Escritorio) entra aqui
-// por nao ter FK: sem isso o re-key deixaria o link apontando pro id velho.
-// Efeito colateral aceito: o dedup tambem apaga links de maquinas duplicadas.
-const MACHINE_CHILD_TABLES_NO_FK = ['metrics', 'commands', 'events', 'nfce_auto_email_log', 'service_status', 'self_service_links'];
+// `self_service_links` (link pessoal da pagina PC do Escritorio) tambem nao
+// tem FK, mas NAO entra nesta lista de proposito: aqui a lista significa
+// "apagar no dedup", e apagar o link em silencio mataria o acesso da pessoa.
+// O re-key o migra via ALL_CHILD_TABLES (machineRekeyWorker.js) e o dedup o
+// reaponta pra maquina sobrevivente (_removeDuplicateMachines).
+const MACHINE_CHILD_TABLES_NO_FK = ['metrics', 'commands', 'events', 'nfce_auto_email_log', 'service_status'];
 
 // Re-key de UUID (config.json corrompido/reinstall) + merge de duplicatas
 // por hostname. O original SQLite precisa de `pragma('foreign_keys = OFF')`
 // porque mudar machines.id violaria toda FK que aponta pra ele -- sem
 // equivalente em Postgres (não dá pra desligar a checagem globalmente, nem
 // precisa, por isso): ON UPDATE CASCADE propaga a mudança de PK automaticamente
-// pras 10 tabelas com FK; só as 5 sem FK (MACHINE_CHILD_TABLES_NO_FK) exigem
+// pras 10 tabelas com FK; só as 5 sem FK (MACHINE_CHILD_TABLES_NO_FK) + self_service_links (sem FK, migrada via ALL_CHILD_TABLES) exigem
 // UPDATE manual, igual ao original fazia pra todas as 14.
 //
 // 🔴 Task 4 (plano 2026-11-27-registermachine-rekey-fix, incidente real
@@ -2809,7 +2811,7 @@ async function replaceBlockedIpsForStore(storeKey, storeName, ips) {
 
 // --- self_service_links (link pessoal "PC do Escritorio") ---
 // Guarda so o SHA-256 hex do token. Colunas explicitas no list: nunca expor token_hash.
-const SELF_SERVICE_LIST_COLUMNS = 'id, label, machine_id, created_at, revoked_at, last_used_at';
+const SELF_SERVICE_LIST_COLUMNS = 'id::int AS id, label, machine_id, created_at, revoked_at, last_used_at';
 
 async function createSelfServiceLink({ label, machineId, tokenHash }) {
   const { rows } = await getPool().query(

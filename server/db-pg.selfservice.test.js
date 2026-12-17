@@ -80,8 +80,8 @@ describe('db-pg self_service_links (pg mockado): leitura', () => {
     expect(query.mock.calls[0][0]).not.toMatch(/SELECT \*/);
   });
 
-  it('self_service_links esta em MACHINE_CHILD_TABLES_NO_FK', () => {
-    expect(ctx.db.MACHINE_CHILD_TABLES_NO_FK).toContain('self_service_links');
+  it('self_service_links NAO esta em MACHINE_CHILD_TABLES_NO_FK (lista de "apagar no dedup")', () => {
+    expect(ctx.db.MACHINE_CHILD_TABLES_NO_FK).not.toContain('self_service_links');
   });
 });
 
@@ -129,8 +129,8 @@ describeDb('db-pg self_service_links (Postgres real)', () => {
     const { id } = await mk('L');
     await db.touchSelfServiceLink(id);
     const rows = await db.listSelfServiceLinks();
-    const mine = rows.find(r => Number(r.id) === id);
-    expect(mine).toBeDefined();
+    const mine = rows.find(r => r.id === id);
+    expect(mine).toMatchObject({ id: expect.any(Number) });
     expect(mine).not.toHaveProperty('token_hash');
     expect(mine.last_used_at).not.toBeNull();
   });

@@ -24,8 +24,8 @@
 //
 // Novo desenho (clone-and-swap): clona a linha de `old_id` pra `new_id`
 // (token placeholder, `db.cloneMachineRow`) ANTES de tocar qualquer tabela
-// filha -- com `new_id` já existindo em `machines`, as 15 tabelas filhas
-// (10 com FK + 5 sem FK) podem ser pré-processadas em lote, fora de
+// filha -- com `new_id` já existindo em `machines`, as 16 tabelas filhas
+// (10 com FK + 6 sem FK) podem ser pré-processadas em lote, fora de
 // transação, sem nenhum cascade disparar (cascade só dispara quando a PK
 // PAI muda, e ela não muda mais -- `new_id` nasce direto como uma linha
 // nova). Só depois, numa transação curta sob o advisory lock, sincroniza os
@@ -73,10 +73,12 @@ const ALL_CHILD_TABLES = [
   'self_service_links', // sem FK (16a); link pessoal da pagina PC do Escritorio
 ];
 
-// 3 das 15 não têm uma coluna `id` própria (PK composta ou PK em outra
+// 3 das 16 não têm uma coluna `id` própria (PK composta ou PK em outra
 // coluna -- ver comentário de `db.updateMachineIdDirect`) -- usam o UPDATE
-// direto (sem lote) em vez de updateMachineIdInBatches. Sempre pequenas,
-// nunca `activity_log`/`nfce_index`.
+// direto (sem lote) em vez de updateMachineIdInBatches. `self_service_links`
+// TEM `id`, mas tambem vai por UPDATE direto: so por ser minuscula (um link
+// por pessoa), lote seria cerimonia sem ganho. Sempre pequenas, nunca
+// `activity_log`/`nfce_index`.
 const DIRECT_UPDATE_TABLES = new Set(['nfce_indexed_days', 'nfce_auto_email_log', 'service_status', 'self_service_links']);
 
 async function _migrateChildTablesInBatches(oldId, newId) {
@@ -231,6 +233,9 @@ async function _removeDuplicateMachines(client, hostname, survivorId) {
     [hostname, survivorId]
   );
   for (const { id: dupId } of dupes) {
+    // Link pessoal (self_service_links) nao e apagado com a duplicata: reaponta
+    // pro sobrevivente, senao o acesso da pessoa morria sem revoke nem evento.
+    await client.query('UPDATE self_service_links SET machine_id=$1 WHERE machine_id=$2', [survivorId, dupId]);
     for (const t of db.MACHINE_CHILD_TABLES_NO_FK) {
       await client.query(`DELETE FROM ${t} WHERE machine_id=$1`, [dupId]);
     }
@@ -275,7 +280,7 @@ async function _finalizeRekey({ id: jobId, old_id: oldId, new_id: newId, hostnam
 
     // Resíduo: linhas escritas entre o pré-processamento em lote (fora
     // desta transação) e agora ainda apontam pra oldId -- janela de
-    // segundos, UPDATE direto nas 15, sem lote (deve ser pouquíssimas
+    // segundos, UPDATE direto nas 16, sem lote (deve ser pouquíssimas
     // linhas). PRECISA rodar antes do DELETE da linha antiga abaixo --
     // senão o cascade do DELETE apagaria esse resíduo em vez de preservá-lo.
     for (const table of ALL_CHILD_TABLES) {
@@ -309,7 +314,7 @@ async function _finalizeRekey({ id: jobId, old_id: oldId, new_id: newId, hostnam
 }
 
 // Processa 1 ciclo: reclama jobs travados, pega o job pending mais antigo
-// (se houver), clona a linha pro new_id, pré-processa as 15 tabelas filhas
+// (se houver), clona a linha pro new_id, pré-processa as 16 tabelas filhas
 // em lote (fora de transação) e finaliza (transação curta). Exportada pra
 // chamada direta em teste (não só via scheduleNext/setTimeout).
 //

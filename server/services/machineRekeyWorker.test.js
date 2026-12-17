@@ -106,7 +106,7 @@ describeDb('machineRekeyWorker (Fase B)', () => {
     if (extra.location) await db.updateMachine(id, { location: extra.location });
   }
 
-  // Pelo menos 1 linha em cada uma das 15 tabelas de ALL_CHILD_TABLES --
+  // Pelo menos 1 linha em cada uma das 16 tabelas de ALL_CHILD_TABLES --
   // inclui as 2 grandes com FK (activity_log/nfce_index, pré-processadas em
   // lote agora que new_id é clonado antes de qualquer UPDATE filho, ver
   // cloneMachineRow) e as 3 SEM coluna `id` própria (nfce_indexed_days,
@@ -130,7 +130,7 @@ describeDb('machineRekeyWorker (Fase B)', () => {
     await db.createSelfServiceLink({ label: 'rekey-test', machineId, tokenHash: crypto.randomBytes(32).toString('hex') }); // sem FK
   }
 
-  // Confirma que as 15 tabelas migraram pro novo id -- 1 linha cada,
+  // Confirma que as 16 tabelas migraram pro novo id -- 1 linha cada,
   // incluindo as 3 sem coluna `id` (updateMachineIdDirect).
   async function expectAllChildTablesMigrated(machineId) {
     expect(await db.getActivityLog(machineId, 10)).toHaveLength(1);
@@ -159,7 +159,7 @@ describeDb('machineRekeyWorker (Fase B)', () => {
     expect(ssLinks).toHaveLength(1); // sem FK: o link tem que seguir o re-key
   }
 
-  it('clone-and-swap: clona old_id -> new_id, migra em lote TODAS as 15 tabelas filhas (as 10 com FK + as 5 sem FK, incluindo as 3 sem coluna id), remove duplicata e marca done', async () => {
+  it('clone-and-swap: clona old_id -> new_id, migra em lote TODAS as 16 tabelas filhas (as 10 com FK + as 6 sem FK, incluindo as 3 sem coluna id), remove duplicata e marca done', async () => {
     const hostname = `WORKER-${crypto.randomUUID().slice(0, 8)}`;
     const oldId = trackMachine(crypto.randomUUID());
     const newId = trackMachine(crypto.randomUUID());
@@ -205,6 +205,30 @@ describeDb('machineRekeyWorker (Fase B)', () => {
     );
     expect(queueRows).toHaveLength(1);
     expect(queueRows[0].status).toBe('done');
+  });
+
+  it('dedup: link pessoal (self_service_links) da linha duplicada e reapontado pro sobrevivente, nao apagado', async () => {
+    const hostname = `WORKER-DEDUPLINK-${crypto.randomUUID().slice(0, 8)}`;
+    const oldId = trackMachine(crypto.randomUUID());
+    const newId = trackMachine(crypto.randomUUID());
+    const dupId = trackMachine(crypto.randomUUID());
+    await insertMachine(oldId, hostname);
+    await insertMachine(dupId, hostname);
+    const { id: linkId } = await db.createSelfServiceLink({
+      label: 'dup-link', machineId: dupId, tokenHash: crypto.randomBytes(32).toString('hex'),
+    });
+    await db.getPool().query(
+      `INSERT INTO machine_rekey_queue (old_id, new_id, hostname, status) VALUES ($1,$2,$3,'pending')`,
+      [oldId, newId, hostname]
+    );
+
+    await runUntilDone(hostname);
+
+    expect(await db.getMachineById(dupId)).toBeUndefined();
+    const { rows } = await db.getPool().query('SELECT machine_id, revoked_at FROM self_service_links WHERE id=$1', [linkId]);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].machine_id).toBe(newId);
+    expect(rows[0].revoked_at).toBeNull();
   });
 
   it('CRÍTICO (achado do revisor): heartbeat do MESMO agente não trava durante a Fase B -- nunca segura a linha old_id por mais que a transação final curta', async () => {
