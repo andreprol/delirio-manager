@@ -60,6 +60,7 @@ describeDb('machineRekeyWorker (Fase B)', () => {
       await pool.query('DELETE FROM events WHERE machine_id=$1', [id]);
       await pool.query('DELETE FROM nfce_auto_email_log WHERE machine_id=$1', [id]);
       await pool.query('DELETE FROM service_status WHERE machine_id=$1', [id]);
+      await pool.query('DELETE FROM self_service_links WHERE machine_id=$1', [id]);
       await pool.query('DELETE FROM deleted_machines WHERE id=$1', [id]);
       await pool.query('DELETE FROM machines WHERE id=$1', [id]); // cascade cuida de activity_log/nfce_index/win_events/...
     }
@@ -126,6 +127,7 @@ describeDb('machineRekeyWorker (Fase B)', () => {
     await db.saveMetrics(machineId, { cpuPct: 10 });
     await db.claimAutoEmail(crypto.randomUUID(), machineId, 'loja@exemplo.com'); // sem coluna id (PK em `chave`)
     await db.upsertServiceStatus(machineId, 'NCRPOS', 'running', null, null); // sem coluna id (PK composta machine_id+service_name)
+    await db.createSelfServiceLink({ label: 'rekey-test', machineId, tokenHash: crypto.randomBytes(32).toString('hex') }); // sem FK
   }
 
   // Confirma que as 15 tabelas migraram pro novo id -- 1 linha cada,
@@ -153,6 +155,8 @@ describeDb('machineRekeyWorker (Fase B)', () => {
     expect(autoEmail).toHaveLength(1); // sem coluna id
     const { rows: svcStatus } = await db.getPool().query('SELECT 1 FROM service_status WHERE machine_id=$1', [machineId]);
     expect(svcStatus).toHaveLength(1); // sem coluna id
+    const { rows: ssLinks } = await db.getPool().query('SELECT 1 FROM self_service_links WHERE machine_id=$1', [machineId]);
+    expect(ssLinks).toHaveLength(1); // sem FK: o link tem que seguir o re-key
   }
 
   it('clone-and-swap: clona old_id -> new_id, migra em lote TODAS as 15 tabelas filhas (as 10 com FK + as 5 sem FK, incluindo as 3 sem coluna id), remove duplicata e marca done', async () => {

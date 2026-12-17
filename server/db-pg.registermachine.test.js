@@ -62,6 +62,7 @@ describeDb('db-pg (Grupo 7: registerMachine + dr_backups)', () => {
       await pool.query('DELETE FROM events WHERE machine_id=$1', [id]);
       await pool.query('DELETE FROM nfce_auto_email_log WHERE machine_id=$1', [id]);
       await pool.query('DELETE FROM service_status WHERE machine_id=$1', [id]);
+      await pool.query('DELETE FROM self_service_links WHERE machine_id=$1', [id]);
       await pool.query('DELETE FROM deleted_machines WHERE id=$1', [id]);
       await pool.query('DELETE FROM machines WHERE id=$1', [id]);
     }

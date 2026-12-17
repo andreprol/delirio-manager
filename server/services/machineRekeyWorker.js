@@ -57,8 +57,8 @@ const MAX_ATTEMPTS = 5; // depois disso, _reclaimStuckJobs() marca 'failed' em v
 // a cada ciclo (10s) enquanto o mesmo job continuar 'failed'.
 const ALERT_COOLDOWN_MS = 30 * 60 * 1000; // 30 min
 
-// As 15 tabelas filhas de `machines` -- as 10 com FK ON UPDATE/DELETE CASCADE
-// (ver migração add-on-update-cascade-machine-fks.sql) MAIS as 5 sem FK
+// As 16 tabelas filhas de `machines` -- as 10 com FK ON UPDATE/DELETE CASCADE
+// (ver migração add-on-update-cascade-machine-fks.sql) MAIS as 6 sem FK
 // (db.MACHINE_CHILD_TABLES_NO_FK). Nenhuma fica de fora: com `new_id` já
 // clonado em `machines` (ver cloneMachineRow acima), migrar qualquer uma em
 // lote não dispara cascade nenhum -- só respeita a FK normalmente.
@@ -70,13 +70,14 @@ const ALL_CHILD_TABLES = [
   'dr_backups', 'insights', 'live_sessions', 'machine_metrics_hourly',
   'machine_offline_events', 'nfce_indexed_days', 'reading_miss_events', 'win_events',
   'metrics', 'nfce_auto_email_log', 'service_status',
+  'self_service_links', // sem FK (16a); link pessoal da pagina PC do Escritorio
 ];
 
 // 3 das 15 não têm uma coluna `id` própria (PK composta ou PK em outra
 // coluna -- ver comentário de `db.updateMachineIdDirect`) -- usam o UPDATE
 // direto (sem lote) em vez de updateMachineIdInBatches. Sempre pequenas,
 // nunca `activity_log`/`nfce_index`.
-const DIRECT_UPDATE_TABLES = new Set(['nfce_indexed_days', 'nfce_auto_email_log', 'service_status']);
+const DIRECT_UPDATE_TABLES = new Set(['nfce_indexed_days', 'nfce_auto_email_log', 'service_status', 'self_service_links']);
 
 async function _migrateChildTablesInBatches(oldId, newId) {
   for (const table of ALL_CHILD_TABLES) {

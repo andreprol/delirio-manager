@@ -1150,7 +1150,10 @@ async function markAutoEmailFailed(chave, error) {
 // a linha duplicada em `machines`. Exportada (ver module.exports) pra ser a
 // única fonte de verdade também em machineRekeyWorker.js -- não mudar sem
 // revisar os dois lugares.
-const MACHINE_CHILD_TABLES_NO_FK = ['metrics', 'commands', 'events', 'nfce_auto_email_log', 'service_status'];
+// `self_service_links` (link pessoal da pagina PC do Escritorio) entra aqui
+// por nao ter FK: sem isso o re-key deixaria o link apontando pro id velho.
+// Efeito colateral aceito: o dedup tambem apaga links de maquinas duplicadas.
+const MACHINE_CHILD_TABLES_NO_FK = ['metrics', 'commands', 'events', 'nfce_auto_email_log', 'service_status', 'self_service_links'];
 
 // Re-key de UUID (config.json corrompido/reinstall) + merge de duplicatas
 // por hostname. O original SQLite precisa de `pragma('foreign_keys = OFF')`
@@ -2804,7 +2807,50 @@ async function replaceBlockedIpsForStore(storeKey, storeName, ips) {
   });
 }
 
+// --- self_service_links (link pessoal "PC do Escritorio") ---
+// Guarda so o SHA-256 hex do token. Colunas explicitas no list: nunca expor token_hash.
+const SELF_SERVICE_LIST_COLUMNS = 'id, label, machine_id, created_at, revoked_at, last_used_at';
+
+async function createSelfServiceLink({ label, machineId, tokenHash }) {
+  const { rows } = await getPool().query(
+    `INSERT INTO self_service_links (label, machine_id, token_hash)
+     VALUES ($1,$2,$3) RETURNING id`,
+    [label, machineId, tokenHash]
+  );
+  return { id: Number(rows[0].id) };
+}
+
+async function getActiveSelfServiceLinkByHash(tokenHash) {
+  const { rows } = await getPool().query(
+    `SELECT ${SELF_SERVICE_LIST_COLUMNS} FROM self_service_links
+     WHERE token_hash=$1 AND revoked_at IS NULL`,
+    [tokenHash]
+  );
+  return rows[0] || null;
+}
+
+async function listSelfServiceLinks() {
+  const { rows } = await getPool().query(
+    `SELECT ${SELF_SERVICE_LIST_COLUMNS} FROM self_service_links ORDER BY created_at DESC, id DESC`
+  );
+  return rows;
+}
+
+async function revokeSelfServiceLink(id) {
+  const { rowCount } = await getPool().query(
+    `UPDATE self_service_links SET revoked_at=now() WHERE id=$1 AND revoked_at IS NULL`,
+    [id]
+  );
+  return rowCount > 0;
+}
+
+async function touchSelfServiceLink(id) {
+  await getPool().query(`UPDATE self_service_links SET last_used_at=now() WHERE id=$1`, [id]);
+}
+
 module.exports = {
+  createSelfServiceLink, getActiveSelfServiceLinkByHash, listSelfServiceLinks,
+  revokeSelfServiceLink, touchSelfServiceLink,
   getPool, closePool, withTransaction, updateMachineIdInBatches, updateMachineIdDirect,
   cloneMachineRow, MACHINE_CHILD_TABLES_NO_FK,
   recordDbSizeSnapshot, getLatestDbSizeByTable, getDbSizeGrowth, purgeDbSizeSnapshots,
