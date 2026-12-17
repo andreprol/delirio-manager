@@ -65,8 +65,17 @@ describe('pickWolRelay: IPs correntes do relay (last_metrics)', () => {
   it('ip_interno velho 17.x mas IPs correntes so 0.x => excluido (objeto)', () => {
     expect(pickWolRelay(target, [stale({ ips: ['192.168.0.9'] })])).toBeNull();
   });
-  it('idem com last_metrics como string JSON', () => {
-    expect(pickWolRelay(target, [stale(JSON.stringify({ ips: ['192.168.0.9'] }))])).toBeNull();
+  // Formato real de producao: json_build_object(..., 'ips', ips)::text, onde
+  // metrics.ips e uma coluna TEXT com JSON => ips e uma string aninhada.
+  const real = (ipsList) => JSON.stringify({ cpuPct: 3, ips: JSON.stringify(ipsList) });
+  it('formato real (ips string aninhada) so 0.x => excluido', () => {
+    expect(pickWolRelay(target, [stale(real(['192.168.0.9']))])).toBeNull();
+  });
+  it('formato real (ips string aninhada) com IP na /24 do alvo => escolhido', () => {
+    expect(pickWolRelay(target, [stale(real(['192.168.0.9', '192.168.17.20']))]).id).toBe('mov');
+  });
+  it('formato real com ips aninhado malformado => cai pro ip_interno', () => {
+    expect(pickWolRelay(target, [stale(JSON.stringify({ cpuPct: 3, ips: '[nao-json' }))]).id).toBe('mov');
   });
   it('qualquer IP corrente na /24 do alvo qualifica (mesmo com ip_interno velho)', () => {
     const r = mk({ id: 'ok', ip_interno: '192.168.0.5', last_metrics: { ips: ['10.0.0.1', '192.168.17.77', 'fe80::1'] } });

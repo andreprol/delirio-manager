@@ -39,7 +39,12 @@ function currentIpv4s(machine) {
   if (typeof lm === 'string') {
     try { lm = JSON.parse(lm); } catch { return null; }
   }
-  const ips = lm && Array.isArray(lm.ips) ? lm.ips.filter(ip => parseIPv4(ip)) : [];
+  // Em producao last_metrics.ips vem como string JSON (coluna TEXT em metrics.ips).
+  let raw = lm ? lm.ips : null;
+  if (typeof raw === 'string') {
+    try { raw = JSON.parse(raw); } catch { raw = null; }
+  }
+  const ips = Array.isArray(raw) ? raw.filter(ip => parseIPv4(ip)) : [];
   return ips.length > 0 ? ips : null;
 }
 
