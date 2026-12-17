@@ -31,30 +31,36 @@ function sameSubnet24(ipA, ipB) {
   return a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
 }
 
-// IPs fora de LAN: VPN/CGNAT (100.64.0.0/10, ex. Tailscale) e link-local
-// (169.254/16). Dois PCs nessas faixas nao estao na mesma rede fisica.
+// Allow-list: so IP privado RFC1918 (10/8, 172.16/12, 192.168/16) conta como
+// LAN. VPN/CGNAT (100.64/10, Radmin 26.x, Hamachi 25.x), link-local e publicos
+// nao indicam a mesma rede fisica.
 function isLanIpv4(ip) {
   const o = parseIPv4(ip);
   if (!o) return false;
-  if (o[0] === 100 && o[1] >= 64 && o[1] <= 127) return false;
-  if (o[0] === 169 && o[1] === 254) return false;
-  return true;
+  if (o[0] === 10) return true;
+  if (o[0] === 172 && o[1] >= 16 && o[1] <= 31) return true;
+  return o[0] === 192 && o[1] === 168;
+}
+
+// Lista crua de IPs da ultima metrica (como o agente enviou, sem filtro).
+// Em producao last_metrics.ips vem como string JSON (coluna TEXT em metrics.ips).
+function rawIps(machine) {
+  let lm = machine.last_metrics;
+  if (typeof lm === 'string') {
+    try { lm = JSON.parse(lm); } catch { return null; }
+  }
+  let raw = lm ? lm.ips : null;
+  if (typeof raw === 'string') {
+    try { raw = JSON.parse(raw); } catch { raw = null; }
+  }
+  return Array.isArray(raw) && raw.length > 0 ? raw : null;
 }
 
 // IPs IPv4 correntes segundo a ultima metrica (ips). ip_interno nunca e
 // substituido depois de privado (routes/agent.js selectNewIp), entao um PC que
 // mudou de rede manteria o IP antigo. Devolve null se nao houver lista utilizavel.
 function currentIpv4s(machine) {
-  let lm = machine.last_metrics;
-  if (typeof lm === 'string') {
-    try { lm = JSON.parse(lm); } catch { return null; }
-  }
-  // Em producao last_metrics.ips vem como string JSON (coluna TEXT em metrics.ips).
-  let raw = lm ? lm.ips : null;
-  if (typeof raw === 'string') {
-    try { raw = JSON.parse(raw); } catch { raw = null; }
-  }
-  const ips = Array.isArray(raw) ? raw.filter(isLanIpv4) : [];
+  const ips = (rawIps(machine) || []).filter(isLanIpv4);
   return ips.length > 0 ? ips : null;
 }
 
@@ -65,9 +71,10 @@ function lanIpv4s(machine) {
   return isLanIpv4(machine.ip_interno) ? [machine.ip_interno] : [];
 }
 
-function sharesSubnet(relay, target) {
-  const targetIps = lanIpv4s(target);
-  return lanIpv4s(relay).some(r => targetIps.some(t => sameSubnet24(r, t)));
+// Primeiro IP como o agente o enviou: e a placa que localBroadcast() usa.
+function rawFirstIp(machine) {
+  const raw = rawIps(machine);
+  return raw ? raw[0] : machine.ip_interno;
 }
 
 // O alvo pode vir sem last_metrics (getMachineById, getMachinesOfflineForWake):
@@ -78,15 +85,45 @@ function withMetrics(target, machines) {
   return row && row.last_metrics != null ? { ...target, last_metrics: row.last_metrics } : target;
 }
 
-function pickWolRelay(target, machines) {
+// Pontua o relay: 2 = /24 em comum com a placa principal do alvo, 1 = com outra
+// placa do alvo, 0 = nenhuma. matchedIp e o IP do relay que casou.
+function scoreRelay(relay, targetIps) {
+  const relayIps = lanIpv4s(relay);
+  const primary = relayIps.find(r => sameSubnet24(r, targetIps[0]));
+  if (primary) return { score: 2, matchedIp: primary };
+  const other = relayIps.find(r => targetIps.some(t => sameSubnet24(r, t)));
+  return other ? { score: 1, matchedIp: other } : { score: 0, matchedIp: null };
+}
+
+function isCandidate(m, t) {
+  return m.id !== t.id && m.status === 'online' && m.location === t.location;
+}
+
+function bestRelay(t, machines, targetIps) {
+  let best = null;
+  for (const m of machines || []) {
+    if (!isCandidate(m, t)) continue;
+    const { score, matchedIp } = scoreRelay(m, targetIps);
+    if (score > 0 && (!best || score > best.score)) best = { relay: m, score, matchedIp };
+  }
+  return best;
+}
+
+function planWol(target, machines) {
   if (!target) return null;
   const t = withMetrics(target, machines);
-  return (machines || []).find(m =>
-    m.id !== t.id &&
-    m.status === 'online' &&
-    m.location === t.location &&
-    sharesSubnet(m, t)
-  ) || null;
+  const targetIps = lanIpv4s(t);
+  const best = targetIps.length > 0 ? bestRelay(t, machines, targetIps) : null;
+  if (!best) return null;
+  const bcast = best.matchedIp === rawFirstIp(best.relay)
+    ? null
+    : `${best.matchedIp.split('.').slice(0, 3).join('.')}.255`;
+  return { relay: best.relay, broadcast: bcast };
+}
+
+function pickWolRelay(target, machines) {
+  const plan = planWol(target, machines);
+  return plan ? plan.relay : null;
 }
 
 async function markWolTesting(relay, targetId) {
@@ -114,15 +151,18 @@ async function wakeMachine(targetId) {
   if (!target.mac) throw new WolError('NO_MAC', 'Maquina sem MAC cadastrado');
   const machines = await db.getAllMachines();
   if (lanIpv4s(withMetrics(target, machines)).length === 0) {
-    throw new WolError('NO_TARGET_IP', 'Maquina sem IP interno conhecido');
+    throw new WolError('NO_TARGET_IP', 'Maquina sem IP de rede local conhecido');
   }
 
-  const relay = pickWolRelay(target, machines);
-  if (!relay) throw new WolError('NO_RELAY', 'Nenhuma maquina online na mesma rede para enviar o WoL');
+  const plan = planWol(target, machines);
+  if (!plan) throw new WolError('NO_RELAY', 'Nenhuma maquina online na mesma rede para enviar o WoL');
+  const { relay } = plan;
 
-  const commandId = await db.createCommand(relay.id, 'wol', { mac: target.mac, targetId });
+  const params = { mac: target.mac, targetId };
+  if (plan.broadcast) params.broadcast = plan.broadcast;
+  const commandId = await db.createCommand(relay.id, 'wol', params);
   await markWolTesting(relay, targetId);
   return { commandId, relayId: relay.id };
 }
 
-module.exports = { sameSubnet24, pickWolRelay, wakeMachine, markWolTesting, WolError };
+module.exports = { sameSubnet24, planWol, pickWolRelay, wakeMachine, markWolTesting, WolError };

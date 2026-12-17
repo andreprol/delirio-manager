@@ -39,7 +39,7 @@ describe('POST /api/machines/:id/wol', () => {
   it.each([
     ['NO_RELAY', 'Nenhuma máquina online na mesma rede para retransmitir o sinal'],
     ['NO_MAC', 'MAC ainda não registrado — aguarde o próximo heartbeat'],
-    ['NO_TARGET_IP', 'IP interno ainda não registrado'],
+    ['NO_TARGET_IP', 'IP de rede local ainda não registrado'],
     ['ALREADY_ONLINE', 'Máquina já está online'],
   ])('409 para %s com a mensagem acordada', async (code, msg) => {
     wakeMachine.mockRejectedValue(new WolError(code, 'texto interno do servico'));

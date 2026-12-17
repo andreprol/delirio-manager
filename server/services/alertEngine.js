@@ -7,7 +7,7 @@ const db         = require('../db-pg');
 const { broadcast } = require('./websocket');
 const { getBiosGuide } = require('./wolBiosGuide');
 const leaderElection = require('./leaderElection');
-const { pickWolRelay } = require('./wolRelay');
+const { planWol } = require('./wolRelay');
 
 const CHECK_INTERVAL_MS = 30 * 1000;
 const OFFLINE_ALERT_COOLDOWN_MS = 30 * 60 * 1000; // 30 min entre alertas offline por máquina
@@ -262,18 +262,21 @@ async function checkAutoWake() {
   const candidates  = await db.getMachinesOfflineForWake(cutoff);
 
   for (const machine of candidates) {
-    const relay = pickWolRelay(machine, allMachines);
-    if (!relay) {
+    const plan = planWol(machine, allMachines);
+    if (!plan) {
       console.log(`[AutoWake] Sem relay para ${machine.id} em ${machine.location}`);
       continue;
     }
 
+    const relay      = plan.relay;
     const now        = new Date().toISOString();
     const offlineMin = Math.round((Date.now() - new Date(machine.last_seen).getTime()) / 60000);
     const name       = machine.display_name || machine.hostname;
     const location   = machine.location || 'Sem localidade';
 
-    await db.createCommand(relay.id, 'wol', { mac: machine.mac, targetId: machine.id });
+    const wolParams = { mac: machine.mac, targetId: machine.id };
+    if (plan.broadcast) wolParams.broadcast = plan.broadcast;
+    await db.createCommand(relay.id, 'wol', wolParams);
     await db.setWolStatus(machine.id, 'wol_auto_testing', now);
     await db.addEvent(machine.id, 'auto_wake_sent', `Auto-Wake: magic packet enviado via ${relay.display_name || relay.hostname}`);
 

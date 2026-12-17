@@ -131,6 +131,21 @@ describe('alertEngine', () => {
     });
   });
 
+  describe('checkAutoWake broadcast', () => {
+    it('envia broadcast quando o relay casa por placa que nao e a primeira', async () => {
+      await setupModule({ autoWake: true });
+      const target = { id: 'kione', hostname: 'KIONE', location: 'Escritorio', ip_interno: '192.168.17.214',
+        mac: 'AA:BB:CC:DD:EE:FF', last_seen: '2026-07-10T20:00:00Z' };
+      const relay = { id: 'esc-02', hostname: 'P', status: 'online', location: 'Escritorio', ip_interno: '',
+        last_metrics: { ips: ['100.67.84.67', '192.168.17.20'] } };
+      dbMock.getMachinesOfflineForWake.mockReturnValue([target]);
+      dbMock.getAllMachines.mockReturnValue([relay]);
+      await alertEngine.checkAll();
+      expect(dbMock.createCommand).toHaveBeenCalledWith('esc-02', 'wol',
+        { mac: target.mac, targetId: 'kione', broadcast: '192.168.17.255' });
+    });
+  });
+
   // ── checkOffline ─────────────────────────────────────────────────────────
   describe('checkOffline', () => {
     const MACHINE = {

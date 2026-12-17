@@ -10,7 +10,7 @@ jest.mock('../db-pg', () => ({
 jest.mock('./websocket', () => ({ broadcast: jest.fn() }));
 
 const db = require('../db-pg');
-const { sameSubnet24, pickWolRelay, wakeMachine, WolError } = require('./wolRelay');
+const { sameSubnet24, planWol, pickWolRelay, wakeMachine, WolError } = require('./wolRelay');
 
 const mk = (over) => ({
   id: 'x', status: 'online', location: 'Escritorio', ip_interno: '192.168.17.20',
@@ -121,6 +121,56 @@ describe('pickWolRelay: IPs correntes do ALVO (ip_interno velho)', () => {
   });
 });
 
+describe('pickWolRelay: so IP privado RFC1918 e LAN', () => {
+  const real = (l) => JSON.stringify({ ips: JSON.stringify(l) });
+  const pair = (a, b) => [
+    mk({ id: 'r', ip_interno: '', last_metrics: real(a) }),
+    mk({ id: 't', status: 'offline', ip_interno: '', last_metrics: real(b) }),
+  ];
+  it.each([['26.1.2.3'], ['25.4.5.6'], ['8.8.8.8']])('so %s em comum => null', (ip) => {
+    const [r, t] = pair([ip], [ip]);
+    expect(pickWolRelay(t, [r, t])).toBeNull();
+  });
+  it('10.x e 172.16/12 contam como LAN', () => {
+    const [r, t] = pair(['10.8.0.5'], ['10.8.0.9']);
+    expect(pickWolRelay(t, [r, t]).id).toBe('r');
+    const [r2, t2] = pair(['172.20.1.5'], ['172.20.1.9']);
+    expect(pickWolRelay(t2, [r2, t2]).id).toBe('r');
+  });
+  it('172.32.x nao e privado', () => {
+    const [r, t] = pair(['172.32.1.5'], ['172.32.1.9']);
+    expect(pickWolRelay(t, [r, t])).toBeNull();
+  });
+});
+
+describe('planWol: placa principal e broadcast', () => {
+  const real = (l) => JSON.stringify({ ips: JSON.stringify(l) });
+  const target = mk({ id: 't', status: 'offline', location: 'Plaza', ip_interno: '', last_metrics: real(['192.168.10.151', '192.168.0.5']) });
+  it('prefere relay na /24 da placa principal mesmo listado depois', () => {
+    const home = mk({ id: 'home', location: 'Plaza', ip_interno: '', last_metrics: real(['192.168.0.9']) });
+    const boh = mk({ id: 'boh', location: 'Plaza', ip_interno: '', last_metrics: real(['192.168.10.253']) });
+    expect(planWol(target, [home, boh, target]).relay.id).toBe('boh');
+  });
+  it('empate de score mantem o primeiro da lista', () => {
+    const a = mk({ id: 'a', location: 'Plaza', ip_interno: '', last_metrics: real(['192.168.10.1']) });
+    const b = mk({ id: 'b', location: 'Plaza', ip_interno: '', last_metrics: real(['192.168.10.2']) });
+    expect(planWol(target, [a, b, target]).relay.id).toBe('a');
+  });
+  it('primeiro IP cru do relay casa => broadcast null', () => {
+    const boh = mk({ id: 'boh', location: 'Plaza', ip_interno: '', last_metrics: real(['192.168.10.253']) });
+    expect(planWol(target, [boh, target])).toEqual({ relay: boh, broadcast: null });
+  });
+  it('placa casada nao e a primeira crua => broadcast da /24', () => {
+    const t = mk({ id: 't', status: 'offline', ip_interno: '', last_metrics: real(['192.168.17.5']) });
+    const r = mk({ id: 'r', ip_interno: '', last_metrics: real(['100.67.84.67', '192.168.17.252']) });
+    expect(planWol(t, [r, t]).broadcast).toBe('192.168.17.255');
+  });
+  it('sem relay => null', () => {
+    expect(planWol(target, [target])).toBeNull();
+    expect(planWol(null, [])).toBeNull();
+  });
+});
+
 describe('wakeMachine', () => {
   const target = mk({ id: 'kione', status: 'offline', ip_interno: '192.168.17.214' });
   const relay  = mk({ id: 'ESC-02', ip_interno: '192.168.17.20', mac: '11:22:33:44:55:66' });
@@ -174,5 +224,20 @@ describe('wakeMachine: IP corrente do alvo', () => {
     db.getAllMachines.mockResolvedValue([listRow, relay]);
     db.createCommand.mockResolvedValue('cmd-2');
     expect((await wakeMachine('kione')).relayId).toBe('ESC-02');
+  });
+});
+
+describe('wakeMachine: broadcast', () => {
+  it('inclui broadcast nos params quando o relay casa por placa secundaria', async () => {
+    jest.clearAllMocks();
+    const real = (l) => JSON.stringify({ ips: JSON.stringify(l) });
+    const t = mk({ id: 'kione', status: 'offline', last_metrics: real(['192.168.17.214']) });
+    const r = mk({ id: 'ESC-02', last_metrics: real(['100.67.84.67', '192.168.17.20']) });
+    db.getMachineById.mockResolvedValue(t);
+    db.getAllMachines.mockResolvedValue([t, r]);
+    db.createCommand.mockResolvedValue('cmd-3');
+    await wakeMachine('kione');
+    expect(db.createCommand).toHaveBeenCalledWith('ESC-02', 'wol',
+      { mac: t.mac, targetId: 'kione', broadcast: '192.168.17.255' });
   });
 });
