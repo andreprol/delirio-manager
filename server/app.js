@@ -26,6 +26,7 @@ const watchlistRoutes = require('./routes/watchlist');
 const activityRoutes  = require('./routes/activity');
 const liveRoutes      = require('./routes/live');
 const pontoRemotoRoutes = require('./routes/pontoRemoto');
+const meuPcRoutes = require('./routes/meuPc');
 const healthzRoutes    = require('./routes/healthz');
 const ipBlockRoutes    = require('./routes/ipBlock');
 
@@ -168,6 +169,12 @@ if (process.env.FEATURE_PONTO_REMOTO === 'true') {
   // fluxo dos relógios Henry Hexa físicos. Login/clock-in usam sessão própria
   // de funcionário (employeeAuth); rotas /admin/* usam X-Admin-Secret (adminAuth).
   app.use('/api/ponto-remoto', pontoRemotoRoutes);
+}
+
+if (process.env.FEATURE_MEU_PC === 'true') {
+  // Pagina "PC do Escritorio": link pessoal (Bearer) liga/reinicia uma unica
+  // maquina; rotas /admin/* usam X-Admin-Secret (adminAuth).
+  app.use('/api/meu-pc', meuPcRoutes);
 }
 
 if (process.env.FEATURE_IP_BLOCK === 'true') {
