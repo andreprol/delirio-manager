@@ -40,6 +40,7 @@
   .msg.erro { color: var(--red); }
   .msg.ok { color: var(--green); }
   .dica { margin: 22px 0 0; color: var(--muted); font-size: 18px; }
+  #btnRetry { background: var(--blue); color: #fff; }
   .hidden { display: none; }
 </style>
 </head>
@@ -54,6 +55,7 @@
     <p class="dica">Depois de ligar, espere uns 2 minutos e entre no RDP.</p>
   </div>
 
+  <button id="btnRetry" type="button" class="hidden">Tentar de novo</button>
   <p id="msg" class="msg" role="status" aria-live="polite"></p>
 </div>
 
@@ -63,12 +65,14 @@
 
   var INVALIDO = 'Link inválido. Peça um novo ao André.';
   var POLL_MS = 5000;
+  var REINICIO_MS = 2 * 60 * 1000;
   var POLL_MAX_MS = 3 * 60 * 1000;
 
   // Token so em memoria (vem do hash); nunca vai pra storage, query ou console.
   var token = (function () {
     var m = /(?:^#|&)t=([^&]+)/.exec(location.hash);
-    return m ? decodeURIComponent(m[1]) : '';
+    if (!m) return '';
+    try { return decodeURIComponent(m[1]); } catch (e) { return ''; }
   })();
 
   var elPainel = document.getElementById('painel');
@@ -76,6 +80,7 @@
   var elMsg = document.getElementById('msg');
   var btnLigar = document.getElementById('btnLigar');
   var btnReiniciar = document.getElementById('btnReiniciar');
+  var btnRetry = document.getElementById('btnRetry');
 
   var online = null;      // true | false | null (desconhecido)
   var ocupado = false;    // requisicao ou espera em andamento
@@ -127,17 +132,28 @@
     if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
   }
 
+  // Falha ao ler o status: mostra o erro; se ainda nao sabemos o estado,
+  // oferece "Tentar de novo" (senao os botoes ficariam mortos).
+  function falhaStatus(texto) {
+    mostrarMsg(texto, 'erro');
+    if (online === null) {
+      elEstado.textContent = 'Não consegui verificar o PC.';
+      btnRetry.classList.remove('hidden');
+    }
+  }
+
   function atualizarStatus() {
     return chamar('GET', 'status').then(function (r) {
       if (r.status === 401) { linkInvalido(); return null; }
       if (r.status === 200 && typeof r.body.online === 'boolean') {
         online = r.body.online;
+        btnRetry.classList.add('hidden');
         return online;
       }
-      mostrarMsg(r.body.erro || ERRO_REDE, 'erro');
+      falhaStatus(r.body.erro || ERRO_REDE);
       return null;
     }, function () {
-      mostrarMsg(ERRO_REDE, 'erro');
+      falhaStatus(ERRO_REDE);
       return null;
     });
   }
@@ -191,9 +207,15 @@
   btnReiniciar.addEventListener('click', function () {
     if (!confirm('O PC vai reiniciar e o seu acesso remoto vai cair. Salve o que estiver aberto. Reiniciar agora?')) return;
     acao('reiniciar', function () {
-      esperarEstado(30000, 'Reiniciando... aguarde uns 2 minutos e entre no RDP de novo.',
-        'Pronto! O PC voltou. Agora pode entrar no RDP.',
-        'O PC demorou para voltar. Chame o André.');
+      // O status vem do heartbeat e pode nunca mostrar "desligado" num reinicio
+      // curto: nao afirmamos que voltou; so liberamos os botoes e atualizamos.
+      mostrarMsg('Reiniciando... aguarde uns 2 minutos e entre no RDP de novo.');
+      setTimeout(function () {
+        atualizarStatus().then(function () {
+          if (!token) return;
+          ocupado = false; render(); mostrarMsg('');
+        });
+      }, REINICIO_MS);
     });
   });
 
@@ -204,7 +226,14 @@
 
   elPainel.classList.remove('hidden');
   render();
-  atualizarStatus().then(function () { render(); });
+  function carregarStatus() {
+    btnRetry.classList.add('hidden');
+    mostrarMsg('');
+    render();
+    atualizarStatus().then(function () { render(); });
+  }
+  btnRetry.addEventListener('click', carregarStatus);
+  carregarStatus();
 })();
 </script>
 </body>
