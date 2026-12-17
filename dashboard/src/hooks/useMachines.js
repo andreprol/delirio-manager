@@ -124,24 +124,14 @@ export function useMachines() {
   }, [])
 
   const wolMachine = useCallback(async (targetId) => {
-    const target = machines.find(m => m.id === targetId)
-    if (!target) throw new Error('Máquina não encontrada')
-    if (!target.mac) throw new Error('MAC ainda não registrado — aguarde o próximo heartbeat e tente novamente')
-
-    const relay = machines.find(m =>
-      m.id !== targetId &&
-      m.location === target.location &&
-      m.status === 'online'
-    )
-    if (!relay) throw new Error('Nenhuma máquina online no mesmo grupo para retransmitir o sinal')
-
-    await api.sendCommand(relay.id, 'wol', { mac: target.mac, targetId })
+    // Relay e validacoes (MAC, IP, rede) sao decididos no servidor; erro vem em Error.message
+    await api.wakeMachine(targetId)
 
     // Atualiza badge da target imediatamente sem esperar poll de 30s
     setMachines(prev => prev.map(m =>
       m.id === targetId ? { ...m, wolStatus: 'testing' } : m
     ))
-  }, [machines, setMachines])
+  }, [setMachines])
 
   const moveMachineToGroup = useCallback(async (machineId, groupName) => {
     await api.updateMachine(machineId, { location: groupName })

@@ -3,7 +3,7 @@
 const express        = require('express');
 const router         = express.Router();
 const db             = require('../db-pg');
-const { markWolTesting } = require('../services/wolRelay');
+const { markWolTesting, wakeMachine, WolError } = require('../services/wolRelay');
 const { adminAuth }  = require('../middleware/adminAuth');
 const { asyncHandler } = require('../middleware/asyncHandler');
 
@@ -108,6 +108,28 @@ router.post('/:id/commands', asyncHandler(async (req, res) => {
     res.status(201).json({ commandId, machineId: machine.id, type, status: 'pending' });
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+}));
+
+// Mensagens mostradas ao operador (o servico guarda textos internos sem acento)
+const WOL_MESSAGES = {
+  NOT_FOUND:      'Máquina não encontrada',
+  NO_RELAY:       'Nenhuma máquina online na mesma rede para retransmitir o sinal',
+  NO_MAC:         'MAC ainda não registrado — aguarde o próximo heartbeat',
+  NO_TARGET_IP:   'IP interno ainda não registrado',
+  ALREADY_ONLINE: 'Máquina já está online',
+};
+
+// POST /api/machines/:id/wol
+// O servidor escolhe o relay (mesmo grupo + mesma /24 do alvo) e envia o magic packet
+router.post('/:id/wol', asyncHandler(async (req, res) => {
+  try {
+    const { commandId, relayId } = await wakeMachine(req.params.id);
+    res.status(201).json({ commandId, relayId, targetId: req.params.id });
+  } catch (err) {
+    if (!(err instanceof WolError)) throw err;
+    const status = err.code === 'NOT_FOUND' ? 404 : 409;
+    res.status(status).json({ error: WOL_MESSAGES[err.code] || err.message, code: err.code });
   }
 }));
 

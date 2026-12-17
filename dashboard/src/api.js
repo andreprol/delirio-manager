@@ -64,6 +64,9 @@ export const api = {
   updateMachine:  (id, data) => request('PUT',    `/api/machines/${id}`, data),
   deleteMachine:  (id)       => request('DELETE', `/api/machines/${id}`),
 
+  // Wake-on-LAN: o servidor escolhe o relay (mesma rede do alvo)
+  wakeMachine: (id) => request('POST', `/api/machines/${id}/wol`),
+
   // Commands
   sendCommand: (id, type, params, confirm) =>
     request('POST', `/api/machines/${id}/commands`, { type, params, confirm }),
