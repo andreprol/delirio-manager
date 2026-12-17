@@ -84,9 +84,15 @@ const selfServiceAuth = safe(async (req, res, next) => {
   next();
 });
 
+// Auditoria best-effort: roda DEPOIS da acao enfileirada, entao falha aqui nao
+// pode virar 500 (o cliente tentaria de novo e duplicaria WoL/reboot).
 async function registrar(req, tipo, texto) {
-  await db.touchSelfServiceLink(req.link.id);
-  await db.addEvent(req.machine.id, tipo, `${texto} por ${req.link.label} (PC do Escritório)`);
+  try {
+    await db.touchSelfServiceLink(req.link.id);
+    await db.addEvent(req.machine.id, tipo, `${texto} por ${req.link.label} (PC do Escritório)`);
+  } catch (err) {
+    logger.warn('[meu-pc] falha ao registrar auditoria apos acao enfileirada', { tipo, error: err.message });
+  }
 }
 
 // GET /api/meu-pc/status
@@ -136,9 +142,10 @@ router.post('/reiniciar', selfServiceAuth, safe(async (req, res) => {
 // ─── Admin ──────────────────────────────────────────────────────────────────
 // POST /api/meu-pc/admin/links { label, machineId } => 201 { id, url } (token so aqui)
 router.post('/admin/links', adminAuth, safe(async (req, res) => {
-  const label = typeof req.body?.label === 'string' ? req.body.label.trim() : '';
+  const label = typeof req.body?.label === 'string' ? req.body.label.trim().slice(0, 80) : '';
   const machineId = req.body?.machineId;
   if (!label) return res.status(400).json({ error: 'label é obrigatório' });
+  if (!req.hostname) return res.status(500).json({ error: 'Host da requisição ausente' });
   if (!machineId || !(await db.getMachineById(machineId))) {
     return res.status(404).json({ error: 'Máquina não encontrada' });
   }

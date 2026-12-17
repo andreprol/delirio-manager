@@ -34,11 +34,12 @@ const MSG_INVALID = 'Link inválido. Peça um novo ao André.';
 const TOKEN = 'tok-abc';
 const LINK = { id: 7, label: 'Kione', machine_id: 'm-1' };
 
-let app;
+let app, logger;
 beforeEach(() => {
   jest.resetModules();
   jest.clearAllMocks();
   db = require('../db-pg');
+  logger = require('../services/logger');
   ({ wakeMachine, WolError } = require('../services/wolRelay'));
   const router = require('./meuPc');
   app = express();
@@ -127,6 +128,18 @@ describe('POST /ligar', () => {
     expect(db.addEvent).toHaveBeenCalledWith('m-1', 'self_service_ligar', 'Ligar pedido por Kione (PC do Escritório)');
     expect(db.touchSelfServiceLink).toHaveBeenCalledWith(7);
   });
+  test('addEvent falha DEPOIS do WoL enfileirado => 202 mesmo assim (1 wake)', async () => {
+    db.addEvent.mockRejectedValue(new Error('pg: caiu'));
+    const res = await auth(request(app).post('/api/meu-pc/ligar'));
+    expect(res.status).toBe(202);
+    expect(wakeMachine).toHaveBeenCalledTimes(1);
+    expect(logger.warn).toHaveBeenCalled();
+  });
+  test('touchSelfServiceLink falha => 202', async () => {
+    db.touchSelfServiceLink.mockRejectedValue(new Error('pg: caiu'));
+    const res = await auth(request(app).post('/api/meu-pc/ligar'));
+    expect(res.status).toBe(202);
+  });
   test('online => 409 e nao chama wake', async () => {
     setStatus('online');
     const res = await auth(request(app).post('/api/meu-pc/ligar'));
@@ -177,6 +190,14 @@ describe('POST /reiniciar', () => {
     expect(db.createCommand).toHaveBeenCalledWith('m-1', 'reboot', {});
     expect(db.addEvent).toHaveBeenCalledWith('m-1', 'self_service_reiniciar', 'Reinício pedido por Kione (PC do Escritório)');
   });
+  test('addEvent falha DEPOIS do comando enfileirado => 202 mesmo assim (1 comando)', async () => {
+    setStatus('online');
+    db.addEvent.mockRejectedValue(new Error('pg: caiu'));
+    const res = await auth(request(app).post('/api/meu-pc/reiniciar'));
+    expect(res.status).toBe(202);
+    expect(db.createCommand).toHaveBeenCalledTimes(1);
+    expect(logger.warn).toHaveBeenCalled();
+  });
   test('offline => 409', async () => {
     const res = await auth(request(app).post('/api/meu-pc/reiniciar'));
     expect(res.status).toBe(409);
@@ -222,6 +243,22 @@ describe('admin', () => {
     const arg = db.createSelfServiceLink.mock.calls[0][0];
     expect(arg).toEqual({ label: 'Kione', machineId: 'm-1', tokenHash: expect.stringMatching(/^[0-9a-f]{64}$/) });
     expect(res.body.url).not.toContain(arg.tokenHash);
+  });
+  test('label longa e cortada em 80 chars', async () => {
+    db.createSelfServiceLink.mockResolvedValue({ id: 4 });
+    const res = await adm(request(app).post('/api/meu-pc/admin/links')).set('Host', 'dm.exemplo.com')
+      .send({ label: 'x'.repeat(200), machineId: 'm-1' });
+    expect(res.status).toBe(201);
+    expect(db.createSelfServiceLink.mock.calls[0][0].label).toHaveLength(80);
+  });
+  test('hostname vazio => 500 {error} e nada criado', async () => {
+    const hn = jest.spyOn(app.request, 'hostname', 'get').mockReturnValue('');
+    try {
+      const res = await adm(request(app).post('/api/meu-pc/admin/links')).send({ label: 'K', machineId: 'm-1' });
+      expect(res.status).toBe(500);
+      expect(res.body.error).toBeTruthy();
+      expect(db.createSelfServiceLink).not.toHaveBeenCalled();
+    } finally { hn.mockRestore(); }
   });
   test('maquina inexistente => 404; sem label => 400', async () => {
     db.getMachineById.mockResolvedValue(null);

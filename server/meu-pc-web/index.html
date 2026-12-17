@@ -83,6 +83,7 @@
   var btnRetry = document.getElementById('btnRetry');
 
   var online = null;      // true | false | null (desconhecido)
+  var statusFalhou = false; // 1a leitura de status falhou (online segue null)
   var ocupado = false;    // requisicao ou espera em andamento
   var pollTimer = null;
 
@@ -94,7 +95,7 @@
   function render() {
     if (online === null) {
       elEstado.className = 'estado carregando';
-      elEstado.textContent = 'Verificando...';
+      elEstado.textContent = statusFalhou ? 'Não consegui verificar o PC.' : 'Verificando...';
     } else if (online) {
       elEstado.className = 'estado ligado';
       elEstado.textContent = '● Ligado';
@@ -137,7 +138,8 @@
   function falhaStatus(texto) {
     mostrarMsg(texto, 'erro');
     if (online === null) {
-      elEstado.textContent = 'Não consegui verificar o PC.';
+      statusFalhou = true;
+      render();
       btnRetry.classList.remove('hidden');
     }
   }
@@ -147,6 +149,7 @@
       if (r.status === 401) { linkInvalido(); return null; }
       if (r.status === 200 && typeof r.body.online === 'boolean') {
         online = r.body.online;
+        statusFalhou = false;
         btnRetry.classList.add('hidden');
         return online;
       }
@@ -229,6 +232,7 @@
   function carregarStatus() {
     btnRetry.classList.add('hidden');
     mostrarMsg('');
+    statusFalhou = false; // nova tentativa: volta a 'Verificando...' ate a resposta
     render();
     atualizarStatus().then(function () { render(); });
   }
