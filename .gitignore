@@ -100,3 +100,5 @@ agent/driver-idd/**/.vs/
 agent/driver-idd/**/obj/
 agent/driver-idd/**/*.pdb
 agent/driver-idd/**/*.cer
+
+tools/instalador-meu-pc/dist/
