@@ -162,7 +162,14 @@ contorna a proteção: responde erro "chame o André" (KIONE-ESC hoje não deve 
 - Hook de segurança: comandos que leem `.secrets/admin-secret.txt` e chamam a API (ex.: criar o link
   da Kione) rodam no terminal do André, não pelo Claude Code.
 - Deploy do servidor pelo caminho normal (PM2 via `safe-restart.sh`, nunca `pm2 restart`). O agent
-  não muda, então não há release do agent nem do dashboard.
+  não muda, então não há release do agent. O dashboard MUDA (`useMachines`/`api`), então
+  `release:auto` é obrigatório, DEPOIS do deploy do servidor.
+- Ordem de deploy:
+  1. `migrate:up` ANTES do `safe-restart.sh` (rekey/dedup referenciam `self_service_links`
+     independente da flag).
+  2. Deploy do servidor (`bash /opt/dt-manager/infra/safe-restart.sh`).
+  3. Verificar um `POST /api/machines/<id>/wol` real (relay escolhido no servidor) antes do release.
+  4. Só então `npm run release:auto` do dashboard.
 
 ## Fica a critério de quem construir
 
