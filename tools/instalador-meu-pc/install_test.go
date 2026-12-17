@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -45,12 +47,15 @@ func TestShortcutContent(t *testing.T) {
 }
 
 type fakeRunner struct {
-	calls     []string
-	failOn    string         // prefixo da chamada que falha
-	stopSeq   []ServiceState // estados devolvidos antes do -install (vazio = Stopped)
-	startSeq  []ServiceState // estados devolvidos depois do -install (vazio = Running)
-	installed bool
+	calls       []string
+	failOn      string         // prefixo da chamada que falha
+	stopSeq     []ServiceState // estados devolvidos antes do -install (vazio = Stopped)
+	startSeq    []ServiceState // estados devolvidos depois do -install (vazio = Running)
+	installed   bool
+	versionJSON string // corpo de /api/update/version; vazio = sha256 correto de "exe"
 }
+
+func sysExe(name string) string { return systemExe(name) }
 
 func (f *fakeRunner) Run(name string, args ...string) error {
 	c := "run:" + name + " " + strings.Join(args, " ")
@@ -69,6 +74,14 @@ func (f *fakeRunner) Download(url, dest string) error {
 	f.calls = append(f.calls, c)
 	if f.failOn != "" && strings.HasPrefix(c, f.failOn) {
 		return errors.New("falhou")
+	}
+	if strings.HasSuffix(url, "/api/update/version") {
+		body := f.versionJSON
+		if body == "" {
+			sum := sha256.Sum256([]byte("exe"))
+			body = `{"version":"1.0.0","sha256":"` + hex.EncodeToString(sum[:]) + `"}`
+		}
+		return os.WriteFile(dest, []byte(body), 0o644)
 	}
 	return os.WriteFile(dest, []byte("exe"), 0o644)
 }
@@ -112,7 +125,8 @@ func TestRunInstallOrder(t *testing.T) {
 	want := []string{
 		"download:" + srv + "/health",
 		"download:" + srv + "/downloads/delirio-agent.exe",
-		"run:sc stop DelirioAgent",
+		"download:" + srv + "/api/update/version",
+		"run:" + sysExe("sc.exe") + " stop DelirioAgent",
 		"svc:DelirioAgent", // Running
 		"svc:DelirioAgent", // StopPending: ainda espera
 		"svc:DelirioAgent", // Stopped
@@ -149,7 +163,7 @@ func TestStopWaitTimeoutKillsProcess(t *testing.T) {
 	if err := runInstall(f, cfg); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(strings.Join(f.calls, "\n"), "run:taskkill /F /IM delirio-agent.exe") {
+	if !strings.Contains(strings.Join(f.calls, "\n"), "run:"+sysExe("taskkill.exe")+" /F /IM delirio-agent.exe") {
 		t.Fatal("deveria matar o processo depois do prazo")
 	}
 }
@@ -186,7 +200,7 @@ func TestRunInstallDownloadFails(t *testing.T) {
 		t.Fatalf("erro esperado citando o passo, got %v", err)
 	}
 	for _, c := range f.calls {
-		if strings.Contains(c, "-install") || strings.Contains(c, "sc stop") || strings.HasPrefix(c, "svc:") {
+		if strings.Contains(c, "-install") || strings.Contains(c, "sc.exe") || strings.HasPrefix(c, "svc:") {
 			t.Fatalf("nao devia parar nem instalar: %v", f.calls)
 		}
 	}
@@ -218,5 +232,56 @@ func TestRunInstallServiceNotRunning(t *testing.T) {
 	}
 	if _, e := os.Stat(filepath.Join(cfg.DesktopDir, "PC do Escritório.url")); e == nil {
 		t.Fatal("atalho nao devia ser criado")
+	}
+}
+
+func TestSystemExeUsesSystemRoot(t *testing.T) {
+	t.Setenv("SystemRoot", `D:\Win`)
+	if got, want := systemExe("sc.exe"), filepath.Join(`D:\Win`, "System32", "sc.exe"); got != want {
+		t.Fatalf("got %q want %q", got, want)
+	}
+	t.Setenv("SystemRoot", "")
+	if got, want := systemExe("sc.exe"), filepath.Join(`C:\Windows`, "System32", "sc.exe"); got != want {
+		t.Fatalf("fallback: got %q want %q", got, want)
+	}
+}
+
+func TestRunInstallSHAMismatchStopsBeforeTouchingAgent(t *testing.T) {
+	cfg := testCfg(t)
+	f := &fakeRunner{versionJSON: `{"version":"1.0.0","sha256":"` + strings.Repeat("0", 64) + `"}`}
+	err := runInstall(f, cfg)
+	if err == nil || !strings.Contains(err.Error(), "conferir o agente") {
+		t.Fatalf("got %v", err)
+	}
+	for _, c := range f.calls {
+		if strings.HasPrefix(c, "run:") || strings.HasPrefix(c, "svc:") {
+			t.Fatalf("nao devia parar nem instalar: %v", f.calls)
+		}
+	}
+	if _, e := os.Stat(filepath.Join(cfg.InstallDir, "delirio-agent.exe")); e == nil {
+		t.Fatal("exe nao devia ser instalado")
+	}
+}
+
+func TestRunInstallEmptySHASkipsCheck(t *testing.T) {
+	cfg := testCfg(t)
+	os.MkdirAll(cfg.DesktopDir, 0o755)
+	f := &fakeRunner{versionJSON: `{"version":"1.0.0","sha256":""}`}
+	if err := runInstall(f, cfg); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRunInstallVersionFetchFailsStops(t *testing.T) {
+	cfg := testCfg(t)
+	f := &fakeRunner{failOn: "download:" + srv + "/api/update"}
+	err := runInstall(f, cfg)
+	if err == nil || !strings.Contains(err.Error(), "conferir o agente") {
+		t.Fatalf("got %v", err)
+	}
+	for _, c := range f.calls {
+		if strings.HasPrefix(c, "run:") {
+			t.Fatalf("nao devia rodar nada: %v", f.calls)
+		}
 	}
 }

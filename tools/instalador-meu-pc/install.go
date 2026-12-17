@@ -1,6 +1,9 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -89,11 +92,54 @@ func copyFile(src, dst string) error {
 	return out.Close()
 }
 
+// systemExe resolve um utilitário do Windows por caminho absoluto em System32
+// (o instalador roda elevado: não depender do PATH evita sequestro por exe falso).
+func systemExe(name string) string {
+	root := os.Getenv("SystemRoot")
+	if root == "" {
+		root = `C:\Windows`
+	}
+	return filepath.Join(root, "System32", name)
+}
+
+// verifyAgentSHA confere o exe baixado contra o sha256 publicado em
+// /api/update/version (o mesmo arquivo que /downloads/delirio-agent.exe serve).
+// sha256 vazio no servidor = nada a conferir (não bloqueia).
+func verifyAgentSHA(r Runner, cfg Config, work, exePath string) error {
+	vpath := filepath.Join(work, "version.json")
+	if err := r.Download(cfg.ServerURL+"/api/update/version", vpath); err != nil {
+		return fmt.Errorf("não consegui ler a versão publicada: %w", err)
+	}
+	raw, err := os.ReadFile(vpath)
+	if err != nil {
+		return err
+	}
+	var info struct {
+		SHA256 string `json:"sha256"`
+	}
+	if err := json.Unmarshal(raw, &info); err != nil {
+		return fmt.Errorf("versão publicada ilegível: %w", err)
+	}
+	want := strings.ToLower(strings.TrimSpace(info.SHA256))
+	if want == "" {
+		return nil
+	}
+	data, err := os.ReadFile(exePath)
+	if err != nil {
+		return err
+	}
+	sum := sha256.Sum256(data)
+	if got := hex.EncodeToString(sum[:]); got != want {
+		return fmt.Errorf("sha256 do agente baixado não confere")
+	}
+	return nil
+}
+
 // stopOldAgent para o serviço (se existir) e espera ele chegar em Stopped (ou não existir)
 // por até 15s. Só mata o processo se estourar o prazo, para não matar no meio do stop
 // (o serviço tem failure-restart e voltaria travando o exe).
 func stopOldAgent(r Runner, cfg Config) {
-	_ = r.Run("sc", "stop", serviceName) // "não existe" é normal em instalação nova
+	_ = r.Run(systemExe("sc.exe"), "stop", serviceName) // "não existe" é normal em instalação nova
 	stopped := false
 	for i := 0; i < waitPolls; i++ {
 		st, err := r.ServiceState(serviceName)
@@ -104,7 +150,7 @@ func stopOldAgent(r Runner, cfg Config) {
 		cfg.Sleep(500 * time.Millisecond)
 	}
 	if !stopped {
-		_ = r.Run("taskkill", "/F", "/IM", agentExeName)
+		_ = r.Run(systemExe("taskkill.exe"), "/F", "/IM", agentExeName)
 	}
 	cfg.Sleep(time.Second)
 }
@@ -128,6 +174,11 @@ func runInstall(r Runner, cfg Config) error {
 	tmpExe := filepath.Join(work, agentExeName)
 	if err := r.Download(cfg.ServerURL+"/downloads/"+agentExeName, tmpExe); err != nil {
 		return &stepError{"baixar o agente", err}
+	}
+
+	// Confere a integridade ANTES de parar o agente antigo (o novo roda como LocalSystem).
+	if err := verifyAgentSHA(r, cfg, work, tmpExe); err != nil {
+		return &stepError{"conferir o agente", err}
 	}
 
 	stopOldAgent(r, cfg)

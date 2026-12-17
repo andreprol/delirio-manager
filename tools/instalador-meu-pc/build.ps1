@@ -1,8 +1,13 @@
 param(
-    [Parameter(Mandatory = $true)][string]$LinkUrl,
+    [string]$LinkUrl,
     [string]$ServerUrl = "https://dt-manager.brazilsouth.cloudapp.azure.com"
 )
 $ErrorActionPreference = "Stop"
+
+# Sem -LinkUrl: pergunta aqui (o token nao fica no historico do PSReadLine).
+if (-not $LinkUrl) {
+    $LinkUrl = Read-Host "Link pessoal (https://<servidor>/meu-pc/#t=<token>)"
+}
 
 # Mesma regra do validateConfig (install.go): ambos https, link = server + /meu-pc/#t=<token>
 $prefix = "$ServerUrl/meu-pc/#t="
