@@ -175,6 +175,8 @@ if (process.env.FEATURE_MEU_PC === 'true') {
   // Pagina "PC do Escritorio": link pessoal (Bearer) liga/reinicia uma unica
   // maquina; rotas /admin/* usam X-Admin-Secret (adminAuth).
   app.use('/api/meu-pc', meuPcRoutes);
+  // Pagina estatica (sem build step); o token vai no hash (#t=...), nunca no servidor.
+  app.use('/meu-pc', express.static(path.join(__dirname, 'meu-pc-web')));
 }
 
 if (process.env.FEATURE_IP_BLOCK === 'true') {

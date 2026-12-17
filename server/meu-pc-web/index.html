@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Seu PC do Escritório</title>
+<style>
+  :root {
+    --bg: #0f0f19; --card: #181c20; --border: #1e1e30;
+    --text: #e5e7eb; --muted: #94a3b8;
+    --blue: #3b82f6; --green: #4ade80; --red: #f87171; --orange: #fb923c;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    font-size: 18px; line-height: 1.4;
+    display: flex; align-items: flex-start; justify-content: center;
+    padding: 24px 16px;
+  }
+  .card {
+    width: 100%; max-width: 460px; background: var(--card);
+    border: 1px solid var(--border); border-radius: 14px; padding: 24px;
+  }
+  h1 { font-size: 26px; margin: 0 0 16px; }
+  .estado { font-size: 24px; font-weight: 700; margin: 0 0 20px; }
+  .estado.ligado { color: var(--green); }
+  .estado.desligado { color: var(--red); }
+  .estado.carregando { color: var(--muted); }
+  button {
+    display: block; width: 100%; min-height: 64px; margin-top: 14px;
+    border: none; border-radius: 12px; padding: 16px;
+    font-size: 22px; font-weight: 700; cursor: pointer;
+  }
+  button:disabled { opacity: 0.35; cursor: not-allowed; }
+  #btnLigar { background: var(--green); color: #052e16; }
+  #btnReiniciar { background: var(--orange); color: #431407; }
+  .msg { margin: 18px 0 0; font-size: 19px; min-height: 1.4em; }
+  .msg.erro { color: var(--red); }
+  .msg.ok { color: var(--green); }
+  .dica { margin: 22px 0 0; color: var(--muted); font-size: 18px; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>Seu PC do Escritório</h1>
+
+  <div id="painel" class="hidden">
+    <p id="estado" class="estado carregando">Verificando...</p>
+    <button id="btnLigar" type="button" disabled>LIGAR</button>
+    <button id="btnReiniciar" type="button" disabled>REINICIAR</button>
+    <p class="dica">Depois de ligar, espere uns 2 minutos e entre no RDP.</p>
+  </div>
+
+  <p id="msg" class="msg" role="status" aria-live="polite"></p>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  var INVALIDO = 'Link inválido. Peça um novo ao André.';
+  var POLL_MS = 5000;
+  var POLL_MAX_MS = 3 * 60 * 1000;
+
+  // Token so em memoria (vem do hash); nunca vai pra storage, query ou console.
+  var token = (function () {
+    var m = /(?:^#|&)t=([^&]+)/.exec(location.hash);
+    return m ? decodeURIComponent(m[1]) : '';
+  })();
+
+  var elPainel = document.getElementById('painel');
+  var elEstado = document.getElementById('estado');
+  var elMsg = document.getElementById('msg');
+  var btnLigar = document.getElementById('btnLigar');
+  var btnReiniciar = document.getElementById('btnReiniciar');
+
+  var online = null;      // true | false | null (desconhecido)
+  var ocupado = false;    // requisicao ou espera em andamento
+  var pollTimer = null;
+
+  function mostrarMsg(texto, tipo) {
+    elMsg.textContent = texto || '';
+    elMsg.className = 'msg' + (tipo ? ' ' + tipo : '');
+  }
+
+  function render() {
+    if (online === null) {
+      elEstado.className = 'estado carregando';
+      elEstado.textContent = 'Verificando...';
+    } else if (online) {
+      elEstado.className = 'estado ligado';
+      elEstado.textContent = '● Ligado';
+    } else {
+      elEstado.className = 'estado desligado';
+      elEstado.textContent = '● Desligado';
+    }
+    btnLigar.disabled = ocupado || online !== false;
+    btnReiniciar.disabled = ocupado || online !== true;
+  }
+
+  function linkInvalido() {
+    stopPoll();
+    token = '';
+    elPainel.classList.add('hidden');
+    mostrarMsg(INVALIDO, 'erro');
+  }
+
+  // Devolve { status, body }. Rede fora do ar vira erro amigavel.
+  function chamar(metodo, caminho) {
+    return fetch('/api/meu-pc/' + caminho, {
+      method: metodo,
+      headers: { Authorization: 'Bearer ' + token },
+      cache: 'no-store'
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (body) {
+        return { status: r.status, body: body };
+      });
+    });
+  }
+
+  var ERRO_REDE = 'Não consegui falar com o servidor. Tente de novo em instantes.';
+
+  function stopPoll() {
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+  }
+
+  function atualizarStatus() {
+    return chamar('GET', 'status').then(function (r) {
+      if (r.status === 401) { linkInvalido(); return null; }
+      if (r.status === 200 && typeof r.body.online === 'boolean') {
+        online = r.body.online;
+        return online;
+      }
+      mostrarMsg(r.body.erro || ERRO_REDE, 'erro');
+      return null;
+    }, function () {
+      mostrarMsg(ERRO_REDE, 'erro');
+      return null;
+    });
+  }
+
+  // Consulta o status a cada 5 s ate o PC ficar online (so vale depois de
+  // minEsperaMs: no Reiniciar ainda aparece "ligado" antes de desligar) ou 3 min.
+  function esperarEstado(minEsperaMs, textoAguardando, textoOk, textoFalha) {
+    var inicio = Date.now();
+    ocupado = true;
+    render();
+    mostrarMsg(textoAguardando);
+
+    function ciclo() {
+      atualizarStatus().then(function (atual) {
+        if (!token) return; // link ficou invalido
+        if (atual === true && Date.now() - inicio >= minEsperaMs) {
+          ocupado = false; render(); mostrarMsg(textoOk, 'ok'); return;
+        }
+        if (Date.now() - inicio >= POLL_MAX_MS) {
+          ocupado = false; render(); mostrarMsg(textoFalha, 'erro'); return;
+        }
+        render();
+        mostrarMsg(textoAguardando);
+        pollTimer = setTimeout(ciclo, POLL_MS);
+      });
+    }
+    pollTimer = setTimeout(ciclo, POLL_MS);
+  }
+
+  function acao(caminho, aoSucesso) {
+    ocupado = true; render(); mostrarMsg('Enviando...');
+    chamar('POST', caminho).then(function (r) {
+      if (r.status === 401) { linkInvalido(); return; }
+      if (r.status === 202 && r.body.ok) { aoSucesso(); return; }
+      ocupado = false; render();
+      mostrarMsg(r.body.erro || ERRO_REDE, 'erro');
+    }, function () {
+      ocupado = false; render();
+      mostrarMsg(ERRO_REDE, 'erro');
+    });
+  }
+
+  btnLigar.addEventListener('click', function () {
+    acao('ligar', function () {
+      esperarEstado(0, 'Ligando...',
+        'Ligado! Agora pode entrar no RDP.',
+        'Não consegui ligar. Chame o André.');
+    });
+  });
+
+  btnReiniciar.addEventListener('click', function () {
+    if (!confirm('O PC vai reiniciar e o seu acesso remoto vai cair. Salve o que estiver aberto. Reiniciar agora?')) return;
+    acao('reiniciar', function () {
+      esperarEstado(30000, 'Reiniciando... aguarde uns 2 minutos e entre no RDP de novo.',
+        'Pronto! O PC voltou. Agora pode entrar no RDP.',
+        'O PC demorou para voltar. Chame o André.');
+    });
+  });
+
+  if (!token) {
+    mostrarMsg(INVALIDO, 'erro');
+    return;
+  }
+
+  elPainel.classList.remove('hidden');
+  render();
+  atualizarStatus().then(function () { render(); });
+})();
+</script>
+</body>
+</html>

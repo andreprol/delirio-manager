@@ -783,3 +783,31 @@ describe('feature flag FEATURE_LIVE_ACCESS', () => {
     expect(res.status).not.toBe(404);
   });
 });
+
+describe('feature flag FEATURE_MEU_PC — pagina /meu-pc/', () => {
+  const ORIGINAL = process.env.FEATURE_MEU_PC;
+  afterEach(() => {
+    if (ORIGINAL === undefined) delete process.env.FEATURE_MEU_PC;
+    else process.env.FEATURE_MEU_PC = ORIGINAL;
+  });
+
+  it('404 em /meu-pc/ quando a flag esta desligada', async () => {
+    delete process.env.FEATURE_MEU_PC;
+    jest.resetModules();
+    const request = require('supertest');
+    const app = require('./app');
+    const res = await request(app).get('/meu-pc/');
+    expect(res.status).toBe(404);
+  });
+
+  it('serve o HTML em /meu-pc/ quando a flag esta ligada', async () => {
+    process.env.FEATURE_MEU_PC = 'true';
+    jest.resetModules();
+    const request = require('supertest');
+    const app = require('./app');
+    const res = await request(app).get('/meu-pc/');
+    expect(res.status).toBe(200);
+    expect(res.headers['content-type']).toMatch(/html/);
+    expect(res.text).toContain('Seu PC do Escritório');
+  });
+});
