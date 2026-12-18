@@ -41,6 +41,10 @@ module.exports = {
       // Envia a lista do Bloqueio de IPs ao central do IPBan SaaS (services/ipbanSaasSync.js).
       // Kill switch: 'false' + safe-restart para de enviar; nao mexe no que ja foi aplicado.
       FEATURE_IPBAN_SAAS_SYNC: 'true',
+      // Pagina "PC do Escritorio" (/meu-pc): Ligar/Reiniciar de UMA maquina por link pessoal
+      // (routes/meuPc.js). Kill switch: 'false' + deploy => /meu-pc e /api/meu-pc voltam a 404;
+      // os links continuam no banco e voltam a funcionar quando religar.
+      FEATURE_MEU_PC: 'true',
       IPBAN_SAAS_URL: 'https://ipban.softwareinovations.com.br',
       PORT:     3847,
       DB_PATH:  '/opt/dt-manager/data/dt-manager.db',
