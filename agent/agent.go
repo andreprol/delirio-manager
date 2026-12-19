@@ -31,6 +31,13 @@ type Agent struct {
 
 	// update deduplication — previne goroutines concorrentes de update
 	updating bool
+	// updBackoff: espera exponencial global entre tentativas de update que
+	// falharam, persistida em disco — usar via a.backoff(), ver updater.go
+	// (incidente 06-14/12/2026).
+	updBackoff updateBackoff
+	// executablePathFn: substituível em teste; nil usa os.Executable. Sem isso
+	// o teste de checkAndUpdate gravaria .new/.old ao lado do binário de teste.
+	executablePathFn func() (string, error)
 
 	// drSetupInProgress: guard de reentrância pro comando dr-setup — ver
 	// handleDRSetup (commands.go) pro porquê (installVeeam sem timeout +
@@ -656,12 +663,16 @@ func (a *Agent) onHeartbeatOK(body io.Reader) {
 	if err := json.NewDecoder(body).Decode(&hbResp); err != nil {
 		return
 	}
-	if hbResp.LatestVersion != "" && hbResp.LatestVersion != Version {
+	// Só versão ESTRITAMENTE maior: servidor anunciando versão igual, menor ou
+	// lixo (ex.: o fallback "1.0.0" do incidente de 06-14/12/2026) não dispara nada.
+	if isNewerVersion(hbResp.LatestVersion, Version) {
 		a.maybeStartUpdate(UpdateInfo{Version: hbResp.LatestVersion, SHA256: hbResp.UpdateInfo.SHA256})
 	}
 }
 
-func (a *Agent) maybeStartUpdate(info UpdateInfo) {
+// maybeStartUpdate dispara checkAndUpdate em goroutine; false = já havia um
+// update em andamento (nada novo foi disparado).
+func (a *Agent) maybeStartUpdate(info UpdateInfo) bool {
 	a.mu.Lock()
 	alreadyUpdating := a.updating
 	if !alreadyUpdating {
@@ -669,7 +680,7 @@ func (a *Agent) maybeStartUpdate(info UpdateInfo) {
 	}
 	a.mu.Unlock()
 	if alreadyUpdating {
-		return
+		return false
 	}
 	go func() {
 		defer func() {
@@ -679,6 +690,7 @@ func (a *Agent) maybeStartUpdate(info UpdateInfo) {
 		}()
 		a.checkAndUpdate(info)
 	}()
+	return true
 }
 
 func (a *Agent) pollCommands() {

@@ -117,8 +117,21 @@ func (a *Agent) handleUpdate(cmd Command) (string, error) {
 		return "", fmt.Errorf("params de update invalidos")
 	}
 	logInfo(fmt.Sprintf("Comando UPDATE: versao alvo %s", params.Version))
-	// Goroutine para enviar ACK antes de encerrar o processo
-	go a.checkAndUpdate(UpdateInfo{Version: params.Version, SHA256: params.SHA256})
+	if !isNewerVersion(params.Version, Version) {
+		return fmt.Sprintf("Update ignorado: v%s nao e maior que a atual v%s", params.Version, Version), nil
+	}
+	if !isValidSHA256(params.SHA256) {
+		return "", fmt.Errorf("update recusado: sha256 ausente ou invalido (nada foi baixado)")
+	}
+	// maybeStartUpdate roda em goroutine (ACK sai antes do os.Exit) e divide o
+	// guard "updating" com o caminho do heartbeat — nunca 2 downloads juntos.
+	info := UpdateInfo{Version: params.Version, SHA256: params.SHA256}
+	if !a.backoff().allow(updateKey(info), time.Now()) {
+		return fmt.Sprintf("Update adiado: tentativa anterior falhou, backoff ate %s", a.backoff().nextAttempt().Local().Format("02/01 15:04")), nil
+	}
+	if !a.maybeStartUpdate(info) {
+		return "Update ja em andamento nesta maquina", nil
+	}
 	return fmt.Sprintf("Iniciando atualizacao para v%s", params.Version), nil
 }
 

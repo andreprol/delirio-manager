@@ -16,7 +16,7 @@ const (
 	ServiceName        = "DelirioAgent"
 	ServiceDisplayName = "Delirio Manager Agent"
 	ServiceDescription = "Agente de monitoramento Delirio Tropical. Coleta metricas do sistema e executa comandos remotos autorizados pelo servidor central."
-	Version            = "1.10.10" // selo IPBan OK/OFF no card: heartbeat manda estado dos servicos IPBan/IPBanCompanion (so leitura)
+	Version            = "1.10.11" // travas anti-loop de auto-update: so versao maior, sem sha256 nao baixa, backoff exponencial (incidente 06-14/12/2026)
 )
 
 func main() {

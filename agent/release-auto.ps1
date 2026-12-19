@@ -33,6 +33,13 @@
     .claude/decision.log, nao pausar. Ver CLAUDE.md secao "Agent — Release
     Automatico".
 
+    Travas anti-loop (incidente 06-14/12/2026, version.json com BOM, ~R$ 20,9 mil
+    de egress): version.json gravado SEM BOM em qualquer PowerShell, e o broadcast
+    so sai se as 2 VMs devolverem, pelo proprio servidor (localhost:3847), a
+    mesma versao + sha256 recem-publicados. Validacao manual feita em 18/12/2026:
+    escrita sem BOM conferida no PS 5.1 e 7; parse da saida do run-command
+    conferido com 4 casos (ok, 503, exe divergente, API fora do ar) nos 2 PS.
+
     Maquinas OFFLINE no momento do broadcast nao recebem nada agora --
     so vao pegar a versao nova no proximo heartbeat depois de reconectar
     (agent confere a propria Version contra version.json a cada
@@ -121,7 +128,11 @@ $blobContainer  = "deploy"
 $exeBlobName    = "agent-$version.exe"
 $versionJson    = @{ version = $version; sha256 = $publishResp.sha256; publishedAt = (Get-Date).ToUniversalTime().ToString("o"); sizeBytes = $publishResp.sizeBytes } | ConvertTo-Json -Compress
 $versionTmpFile = Join-Path $env:TEMP "dt-agent-version-$version.json"
-Set-Content -Path $versionTmpFile -Value $versionJson -NoNewline -Encoding utf8
+# SEM BOM, em qualquer PowerShell. Incidente 06-14/12/2026: no PS 5.1,
+# Set-Content -Encoding utf8 grava BOM (EF BB BF), o JSON.parse do servidor
+# falhava e ele anunciava "1.0.0" sem sha256 -- ~119 agents baixaram o exe a
+# cada 30 s por 8 dias (~R$ 20,9 mil de egress Azure).
+[System.IO.File]::WriteAllText($versionTmpFile, $versionJson, (New-Object System.Text.UTF8Encoding($false)))
 $ymlBlobName    = "agent-version-$version.json"
 
 $storageKey = (az storage account keys list --account-name $storageAccount --resource-group rg-dt-manager --query "[0].value" -o tsv)
@@ -137,18 +148,48 @@ $ymlSas = az storage blob generate-sas --container-name $blobContainer --name $y
 $exeUrl = "https://$storageAccount.blob.core.windows.net/$blobContainer/${exeBlobName}?$exeSas"
 $ymlUrl = "https://$storageAccount.blob.core.windows.net/$blobContainer/${ymlBlobName}?$ymlSas"
 
-$syncScript = "mkdir -p /opt/dt-manager/public/downloads && curl -sf '$exeUrl' -o /opt/dt-manager/public/downloads/delirio-agent.exe && curl -sf '$ymlUrl' -o /opt/dt-manager/public/version.json && echo OK_SYNC"
+# Depois de copiar, cada VM devolve o sha256 do exe em disco e o que o PROPRIO
+# servidor dela responde em /api/update/version (localhost, sem passar pelo
+# load balancer). Sem aspas duplas no script: az e um .cmd e aspas aninhadas
+# quebram a passagem de argumento.
+$verifyScript = ' && echo EXE_SHA=$(sha256sum /opt/dt-manager/public/downloads/delirio-agent.exe | cut -c1-64) && echo API_JSON=$(curl -s --max-time 10 http://127.0.0.1:3847/api/update/version)'
+# Atomico: baixa os 2 arquivos pra .tmp e so entao faz mv (rename no mesmo
+# disco). Se qualquer curl falhar, os arquivos em producao nao sao tocados
+# (antes: curl -o truncava o exe servido e, se o 2o curl falhasse, a VM ficava
+# com exe novo + version.json velho = sha divergente pra frota inteira).
+$pubDir = '/opt/dt-manager/public'
+$syncScript = "mkdir -p $pubDir/downloads && rm -f $pubDir/downloads/delirio-agent.exe.tmp $pubDir/version.json.tmp && curl -sf '$exeUrl' -o $pubDir/downloads/delirio-agent.exe.tmp && curl -sf '$ymlUrl' -o $pubDir/version.json.tmp && mv -f $pubDir/downloads/delirio-agent.exe.tmp $pubDir/downloads/delirio-agent.exe && mv -f $pubDir/version.json.tmp $pubDir/version.json && echo OK_SYNC" + $verifyScript + "; rm -f $pubDir/downloads/delirio-agent.exe.tmp $pubDir/version.json.tmp"
+$expectedSha = $publishResp.sha256
+try {
 foreach ($vm in @("vm-dt-manager", "vm-dt-manager-2")) {
     Write-Host "  -> $vm" -ForegroundColor Cyan
     $result = az vm run-command invoke --resource-group rg-dt-manager --name $vm --command-id RunShellScript --scripts $syncScript --query "value[0].message" -o tsv
     $resultStr = $result -join "`n" # az pode devolver array (multilinha); -notmatch em array sempre verdadeiro
     if ($resultStr -notmatch "OK_SYNC") { throw "Falha ao sincronizar $vm`: $resultStr" }
+
+    # Trava antes do broadcast: as 2 VMs TEM que servir exatamente a mesma
+    # versao + sha256 que acabou de ser publicada. Qualquer divergencia aborta
+    # (sem broadcast) -- o publish ja feito fica registrado no decision.log.
+    if ($resultStr -notmatch 'EXE_SHA=([a-f0-9]{64})') { throw "ABORTADO sem broadcast: $vm nao devolveu sha256 do exe. Saida: $resultStr" }
+    $vmExeSha = $Matches[1]
+    if ($vmExeSha -ne $expectedSha) { throw "ABORTADO sem broadcast: exe em $vm tem sha256 $vmExeSha, esperado $expectedSha" }
+    if ($resultStr -notmatch 'API_JSON=(\{.*\})') { throw "ABORTADO sem broadcast: servidor de $vm nao respondeu /api/update/version. Saida: $resultStr" }
+    $vmApiJson = $Matches[1]
+    $vmInfo = $null
+    try { $vmInfo = $vmApiJson | ConvertFrom-Json } catch { throw "ABORTADO sem broadcast: /api/update/version de $vm nao e JSON: $vmApiJson" }
+    if ($vmInfo.version -ne $version -or $vmInfo.sha256 -ne $expectedSha) {
+        throw "ABORTADO sem broadcast: $vm anuncia v$($vmInfo.version) sha256 $($vmInfo.sha256), esperado v$version sha256 $expectedSha. Resposta: $vmApiJson"
+    }
+    Write-Host "     $vm OK: anuncia v$($vmInfo.version), exe sha256 $($vmExeSha.Substring(0,16))..." -ForegroundColor Green
 }
-az storage blob delete --container-name $blobContainer --name $exeBlobName -o none
-az storage blob delete --container-name $blobContainer --name $ymlBlobName -o none
-Remove-Item $versionTmpFile -ErrorAction SilentlyContinue
-Write-Host "As 2 VMs sincronizadas" -ForegroundColor Green
-Write-DecisionLog "sync version.json+exe nas 2 VMs (vm-dt-manager, vm-dt-manager-2) via Blob+SAS | razao: /publish so grava 1 VM, heartbeat le a local -- sem isso update fica inconsistente por maquina"
+} finally {
+    # Limpa blobs (SAS ainda valido) e o tmp local mesmo quando a verificacao aborta.
+    az storage blob delete --container-name $blobContainer --name $exeBlobName -o none
+    az storage blob delete --container-name $blobContainer --name $ymlBlobName -o none
+    Remove-Item $versionTmpFile -ErrorAction SilentlyContinue
+}
+Write-Host "As 2 VMs sincronizadas e conferidas (mesma versao + sha256 via /api/update/version local)" -ForegroundColor Green
+Write-DecisionLog "sync+verificacao version.json+exe nas 2 VMs (vm-dt-manager, vm-dt-manager-2) via Blob+SAS: ambas anunciam v$version sha256 $shaPrefix | razao: /publish so grava 1 VM, heartbeat le a local -- sem isso update fica inconsistente por maquina"
 
 # 5. Dispara update pra todo mundo online
 try {
