@@ -11,22 +11,65 @@ const db       = require('../db-pg');
 const { broadcast } = require('../services/websocket');
 const { asyncHandler } = require('../middleware/asyncHandler');
 const { adminAuth, safeSecretEqual } = require('../middleware/adminAuth');
+const logger   = require('../services/logger');
 
 const PUBLIC_DIR    = path.join(__dirname, '..', 'public');
 const VERSION_FILE  = path.join(PUBLIC_DIR, 'version.json');
 const AGENT_EXE     = path.join(PUBLIC_DIR, 'downloads', 'delirio-agent.exe');
 
-function readVersionInfo() {
-  try {
-    return JSON.parse(fs.readFileSync(VERSION_FILE, 'utf8'));
-  } catch {
-    return { version: '1.0.0', sha256: '', publishedAt: null };
-  }
+const SEMVER_RE = /^\d+\.\d+\.\d+$/;
+const SHA256_RE = /^[a-f0-9]{64}$/;
+// Heartbeat chama readVersionInfo ~4x/s com a frota inteira; sem throttle um
+// version.json quebrado enche o log. 1 linha por minuto basta pra alertar.
+const ERROR_LOG_INTERVAL_MS = 60 * 1000;
+let lastErrorLogAt = 0;
+
+function logVersionError(msg) {
+  const now = Date.now();
+  if (now - lastErrorLogAt < ERROR_LOG_INTERVAL_MS) return;
+  lastErrorLogAt = now;
+  logger.error('[Update] version.json invalido, NENHUM update sera anunciado', { motivo: msg });
 }
+
+// Le version.json. Retorna null se o arquivo faltar, nao parsear ou vier com
+// version/sha256 invalidos -- NUNCA um fallback tipo '1.0.0'.
+// Incidente 06-14/12/2026: version.json gravado com BOM pelo PowerShell 5.1,
+// JSON.parse falhava, o fallback anunciava '1.0.0' sem sha256 e ~119 agents
+// baixavam o exe (8 MB) a cada 30 s por 8 dias (~R$ 20,9 mil de egress Azure).
+function readVersionInfo() {
+  let raw;
+  try {
+    raw = fs.readFileSync(VERSION_FILE, 'utf8');
+  } catch (err) {
+    logVersionError(`leitura falhou (${err.code || err.message})`);
+    return null;
+  }
+  let info;
+  try {
+    // Tolera BOM UTF-8 (PowerShell 5.1 Set-Content -Encoding utf8 grava EF BB BF).
+    info = JSON.parse(raw.replace(/^\uFEFF/, ''));
+  } catch (err) {
+    logVersionError(`JSON invalido (${err.message})`);
+    return null;
+  }
+  if (!info || typeof info.version !== 'string' || !SEMVER_RE.test(info.version)) {
+    logVersionError(`version ausente ou fora do formato X.Y.Z (${JSON.stringify(info && info.version)})`);
+    return null;
+  }
+  if (typeof info.sha256 !== 'string' || !SHA256_RE.test(info.sha256)) {
+    logVersionError('sha256 ausente ou invalido');
+    return null;
+  }
+  return info;
+}
+
+const NO_VERSION_ERROR = 'version.json ausente ou invalido no servidor -- nenhum update disponivel';
 
 // GET /api/update/version — retorna versao atual publicada
 router.get('/version', (req, res) => {
-  res.json(readVersionInfo());
+  const info = readVersionInfo();
+  if (!info) return res.status(503).json({ error: NO_VERSION_ERROR });
+  res.json(info);
 });
 
 // POST /api/update/publish — faz upload do novo agente.exe
@@ -41,6 +84,12 @@ router.post('/publish', adminAuth, express.raw({ type: 'application/octet-stream
   const version = req.headers['x-agent-version'];
   if (!version) {
     return res.status(400).json({ error: 'Header X-Agent-Version obrigatorio' });
+  }
+  // Valida ANTES de tocar no disco: versao fora de X.Y.Z gravaria um
+  // version.json que readVersionInfo rejeita (frota para de atualizar) e
+  // ainda sobrescreveria o exe bom.
+  if (!SEMVER_RE.test(version)) {
+    return res.status(400).json({ error: `X-Agent-Version invalido: ${String(version).slice(0, 40)} (esperado X.Y.Z)` });
   }
 
   if (!req.body || req.body.length < 1024 * 1024) {
@@ -79,10 +128,16 @@ router.post('/publish', adminAuth, express.raw({ type: 'application/octet-stream
 });
 
 // POST /api/update/broadcast — envia comando de update para todas as maquinas online
-// Body: { targetVersion: "1.1.0" } (opcional, usa versao atual se omitido)
+// Body: { targetVersion: "1.1.0" } (opcional; se vier, TEM que ser a versao publicada --
+// o sha256 enviado e sempre o do version.json, nunca combinar versao de um com hash de outro)
 router.post('/broadcast', adminAuth, asyncHandler(async (req, res) => {
   const info = readVersionInfo();
-  const version = req.body?.targetVersion || info.version;
+  if (!info) return res.status(409).json({ error: NO_VERSION_ERROR });
+  const targetVersion = req.body?.targetVersion;
+  if (targetVersion && targetVersion !== info.version) {
+    return res.status(400).json({ error: `targetVersion ${targetVersion} difere da versao publicada ${info.version}` });
+  }
+  const version = info.version;
 
   if (!fs.existsSync(AGENT_EXE)) {
     return res.status(404).json({ error: 'Nenhum binario publicado ainda. Publique primeiro.' });
@@ -116,6 +171,7 @@ router.post('/machine/:id', adminAuth, asyncHandler(async (req, res) => {
   if (!machine) return res.status(404).json({ error: 'Maquina nao encontrada' });
 
   const info = readVersionInfo();
+  if (!info) return res.status(409).json({ error: NO_VERSION_ERROR });
   await db.createCommand(machine.id, 'update', {
     version: info.version,
     sha256:  info.sha256,

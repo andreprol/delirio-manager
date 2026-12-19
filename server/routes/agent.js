@@ -283,7 +283,9 @@ router.post('/heartbeat', agentAuth, asyncHandler(async (req, res) => {
       catch (err) { console.error('[heartbeat] DR status update error:', err.message); }
     }
 
+    // version.json invalido => nao anuncia update nenhum (sem latestVersion o agent nao baixa nada).
     const versionInfo = readVersionInfo();
+    if (!versionInfo) return res.json({ ok: true });
     return res.json({ ok: true, latestVersion: versionInfo.version, updateInfo: { sha256: versionInfo.sha256 } });
   } catch (err) {
     console.error(`[Heartbeat] Erro para ${machine.id}:`, err.message);

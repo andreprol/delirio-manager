@@ -348,7 +348,9 @@ describe('POST /api/heartbeat — validação de payload', () => {
       })
       .expect(200);
     expect(res.body.ok).toBe(true);
-    expect(res.body.latestVersion).toBeDefined();
+    // Sem public/version.json no ambiente de teste: o servidor nao anuncia
+    // versao nenhuma (antes do fix de 18/12/2026 anunciava '1.0.0').
+    expect(res.body.latestVersion).toBeUndefined();
   });
 
   it('400 com cpu_pct acima de 100', async () => {
@@ -401,10 +403,12 @@ describe('POST /api/heartbeat — validação de payload', () => {
 // GET /api/update/version
 // ─────────────────────────────────────────────────────────────────────────────
 describe('GET /api/update/version', () => {
-  it('retorna version info (default quando arquivo ausente)', async () => {
-    const res = await request(app).get('/api/update/version').expect(200);
-    expect(res.body).toHaveProperty('version');
-    expect(res.body).toHaveProperty('sha256');
+  // Antes de 18/12/2026 devolvia 200 com o fallback { version: '1.0.0', sha256: '' }
+  // -- exatamente o que alimentou o loop de download de 06-14/12. Agora 503.
+  it('503 quando version.json ausente (sem fallback 1.0.0)', async () => {
+    const res = await request(app).get('/api/update/version').expect(503);
+    expect(res.body.version).toBeUndefined();
+    expect(res.body.error).toMatch(/version\.json/);
   });
 });
 
@@ -458,6 +462,20 @@ describe('POST /api/update/publish', () => {
     expect(res.body.error).toMatch(/X-Agent-Version/);
   });
 
+  it('400 quando X-Agent-Version fora de X.Y.Z (nao toca no disco)', async () => {
+    const buf = Buffer.alloc(2 * 1024 * 1024, 0x00);
+    buf[0] = 0x4D; buf[1] = 0x5A;
+    const res = await request(app)
+      .post('/api/update/publish')
+      .set('Content-Type', 'application/octet-stream')
+      .set('X-Admin-Secret', ADMIN_SECRET)
+      .set('X-Agent-Version', '1.10')
+      .send(buf)
+      .expect(400);
+    expect(res.body.error).toMatch(/X-Agent-Version invalido/);
+    expect(writeFileSpy).not.toHaveBeenCalled();
+  });
+
   it('400 quando binário menor que 1 MB', async () => {
     const res = await request(app)
       .post('/api/update/publish')
@@ -502,6 +520,134 @@ describe('POST /api/update/publish', () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
+// version.json: BOM, arquivo invalido e anuncio de update (incidente 06-14/12/2026)
+// ─────────────────────────────────────────────────────────────────────────────
+// Incidente real: release-auto.ps1 rodado no PowerShell 5.1 gravou version.json
+// com BOM UTF-8, JSON.parse falhava e readVersionInfo caia no fallback
+// { version: '1.0.0', sha256: '' } -- ~119 agents baixavam o exe a cada 30 s
+// por 8 dias (~R$ 20,9 mil de egress Azure). Estes testes travam: BOM aceito,
+// arquivo invalido => nenhum update anunciado, broadcast recusado.
+// eslint-disable-next-line max-lines-per-function -- describe de teste de rota
+describe('version.json: BOM, invalido e anuncio de update', () => {
+  const ADMIN_SECRET = 'test-admin-secret-xyz';
+  const VALID_SHA = 'a'.repeat(64);
+  let versionContent; // string devolvida pra version.json; undefined => ENOENT
+  let readFileSpy;
+  let errorSpy;
+  let token;
+
+  beforeEach(() => {
+    versionContent = undefined;
+    readFileSpy = jest.spyOn(fs, 'readFileSync').mockImplementation((p, enc) => {
+      if (typeof p === 'string' && p.endsWith('config.json')) {
+        return JSON.stringify({ adminSecret: ADMIN_SECRET });
+      }
+      if (typeof p === 'string' && p.endsWith('version.json')) {
+        if (versionContent === undefined) {
+          const err = new Error('ENOENT: no such file');
+          err.code = 'ENOENT';
+          throw err;
+        }
+        return versionContent;
+      }
+      return jest.requireActual('fs').readFileSync(p, enc);
+    });
+    errorSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+    const machine = freshMachine();
+    token = `tok-ver-${machine.id}`;
+    db.getMachineByToken.mockImplementation(t => t === token ? machine : null);
+  });
+
+  afterEach(() => {
+    readFileSpy.mockRestore();
+    errorSpy.mockRestore();
+    jest.clearAllMocks();
+  });
+
+  const heartbeat = () => request(app)
+    .post('/api/heartbeat')
+    .set('Authorization', `Bearer ${token}`)
+    .send({})
+    .expect(200);
+
+  it('anuncia versao e sha256 com version.json valido', async () => {
+    versionContent = JSON.stringify({ version: '1.10.11', sha256: VALID_SHA });
+    const res = await heartbeat();
+    expect(res.body.latestVersion).toBe('1.10.11');
+    expect(res.body.updateInfo).toEqual({ sha256: VALID_SHA });
+  });
+
+  it('aceita version.json com BOM UTF-8 (PowerShell 5.1)', async () => {
+    versionContent = '\uFEFF' + JSON.stringify({ version: '1.10.11', sha256: VALID_SHA });
+    const res = await heartbeat();
+    expect(res.body.latestVersion).toBe('1.10.11');
+    expect(res.body.updateInfo.sha256).toBe(VALID_SHA);
+  });
+
+  it.each([
+    ['arquivo ausente', undefined],
+    ['JSON invalido', '{ nao e json'],
+    ['version fora de X.Y.Z', JSON.stringify({ version: '1.0', sha256: 'a'.repeat(64) })],
+    ['version ausente', JSON.stringify({ sha256: 'a'.repeat(64) })],
+    ['sha256 vazio', JSON.stringify({ version: '1.10.11', sha256: '' })],
+    ['sha256 curto', JSON.stringify({ version: '1.10.11', sha256: 'abc' })],
+    ['JSON null', 'null'],
+  ])('%s: heartbeat nao anuncia update nenhum (nunca 1.0.0)', async (_nome, content) => {
+    versionContent = content;
+    const res = await heartbeat();
+    expect(res.body.ok).toBe(true);
+    expect(res.body.latestVersion).toBeUndefined();
+    expect(res.body.updateInfo).toBeUndefined();
+  });
+
+  it('GET /api/update/version: 503 com version.json invalido', async () => {
+    versionContent = JSON.stringify({ version: '1.10.11', sha256: '' });
+    const res = await request(app).get('/api/update/version').expect(503);
+    expect(res.body.error).toMatch(/version\.json/);
+    expect(res.body.version).toBeUndefined();
+  });
+
+  it('GET /api/update/version: 200 com version.json valido com BOM', async () => {
+    versionContent = '\uFEFF' + JSON.stringify({ version: '1.10.11', sha256: VALID_SHA });
+    const res = await request(app).get('/api/update/version').expect(200);
+    expect(res.body.version).toBe('1.10.11');
+  });
+
+  it('POST /broadcast: 409 e nenhum comando criado com version.json invalido', async () => {
+    versionContent = '{ quebrado';
+    const res = await request(app)
+      .post('/api/update/broadcast')
+      .set('X-Admin-Secret', ADMIN_SECRET)
+      .send({})
+      .expect(409);
+    expect(res.body.error).toMatch(/version\.json/);
+    expect(db.createCommand).not.toHaveBeenCalled();
+  });
+
+  it('POST /broadcast: 400 quando targetVersion difere da versao publicada', async () => {
+    versionContent = JSON.stringify({ version: '1.10.11', sha256: VALID_SHA });
+    const res = await request(app)
+      .post('/api/update/broadcast')
+      .set('X-Admin-Secret', ADMIN_SECRET)
+      .send({ targetVersion: '1.0.0' })
+      .expect(400);
+    expect(res.body.error).toMatch(/targetVersion/);
+    expect(db.createCommand).not.toHaveBeenCalled();
+  });
+
+  it('POST /machine/:id: 409 e nenhum comando criado com version.json invalido', async () => {
+    db.getMachineById.mockReturnValueOnce({ id: 'machine-abc' });
+    const res = await request(app)
+      .post('/api/update/machine/machine-abc')
+      .set('X-Admin-Secret', ADMIN_SECRET)
+      .send({})
+      .expect(409);
+    expect(res.body.error).toMatch(/version\.json/);
+    expect(db.createCommand).not.toHaveBeenCalled();
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
 // POST /api/update/broadcast e POST /api/update/machine/:id
 // ─────────────────────────────────────────────────────────────────────────────
 describe('POST /api/update/broadcast e /api/update/machine/:id', () => {
@@ -533,6 +679,11 @@ describe('POST /api/update/broadcast e /api/update/machine/:id', () => {
   });
 
   it('200 em /machine/:id com X-Admin-Secret correto', async () => {
+    readFileSpy.mockImplementation((p, enc) => {
+      if (typeof p === 'string' && p.endsWith('config.json')) return JSON.stringify({ adminSecret: ADMIN_SECRET });
+      if (typeof p === 'string' && p.endsWith('version.json')) return JSON.stringify({ version: '1.10.11', sha256: 'b'.repeat(64) });
+      return jest.requireActual('fs').readFileSync(p, enc);
+    });
     db.getMachineById.mockReturnValueOnce({ id: 'machine-abc' });
     db.createCommand.mockReturnValueOnce('cmd-test-id');
     const res = await request(app)
