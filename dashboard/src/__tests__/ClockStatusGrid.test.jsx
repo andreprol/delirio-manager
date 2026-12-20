@@ -1,5 +1,5 @@
 import { render, screen, fireEvent, waitFor } from '@testing-library/react'
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 
 vi.mock('../api', () => ({
   api: {
@@ -11,9 +11,10 @@ vi.mock('../api', () => ({
       rebootClock:    vi.fn(),
     },
   },
+  getAdminSecret: vi.fn(),
 }))
 
-import { api } from '../api'
+import { api, getAdminSecret } from '../api'
 import { ClockStatusGrid } from '../components/ClockStatusGrid'
 
 const SAMPLE_STATUS = {
@@ -37,6 +38,12 @@ const SAMPLE_STATUS = {
 beforeEach(() => {
   vi.clearAllMocks()
   api.rh.getClockStatus.mockResolvedValue(SAMPLE_STATUS)
+  getAdminSecret.mockReturnValue('segredo-admin')
+})
+
+// window.confirm via vi.spyOn: restaurado depois de cada teste (nao vaza pra outros arquivos).
+afterEach(() => {
+  vi.restoreAllMocks()
 })
 
 describe('ClockStatusGrid — botão "Marcar como relógio novo"', () => {
@@ -46,7 +53,7 @@ describe('ClockStatusGrid — botão "Marcar como relógio novo"', () => {
   })
 
   it('pede confirmação e chama api.rh.markClockNew com o IP correto', async () => {
-    window.confirm = vi.fn(() => true)
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
     api.rh.markClockNew.mockResolvedValue({ ok: true, ip: '192.168.14.151' })
 
     render(<ClockStatusGrid />)
@@ -59,7 +66,7 @@ describe('ClockStatusGrid — botão "Marcar como relógio novo"', () => {
   })
 
   it('não chama a API se o usuário cancelar a confirmação', async () => {
-    window.confirm = vi.fn(() => false)
+    vi.spyOn(window, 'confirm').mockReturnValue(false)
 
     render(<ClockStatusGrid />)
     await waitFor(() => screen.getAllByText(/marcar como relógio novo/i))
@@ -71,7 +78,7 @@ describe('ClockStatusGrid — botão "Marcar como relógio novo"', () => {
   })
 
   it('troca o botão por um badge "aguardando releitura" após marcar com sucesso', async () => {
-    window.confirm = vi.fn(() => true)
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
     api.rh.markClockNew.mockResolvedValue({ ok: true, ip: '192.168.14.151' })
 
     render(<ClockStatusGrid />)
@@ -84,7 +91,7 @@ describe('ClockStatusGrid — botão "Marcar como relógio novo"', () => {
   })
 
   it('mostra erro se a chamada de marcar falhar, sem trocar pelo badge', async () => {
-    window.confirm = vi.fn(() => true)
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
     api.rh.markClockNew.mockRejectedValue(new Error('clock-proxy indisponível'))
 
     render(<ClockStatusGrid />)
@@ -128,7 +135,7 @@ describe('ClockStatusGrid — botão "Marcar como relógio novo"', () => {
   })
 
   it('desabilita o botão e mostra "Marcando…" enquanto a chamada está em voo', async () => {
-    window.confirm = vi.fn(() => true)
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
     let resolvePromise
     api.rh.markClockNew.mockImplementation(() => new Promise(r => { resolvePromise = r }))
 
@@ -244,6 +251,14 @@ describe('ClockStatusGrid — botão "Reiniciar relógio"', () => {
     expect(screen.queryByText(/reiniciar relógio/i)).toBeNull()
   })
 
+  it('não exibe o botão sem X-Admin-Secret configurado, mesmo com rebootAvailable', async () => {
+    getAdminSecret.mockReturnValue('')
+    api.rh.getClockStatus.mockResolvedValue(withReboot)
+    render(<ClockStatusGrid />)
+    await waitFor(() => screen.getAllByText(/marcar como relógio novo/i))
+    expect(screen.queryByText(/reiniciar relógio/i)).toBeNull()
+  })
+
   it('exibe o botão só nos relógios com rebootAvailable', async () => {
     api.rh.getClockStatus.mockResolvedValue(withReboot)
     render(<ClockStatusGrid />)
@@ -252,7 +267,7 @@ describe('ClockStatusGrid — botão "Reiniciar relógio"', () => {
 
   it('não chama a API se o usuário cancelar', async () => {
     api.rh.getClockStatus.mockResolvedValue(withReboot)
-    window.confirm = vi.fn(() => false)
+    vi.spyOn(window, 'confirm').mockReturnValue(false)
     render(<ClockStatusGrid />)
     fireEvent.click(await screen.findByText(/reiniciar relógio/i))
     expect(window.confirm).toHaveBeenCalled()
@@ -262,7 +277,7 @@ describe('ClockStatusGrid — botão "Reiniciar relógio"', () => {
   it('confirmando, chama rebootClock com o IP e mostra mensagem de sucesso', async () => {
     api.rh.getClockStatus.mockResolvedValue(withReboot)
     api.rh.rebootClock.mockResolvedValue({ ok: true })
-    window.confirm = vi.fn(() => true)
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
     render(<ClockStatusGrid />)
     fireEvent.click(await screen.findByText(/reiniciar relógio/i))
     await waitFor(() => expect(api.rh.rebootClock).toHaveBeenCalledWith('192.168.14.151'))
@@ -272,7 +287,7 @@ describe('ClockStatusGrid — botão "Reiniciar relógio"', () => {
   it('mostra a mensagem de erro quando o reinício falha', async () => {
     api.rh.getClockStatus.mockResolvedValue(withReboot)
     api.rh.rebootClock.mockRejectedValue(new Error('Aguarde 4 min para reiniciar de novo'))
-    window.confirm = vi.fn(() => true)
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
     render(<ClockStatusGrid />)
     fireEvent.click(await screen.findByText(/reiniciar relógio/i))
     expect(await screen.findByText(/aguarde 4 min/i)).toBeTruthy()
@@ -281,7 +296,7 @@ describe('ClockStatusGrid — botão "Reiniciar relógio"', () => {
   it('recarrega o status 90 s depois do sucesso', async () => {
     api.rh.getClockStatus.mockResolvedValue(withReboot)
     api.rh.rebootClock.mockResolvedValue({ ok: true })
-    window.confirm = vi.fn(() => true)
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
     render(<ClockStatusGrid />)
     const btn = await screen.findByText(/reiniciar relógio/i)
     vi.useFakeTimers({ shouldAdvanceTime: true })

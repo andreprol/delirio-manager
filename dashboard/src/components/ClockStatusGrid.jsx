@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react'
-import { api } from '../api'
+import { api, getAdminSecret } from '../api'
 
 const REFRESH_POLL_INTERVAL_MS  = 5000
 const REFRESH_POLL_MAX_ATTEMPTS = 30
@@ -284,7 +284,8 @@ function ClockCard({ clock, isArmed, isPending, markError, onMarkNew, isRefreshi
         </button>
       )}
       {refreshMsg && <span style={styles.refreshMsg}>{refreshMsg}</span>}
-      {clock.rebootAvailable === true && (
+      {/* Sem X-Admin-Secret configurado o servidor recusaria (401): nem mostra o botao. */}
+      {clock.rebootAvailable === true && !!getAdminSecret() && (
         <button style={styles.rebootBtn} onClick={handleReboot} disabled={isRebooting}>
           {isRebooting ? 'Reiniciando…' : '⏻ Reiniciar relógio'}
         </button>
