@@ -245,10 +245,22 @@ describe('ClockStatusGrid — botão "Reiniciar relógio"', () => {
     clocks: SAMPLE_STATUS.clocks.map((c, i) => ({ ...c, rebootAvailable: i === 0 })),
   }
 
-  it('não exibe o botão sem rebootAvailable', async () => {
+  it('sem rebootAvailable: nenhum botão ativo, só o desabilitado do Metropolitano', async () => {
     render(<ClockStatusGrid />)
     await waitFor(() => screen.getAllByText(/marcar como relógio novo/i))
-    expect(screen.queryByText(/reiniciar relógio/i)).toBeNull()
+    expect(screen.queryByText('⏻ Reiniciar relógio')).toBeNull()
+    const previews = screen.getAllByText(/aguardando shelly/i)
+    expect(previews).toHaveLength(1)
+    expect(previews[0]).toBeDisabled()
+    fireEvent.click(previews[0])
+    expect(api.rh.rebootClock).not.toHaveBeenCalled()
+  })
+
+  it('Metropolitano com rebootAvailable: botão ativo no lugar do desabilitado', async () => {
+    api.rh.getClockStatus.mockResolvedValue(withReboot)
+    render(<ClockStatusGrid />)
+    await waitFor(() => expect(screen.getByText('⏻ Reiniciar relógio')).not.toBeDisabled())
+    expect(screen.queryByText(/aguardando shelly/i)).toBeNull()
   })
 
   it('não exibe o botão sem X-Admin-Secret configurado, mesmo com rebootAvailable', async () => {

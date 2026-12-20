@@ -19,6 +19,11 @@ const IP_TO_STORE = {
 
 const CLOCK_IPS = Object.keys(IP_TO_STORE)
 
+// Relogios que ja vao ganhar o Shelly: mostram o botao de reinicio DESABILITADO
+// enquanto o Shelly nao estiver instalado/cadastrado no clock-proxy (pedido do
+// Andre 20/12/2026 — so o Metropolitano por enquanto, piloto).
+const REBOOT_PREVIEW_IPS = new Set(['192.168.14.151'])
+
 const styles = {
   container: {
     padding: '16px',
@@ -205,6 +210,18 @@ const styles = {
     cursor: 'pointer',
     alignSelf: 'flex-start',
   },
+  rebootBtnDisabled: {
+    marginTop: '4px',
+    padding: '4px 8px',
+    background: 'transparent',
+    color: 'var(--text-muted, #94a3b8)',
+    border: '1px dashed var(--border, #2d3748)',
+    borderRadius: '6px',
+    fontSize: '11px',
+    cursor: 'not-allowed',
+    opacity: 0.6,
+    alignSelf: 'flex-start',
+  },
   rebootMsg: {
     fontSize: '10px',
     color: 'var(--text-muted, #94a3b8)',
@@ -288,6 +305,15 @@ function ClockCard({ clock, isArmed, isPending, markError, onMarkNew, isRefreshi
       {clock.rebootAvailable === true && !!getAdminSecret() && (
         <button style={styles.rebootBtn} onClick={handleReboot} disabled={isRebooting}>
           {isRebooting ? 'Reiniciando…' : '⏻ Reiniciar relógio'}
+        </button>
+      )}
+      {clock.rebootAvailable !== true && REBOOT_PREVIEW_IPS.has(clock.ip) && !!getAdminSecret() && (
+        <button
+          style={styles.rebootBtnDisabled}
+          disabled
+          title="Aguardando a instalação do Shelly neste relógio"
+        >
+          ⏻ Reiniciar relógio (aguardando Shelly)
         </button>
       )}
       {rebootMsg && (
