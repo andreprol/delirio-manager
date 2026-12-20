@@ -34,6 +34,7 @@ const {
   consumeNewClockFlag,
   isSuspiciousReading,
 } = require('./newClockFlags');
+const { parseShellyDevices, createRebootService } = require('./clockReboot');
 
 const app = express();
 const PORT       = process.env.PORT       || 4321;
@@ -100,6 +101,16 @@ class ClockQueue {
 }
 
 const clockQueue = new ClockQueue();
+
+// Reinicio de relogio via rele Shelly (SHELLY_DEVICES no .env). Config invalida
+// nao derruba o processo: loga e sobe sem nenhum Shelly.
+let _shellyDevices = {};
+try {
+  _shellyDevices = parseShellyDevices(process.env.SHELLY_DEVICES);
+} catch (err) {
+  console.error('[dt-clock-proxy] SHELLY_DEVICES invalido, reinicio de relogio desativado:', err.message);
+}
+const rebootService = createRebootService({ devices: _shellyDevices, queue: clockQueue });
 
 // ─── GLOBAL PLAYWRIGHT SEMAPHORE ─────────────────────────────────────────────
 // Limits the TOTAL number of concurrent Chrome/Playwright instances across ALL
@@ -404,7 +415,7 @@ app.get('/rh/clocks/status', async (req, res) => {
       CLOCK_IPS.map(async (ip) => {
         const henry = new HenryHexa(ip, getClockCredentials(ip).user, getClockCredentials(ip).pass);
         const check = await henry.checkReachable();
-        return { ip, ...check };
+        return { ip, ...check, rebootAvailable: rebootService.isAvailable(ip) };
       })
     );
 
@@ -434,6 +445,30 @@ app.post('/clock/:ip/mark-new', (req, res) => {
   markAsNewClock(_newClockFlags, ip, NEW_CLOCK_FLAGS_FILE);
   console.log(`[dt-clock-proxy] ${ip} marcado como relógio novo — próxima leitura vai ignorar o guard de divergência`);
   res.json({ ok: true, ip });
+});
+
+// POST /clock/:ip/reboot
+// Reinicia o relogio cortando a energia pelo rele Shelly (religa sozinho apos offSeconds).
+// Body: { offSeconds?: 5-60 (padrao 10), triggeredBy?: string }
+app.post('/clock/:ip/reboot', async (req, res) => {
+  const { ip } = req.params;
+  if (!CLOCK_IPS.includes(ip)) {
+    return res.status(400).json({ error: `IP ${ip} nao esta em CLOCK_IPS` });
+  }
+  const { offSeconds = 10, triggeredBy = 'desconhecido' } = req.body || {};
+  const store = IP_TO_STORE[ip] || ip;
+  try {
+    const r = await rebootService.reboot(ip, offSeconds);
+    console.log(`[reboot] ${store} ${ip} por ${r.offSeconds}s (${triggeredBy})`);
+    res.json({ ok: true, ip, store, ...r });
+  } catch (err) {
+    const status = err.statusCode || 500;
+    console.error(`[reboot] ${store} ${ip} falhou (${status}): ${err.message}${err.detail ? ` — ${err.detail}` : ''}`);
+    const body = { error: err.message };
+    if (err.retryAfterSec !== undefined) body.retryAfterSec = err.retryAfterSec;
+    if (err.detail !== undefined) body.detail = err.detail;
+    res.status(status).json(body);
+  }
 });
 
 // ─── FUNCIONÁRIOS DE TODOS OS RELÓGIOS ───────────────────────────────────────
