@@ -8,6 +8,7 @@ vi.mock('../api', () => ({
       markClockNew:   vi.fn(),
       refreshClocks:  vi.fn(),
       getEmployees:   vi.fn(),
+      rebootClock:    vi.fn(),
     },
   },
 }))
@@ -228,5 +229,70 @@ describe('ClockStatusGrid — botão "Forçar releitura de funcionários"', () =
 
     resolveRefresh({ status: 'started' })
     vi.useRealTimers()
+  })
+})
+
+describe('ClockStatusGrid — botão "Reiniciar relógio"', () => {
+  const withReboot = {
+    ...SAMPLE_STATUS,
+    clocks: SAMPLE_STATUS.clocks.map((c, i) => ({ ...c, rebootAvailable: i === 0 })),
+  }
+
+  it('não exibe o botão sem rebootAvailable', async () => {
+    render(<ClockStatusGrid />)
+    await waitFor(() => screen.getAllByText(/marcar como relógio novo/i))
+    expect(screen.queryByText(/reiniciar relógio/i)).toBeNull()
+  })
+
+  it('exibe o botão só nos relógios com rebootAvailable', async () => {
+    api.rh.getClockStatus.mockResolvedValue(withReboot)
+    render(<ClockStatusGrid />)
+    await waitFor(() => expect(screen.getAllByText(/reiniciar relógio/i)).toHaveLength(1))
+  })
+
+  it('não chama a API se o usuário cancelar', async () => {
+    api.rh.getClockStatus.mockResolvedValue(withReboot)
+    window.confirm = vi.fn(() => false)
+    render(<ClockStatusGrid />)
+    fireEvent.click(await screen.findByText(/reiniciar relógio/i))
+    expect(window.confirm).toHaveBeenCalled()
+    expect(api.rh.rebootClock).not.toHaveBeenCalled()
+  })
+
+  it('confirmando, chama rebootClock com o IP e mostra mensagem de sucesso', async () => {
+    api.rh.getClockStatus.mockResolvedValue(withReboot)
+    api.rh.rebootClock.mockResolvedValue({ ok: true })
+    window.confirm = vi.fn(() => true)
+    render(<ClockStatusGrid />)
+    fireEvent.click(await screen.findByText(/reiniciar relógio/i))
+    await waitFor(() => expect(api.rh.rebootClock).toHaveBeenCalledWith('192.168.14.151'))
+    expect(await screen.findByText(/energia cortada às \d{2}:\d{2}/i)).toBeTruthy()
+  })
+
+  it('mostra a mensagem de erro quando o reinício falha', async () => {
+    api.rh.getClockStatus.mockResolvedValue(withReboot)
+    api.rh.rebootClock.mockRejectedValue(new Error('Aguarde 4 min para reiniciar de novo'))
+    window.confirm = vi.fn(() => true)
+    render(<ClockStatusGrid />)
+    fireEvent.click(await screen.findByText(/reiniciar relógio/i))
+    expect(await screen.findByText(/aguarde 4 min/i)).toBeTruthy()
+  })
+
+  it('recarrega o status 90 s depois do sucesso', async () => {
+    api.rh.getClockStatus.mockResolvedValue(withReboot)
+    api.rh.rebootClock.mockResolvedValue({ ok: true })
+    window.confirm = vi.fn(() => true)
+    render(<ClockStatusGrid />)
+    const btn = await screen.findByText(/reiniciar relógio/i)
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      fireEvent.click(btn)
+      await screen.findByText(/energia cortada/i)
+      expect(api.rh.getClockStatus).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(90000)
+      expect(api.rh.getClockStatus).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

@@ -152,43 +152,45 @@ export const api = {
   // RH -- Relogios e Funcionarios
   rh: {
     getClockStatus:  () =>
-      request('GET', '/api/rh/clocks/status'),
+      request('GET', '/api/rh/clocks/status', undefined, { authed: true }),
     getEmployees:    () =>
-      request('GET', '/api/rh/employees'),
+      request('GET', '/api/rh/employees', undefined, { authed: true }),
     getOffboardLog:  (limit = 50) =>
-      request('GET', `/api/rh/offboard-log?limit=${limit}`),
+      request('GET', `/api/rh/offboard-log?limit=${limit}`, undefined, { authed: true }),
     getOperationLog: (limit = 100, op = '') =>
-      request('GET', `/api/rh/operation-log?limit=${limit}${op ? `&operation=${op}` : ''}`),
+      request('GET', `/api/rh/operation-log?limit=${limit}${op ? `&operation=${op}` : ''}`, undefined, { authed: true }),
     offboard:   (cpf, employeeName, triggeredBy) =>
-      request('POST', '/api/rh/offboard',  { cpf, employeeName, triggeredBy }),
+      request('POST', '/api/rh/offboard',  { cpf, employeeName, triggeredBy }, { authed: true }),
     enroll:     (cpf, name, ref1, ref2, password, clockIps) =>
-      request('POST', '/api/rh/enroll',    { cpf, name, ref1, ref2, password, clockIps }),
+      request('POST', '/api/rh/enroll',    { cpf, name, ref1, ref2, password, clockIps }, { authed: true }),
     pollEnroll:  (jobId) =>
-      request('GET', `/api/rh/enroll/${jobId}`),
+      request('GET', `/api/rh/enroll/${jobId}`, undefined, { authed: true }),
     updateCard: (cpf, ref2, clockIps) =>
-      request('PUT',  '/api/rh/employee',  { cpf, ref2, clockIps }),
+      request('PUT',  '/api/rh/employee',  { cpf, ref2, clockIps }, { authed: true }),
     refreshClocks: (clockIps) =>
-      request('POST', '/api/rh/employees/refresh', { clockIps }),
+      request('POST', '/api/rh/employees/refresh', { clockIps }, { authed: true }),
     getLgpdInfo: () =>
-      request('GET', '/api/rh/lgpd-info'),
+      request('GET', '/api/rh/lgpd-info', undefined, { authed: true }),
     nextRef1: () =>
-      request('GET', '/api/rh/next-ref1'),
+      request('GET', '/api/rh/next-ref1', undefined, { authed: true }),
     markClockNew: (ip) =>
-      request('POST', `/api/rh/clock/${ip}/mark-new`),
+      request('POST', `/api/rh/clock/${ip}/mark-new`, undefined, { authed: true }),
     startAfdBackfill: (months, clockIps, triggeredBy) =>
-      request('POST', '/api/rh/afd/backfill', { months, clockIps, triggeredBy }),
+      request('POST', '/api/rh/afd/backfill', { months, clockIps, triggeredBy }, { authed: true }),
     pollAfdBackfill: (jobId) =>
-      request('GET', `/api/rh/afd/backfill/${jobId}`),
+      request('GET', `/api/rh/afd/backfill/${jobId}`, undefined, { authed: true }),
     getAfdBackfillStatus: () =>
-      request('GET', '/api/rh/afd/backfill'),
+      request('GET', '/api/rh/afd/backfill', undefined, { authed: true }),
     resetAfdBackfill: () =>
-      request('POST', '/api/rh/afd/backfill/reset'),
+      request('POST', '/api/rh/afd/backfill/reset', undefined, { authed: true }),
     // ips: lista de IPs pra forçar a releitura só dessas lojas (ex: faltou
     // uma loja específica) -- sem isso, roda o dia inteiro (todas as lojas).
     runAfdDaily: (date, ips) =>
-      request('POST', '/api/rh/afd/daily/run', { ...(date ? { date } : {}), ...(ips?.length ? { ips } : {}) }),
+      request('POST', '/api/rh/afd/daily/run', { ...(date ? { date } : {}), ...(ips?.length ? { ips } : {}) }, { authed: true }),
+    rebootClock: (ip) =>
+      request('POST', `/api/rh/clock/${ip}/reboot`, { offSeconds: 10, triggeredBy: 'dashboard' }, { authed: true, admin: true }),
     getAfdDailyLog: (date) =>
-      request('GET', `/api/rh/afd/daily/log${date ? `?date=${date}` : ''}`),
+      request('GET', `/api/rh/afd/daily/log${date ? `?date=${date}` : ''}`, undefined, { authed: true }),
   },
 
   // Watchlist (acesso remoto) — CRUD de palavras-chave monitoradas

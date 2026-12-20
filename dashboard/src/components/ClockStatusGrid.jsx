@@ -3,6 +3,7 @@ import { api } from '../api'
 
 const REFRESH_POLL_INTERVAL_MS  = 5000
 const REFRESH_POLL_MAX_ATTEMPTS = 30
+const REBOOT_RELOAD_DELAY_MS   = 90000
 
 const IP_TO_STORE = {
   '192.168.15.151': 'Gávea',
@@ -193,6 +194,27 @@ const styles = {
     cursor: 'pointer',
     alignSelf: 'flex-start',
   },
+  rebootBtn: {
+    marginTop: '4px',
+    padding: '4px 8px',
+    background: 'transparent',
+    color: 'var(--red, #f87171)',
+    border: '1px solid rgba(248,113,113,0.5)',
+    borderRadius: '6px',
+    fontSize: '11px',
+    cursor: 'pointer',
+    alignSelf: 'flex-start',
+  },
+  rebootMsg: {
+    fontSize: '10px',
+    color: 'var(--text-muted, #94a3b8)',
+    marginTop: '2px',
+  },
+  rebootMsgError: {
+    fontSize: '10px',
+    color: 'var(--red, #f87171)',
+    marginTop: '2px',
+  },
   refreshMsg: {
     fontSize: '10px',
     color: 'var(--accent, #3b82f6)',
@@ -213,7 +235,7 @@ function SkeletonCard() {
   )
 }
 
-function ClockCard({ clock, isArmed, isPending, markError, onMarkNew, isRefreshing, anyRefreshing, refreshMsg, onForceRefresh }) {
+function ClockCard({ clock, isArmed, isPending, markError, onMarkNew, isRefreshing, anyRefreshing, refreshMsg, onForceRefresh, isRebooting, rebootMsg, onReboot }) {
   const storeName = IP_TO_STORE[clock.ip] || clock.ip
   const cardStyle = {
     ...styles.card,
@@ -226,6 +248,14 @@ function ClockCard({ clock, isArmed, isPending, markError, onMarkNew, isRefreshi
     )
     if (!confirmed) return
     onMarkNew(clock.ip)
+  }
+
+  function handleReboot() {
+    const confirmed = window.confirm(
+      `Cortar a energia do relógio ${storeName} (${clock.ip}) por 10 segundos?\n\nO relógio volta sozinho em 1 a 2 minutos. Use só se ele estiver travado.`
+    )
+    if (!confirmed) return
+    onReboot(clock.ip)
   }
 
   return (
@@ -254,6 +284,14 @@ function ClockCard({ clock, isArmed, isPending, markError, onMarkNew, isRefreshi
         </button>
       )}
       {refreshMsg && <span style={styles.refreshMsg}>{refreshMsg}</span>}
+      {clock.rebootAvailable === true && (
+        <button style={styles.rebootBtn} onClick={handleReboot} disabled={isRebooting}>
+          {isRebooting ? 'Reiniciando…' : '⏻ Reiniciar relógio'}
+        </button>
+      )}
+      {rebootMsg && (
+        <span style={rebootMsg.isError ? styles.rebootMsgError : styles.rebootMsg}>{rebootMsg.text}</span>
+      )}
     </div>
   )
 }
@@ -267,8 +305,15 @@ export function ClockStatusGrid() {
   const [pendingIps, setPendingIps] = useState(new Set())
   const [refreshingIps, setRefreshingIps] = useState(new Set())
   const [refreshMsgs, setRefreshMsgs]     = useState({})
+  const [rebootingIps, setRebootingIps] = useState(new Set())
+  const [rebootMsgs, setRebootMsgs]       = useState({})
   const mountedRef = useRef(true)
-  useEffect(() => () => { mountedRef.current = false }, [])
+  const reloadTimersRef = useRef(new Set())
+  useEffect(() => () => {
+    mountedRef.current = false
+    reloadTimersRef.current.forEach(clearTimeout)
+    reloadTimersRef.current.clear()
+  }, [])
 
   async function fetchStatus() {
     setLoading(true)
@@ -333,6 +378,40 @@ export function ClockStatusGrid() {
     } finally {
       if (mountedRef.current) {
         setRefreshingIps(prev => {
+          const next = new Set(prev)
+          next.delete(ip)
+          return next
+        })
+      }
+    }
+  }
+
+  async function handleReboot(ip) {
+    if (rebootingIps.has(ip)) return
+    setRebootMsgs(prev => ({ ...prev, [ip]: null }))
+    setRebootingIps(prev => new Set(prev).add(ip))
+    try {
+      await api.rh.rebootClock(ip)
+      if (!mountedRef.current) return
+      const hhmm = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })
+      setRebootMsgs(prev => ({
+        ...prev,
+        [ip]: { text: `Energia cortada às ${hhmm}. O relógio volta em 1 a 2 minutos.` },
+      }))
+      const timer = setTimeout(() => {
+        reloadTimersRef.current.delete(timer)
+        if (mountedRef.current) fetchStatus()
+      }, REBOOT_RELOAD_DELAY_MS)
+      reloadTimersRef.current.add(timer)
+    } catch (err) {
+      if (!mountedRef.current) return
+      setRebootMsgs(prev => ({
+        ...prev,
+        [ip]: { text: err.message || 'Falha ao reiniciar o relógio.', isError: true },
+      }))
+    } finally {
+      if (mountedRef.current) {
+        setRebootingIps(prev => {
           const next = new Set(prev)
           next.delete(ip)
           return next
@@ -416,6 +495,9 @@ export function ClockStatusGrid() {
                 anyRefreshing={refreshingIps.size > 0 && !refreshingIps.has(clock.ip)}
                 refreshMsg={refreshMsgs[clock.ip]}
                 onForceRefresh={handleForceRefresh}
+                isRebooting={rebootingIps.has(clock.ip)}
+                rebootMsg={rebootMsgs[clock.ip]}
+                onReboot={handleReboot}
               />
             ))
         }
