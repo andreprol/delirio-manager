@@ -5,9 +5,15 @@ $src = "\\tsclient\F\RichClub\clock-proxy"
 $dst = "C:\DtClockProxy"
 
 Write-Host "Copiando arquivos..." -ForegroundColor Cyan
-Copy-Item "$src\henry-hexa.js"       "$dst\henry-hexa.js"       -Force
-Copy-Item "$src\server.js"           "$dst\server.js"           -Force
-Copy-Item "$src\ecosystem.config.js" "$dst\ecosystem.config.js" -Force
+# Todos os modulos que o server.js carrega (require('./...')). A lista antiga copiava so
+# henry-hexa/server/ecosystem e deixava de fora utils, newClockFlags e os modulos novos do
+# reinicio via Shelly (clockReboot, clockQueue, shelly) -- server.js novo cairia com
+# "Cannot find module" no Servidor Skill. Testes (*.test.js) nao vao.
+$modulos = 'server.js', 'henry-hexa.js', 'utils.js', 'newClockFlags.js',
+           'clockReboot.js', 'clockQueue.js', 'shelly.js', 'ecosystem.config.js'
+foreach ($m in $modulos) {
+    Copy-Item "$src\$m" "$dst\$m" -Force
+}
 
 Write-Host "Reiniciando via PM2..." -ForegroundColor Cyan
 Set-Location $dst
