@@ -374,6 +374,18 @@ describe('routes/rh.js — acompanhamento diário de AFD', () => {
     });
   });
 
+  describe('reinicio de relogio — detail do erro do proxy', () => {
+    it('proxy 502 com detail (timeout do Shelly) -> repassa o detail na resposta e na auditoria', async () => {
+      process.env.FEATURE_CLOCK_REBOOT = 'true';
+      const aviso = 'Switch.Set: sem resposta (timeout) - o corte pode ter ocorrido mesmo assim';
+      await mountReboot((req, res) => json(res, 502, { error: 'Shelly nao respondeu ou recusou o comando', detail: aviso }));
+      const res = await reboot();
+      expect(res.status).toBe(502);
+      expect(res.body).toEqual({ error: 'Falha ao reiniciar relogio', detail: aviso });
+      expect(JSON.parse(db.logClockOperation.mock.calls[0][0].detail).error).toBe(aviso);
+    });
+  });
+
   describe('reinicio de relogio — erros do clock-proxy', () => {
     it('proxy 429 -> 429 com retryAfterSec repassado', async () => {
       process.env.FEATURE_CLOCK_REBOOT = 'true';

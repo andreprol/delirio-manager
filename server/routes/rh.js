@@ -248,6 +248,12 @@ function rebootResultProblem(result) {
   return String((result && result.error) || 'resposta inesperada do clock-proxy').slice(0, 500);
 }
 
+// Detalhe de um erro do clock-proxy: prefere o detail do corpo (ex.: aviso de timeout
+// do Shelly "o corte pode ter ocorrido...") a mensagem generica.
+function proxyErrorDetail(err) {
+  return (err.body && err.body.detail) || err.message;
+}
+
 // Pre-condicoes da rota de reinicio (flag, token do proxy, IP) -> { status, body } ou null.
 function rebootPreconditionError(ip) {
   if (process.env.FEATURE_CLOCK_REBOOT !== 'true') {
@@ -279,11 +285,12 @@ router.post('/clock/:ip/reboot', adminAuth, async (req, res) => {
     await auditClockReboot(triggeredBy, true, { ip, store: result.store, offSeconds: result.offSeconds, wasOn: result.wasOn });
     res.json(result);
   } catch (err) {
-    await auditClockReboot(triggeredBy, false, { ip, status: err.statusCode, error: err.message });
+    const detail = proxyErrorDetail(err);
+    await auditClockReboot(triggeredBy, false, { ip, status: err.statusCode, error: detail });
     if (err.statusCode && err.statusCode < 500) {
       return res.status(err.statusCode).json(err.body || { error: err.message });
     }
-    res.status(502).json({ error: 'Falha ao reiniciar relogio', detail: err.message });
+    res.status(502).json({ error: 'Falha ao reiniciar relogio', detail });
   }
 });
 

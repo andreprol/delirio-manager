@@ -29,10 +29,10 @@ Fluxo: dashboard (botão no card) → server `POST /api/rh/clock/:ip/reboot` →
 - Todas as rotas do router `/api/rh` exigem `x-internal-key` (middleware existente `server/middleware/internalAuth.js`). A rota de reboot exige ALÉM disso `X-Admin-Secret` (middleware existente `server/middleware/adminAuth.js`).
 - Contrato clock-proxy ↔ server:
   - `GET /rh/clocks/status`: cada item de `clocks[]` ganha `rebootAvailable: boolean` (true se o IP tem Shelly configurado no clock-proxy).
-  - `POST /clock/:ip/reboot`, body `{ offSeconds?: number, triggeredBy?: string }`. Respostas: 200 `{ ok: true, ip, store, offSeconds, wasOn, at }`; 400 `{ error }` (IP fora de CLOCK_IPS ou offSeconds inválido); 404 `{ error }` (sem Shelly configurado p/ o IP); 429 `{ error, retryAfterSec }`; 502 `{ error, detail }` (Shelly não respondeu / recusou).
+  - `POST /clock/:ip/reboot`, body `{ offSeconds?: number, triggeredBy?: string }`. Respostas: 200 `{ ok: true, ip, store, offSeconds, wasOn, at }`; 400 `{ error }` (IP fora de CLOCK_IPS ou offSeconds inválido); 404 `{ error }` (sem Shelly configurado p/ o IP); 409 `{ error }` (relógio ocupado: o reinício não começou após 60 s de espera na fila do IP; o corte é cancelado); 429 `{ error, retryAfterSec }`; 502 `{ error, detail }` (Shelly não respondeu / recusou).
 - Contrato server ↔ dashboard:
   - `GET /api/rh/clocks/status`: igual ao do clock-proxy (com `rebootAvailable` forçado a false se a flag estiver desligada).
-  - `POST /api/rh/clock/:ip/reboot` body `{ offSeconds: 10 }`, headers `x-internal-key` + `X-Admin-Secret`. Repassa status < 500 do clock-proxy (400/404/429 com o mesmo body); erro de conexão/5xx → 502 `{ error: 'Falha ao reiniciar relogio', detail }`.
+  - `POST /api/rh/clock/:ip/reboot` body `{ offSeconds: 10 }`, headers `x-internal-key` + `X-Admin-Secret`. Repassa status < 500 do clock-proxy (400/404/409/429 com o mesmo body; 409 = relógio ocupado, espera na fila > 60 s); erro de conexão/5xx → 502 `{ error: 'Falha ao reiniciar relogio', detail }`.
 - Auditoria: server grava em `clock_operation_log` via `db.logClockOperation({ operation: 'clock_reboot', triggeredBy, timestamp, success, detail })` (detail inclui ip e loja). Falha ao gravar log não derruba a resposta (best-effort, log de erro).
 
 ## Task 1 — clock-proxy: cliente Shelly + rota de reinício

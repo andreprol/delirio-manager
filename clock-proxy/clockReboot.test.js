@@ -193,6 +193,20 @@ describe('createRebootService — espera o relogio voltar (fila presa apos o cor
     expect(leitura).toHaveBeenCalledTimes(1);
   });
 
+  it('2o clique com a fila presa na espera pos-corte -> 429 na hora (sem esperar a fila)', async () => {
+    const queue = fakeQueue();
+    const sleep = jest.fn(() => new Promise(() => {})); // relogio "nunca volta": fila presa
+    const { svc, rpcMock, advance } = setup({ queue, sleep, queueWaitMs: 60000 });
+    await svc.reboot(IP, 10);
+    await flush();
+    expect(sleep).toHaveBeenCalledTimes(1);
+    advance(60_000);
+    const t0 = Date.now();
+    await expect(svc.reboot(IP, 10)).rejects.toMatchObject({ statusCode: 429, retryAfterSec: 240 });
+    expect(Date.now() - t0).toBeLessThan(1000); // nao esperou os 60 s da fila
+    expect(rpcMock).toHaveBeenCalledTimes(1);
+  });
+
   it('bootWaitMs padrao e 90 s', async () => {
     const { svc, sleep } = setup();
     await svc.reboot(IP, 10);

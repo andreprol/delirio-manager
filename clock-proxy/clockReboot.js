@@ -86,6 +86,14 @@ function createRebootService({
     holdQueueUntilBoot(ip, offSeconds);
   }
 
+  // Erro 429 se o IP ainda esta no cooldown de um reinicio anterior; senao null.
+  function cooldownError(ip) {
+    const last = lastOk.get(ip);
+    if (last === undefined || now() - last >= cooldownMs) return null;
+    const retryAfterSec = Math.ceil((cooldownMs - (now() - last)) / 1000);
+    return httpError(429, `Relogio ${ip} reiniciado ha pouco, aguarde ${retryAfterSec}s`, { retryAfterSec });
+  }
+
   async function reboot(ip, offSeconds = 10) {
     if (!Number.isInteger(offSeconds) || offSeconds < 5 || offSeconds > 60) {
       throw httpError(400, 'offSeconds deve ser um inteiro entre 5 e 60');
@@ -93,19 +101,20 @@ function createRebootService({
     if (!isAvailable(ip)) {
       throw httpError(404, `Relogio ${ip} nao tem Shelly configurado`);
     }
+    // Cooldown checado ANTES da fila: depois de um corte a fila fica presa ~100 s
+    // esperando o relogio voltar, e sem isso o 2o clique esperava 60 s e levava 409.
+    const early = cooldownError(ip);
+    if (early) throw early;
     const client = clientFactory(devices[ip]);
     let started = false;
     let cancelled = false; // desistiu por tempo de fila: o job NAO pode cortar depois
-    // Cooldown checado DENTRO da fila: dois cliques simultaneos serializam e o
+    // E de novo DENTRO da fila: dois cliques simultaneos serializam e o
     // segundo ja enxerga o reinicio do primeiro.
     const job = queue.run(ip, async () => {
       if (cancelled) return null;
       started = true;
-      const last = lastOk.get(ip);
-      if (last !== undefined && now() - last < cooldownMs) {
-        const retryAfterSec = Math.ceil((cooldownMs - (now() - last)) / 1000);
-        throw httpError(429, `Relogio ${ip} reiniciado ha pouco, aguarde ${retryAfterSec}s`, { retryAfterSec });
-      }
+      const inQueue = cooldownError(ip);
+      if (inQueue) throw inQueue;
       try {
         const r = await client.rpc('Switch.Set', { id: 0, on: false, toggle_after: offSeconds });
         registerCut(ip, offSeconds);
