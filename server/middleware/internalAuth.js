@@ -7,6 +7,7 @@
 
 const fs   = require('fs');
 const path = require('path');
+const { safeSecretEqual } = require('./adminAuth');
 
 function loadInternalKey() {
   if (process.env.INTERNAL_API_KEY) return process.env.INTERNAL_API_KEY;
@@ -23,7 +24,8 @@ function internalAuth(req, res, next) {
   if (!key) {
     return res.status(503).json({ error: 'INTERNAL_API_KEY nao configurada' });
   }
-  if (req.headers['x-internal-key'] !== key) {
+  // Comparacao timing-safe (mesma do X-Admin-Secret).
+  if (!safeSecretEqual(req.headers['x-internal-key'], key)) {
     return res.status(401).json({ error: 'Unauthorized' });
   }
   next();

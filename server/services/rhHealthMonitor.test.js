@@ -183,6 +183,49 @@ describe('rhHealthMonitor', () => {
     expect(sendAlert).not.toHaveBeenCalled();
   });
 
+  it('envia x-internal-key na consulta local', async () => {
+    const ORIGINAL = process.env.INTERNAL_API_KEY;
+    process.env.INTERNAL_API_KEY = 'chave-do-monitor';
+    try {
+      let receivedKey;
+      mockServer = await startMock((req, res) => {
+        receivedKey = req.headers['x-internal-key'];
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ total: 0, reachable: 0, unreachable: 0, clocks: [] }));
+      });
+      port = mockServer.address().port;
+
+      await monitor.start(port);
+      await new Promise(r => setTimeout(r, 100));
+
+      expect(receivedKey).toBe('chave-do-monitor');
+    } finally {
+      if (ORIGINAL === undefined) delete process.env.INTERNAL_API_KEY;
+      else process.env.INTERNAL_API_KEY = ORIGINAL;
+    }
+  });
+
+  it.each([
+    [401, 'Unauthorized'],
+    [503, 'INTERNAL_API_KEY nao configurada'],
+  ])('%i da rota local (chave interna) — alerta imediato com cooldown proprio', async (status, error) => {
+    mockServer = await startMock((req, res) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error }));
+    });
+    port = mockServer.address().port;
+
+    await monitor.start(port);
+    await new Promise(r => setTimeout(r, 100));
+
+    expect(sendAlert).toHaveBeenCalledTimes(1);
+    expect(sendAlert).toHaveBeenCalledWith(expect.objectContaining({
+      stage:       'INTERNAL_API_KEY ausente ou divergente',
+      cooldownKey: 'rh:internal-key',
+      cooldownMs:  30 * 60 * 1000,
+    }));
+  });
+
   it('nao leva adiante o check quando nao e o lider', async () => {
     jest.doMock('./leaderElection', () => ({ isLeader: () => false }));
     jest.resetModules();

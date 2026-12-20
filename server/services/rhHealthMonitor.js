@@ -67,6 +67,20 @@ async function handleTokenMissing(body) {
   });
 }
 
+async function handleInternalKeyRejected(statusCode, body) {
+  // 401/503 da propria rota local: x-internal-key do monitor ausente ou diferente da
+  // configurada no servidor. Erro de configuracao (nunca transitorio) -- antes so ia
+  // pro log e o monitor ficava cego sem ninguem saber.
+  state.consecutiveConnFailures = 0;
+  await sendAlert({
+    source:      'Módulo RH',
+    stage:       'INTERNAL_API_KEY ausente ou divergente',
+    detail:      `GET /api/rh/clocks/status retornou ${statusCode} (${body.error || 'sem detalhe'}) — o monitor de saúde do RH não consegue consultar os relógios.`,
+    cooldownKey: 'rh:internal-key',
+    cooldownMs:  ALERT_COOLDOWN_MS,
+  });
+}
+
 async function handleConnFailed(body) {
   state.consecutiveConnFailures += 1;
   if (state.consecutiveConnFailures < FAILURE_THRESHOLD) return;
@@ -114,6 +128,7 @@ async function checkOnce(port) {
 
   if (statusCode === 500) return handleTokenMissing(body);
   if (statusCode === 502) return handleConnFailed(body);
+  if (statusCode === 401 || statusCode === 503) return handleInternalKeyRejected(statusCode, body);
   if (statusCode !== 200) {
     logger.error(`[RH-HEALTH] status inesperado ${statusCode}: ${JSON.stringify(body).slice(0, 200)}`);
     return;

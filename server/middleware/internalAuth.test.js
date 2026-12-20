@@ -64,3 +64,41 @@ describe('internalAuth', () => {
     expect(res.status).not.toHaveBeenCalled();
   });
 });
+
+describe('internalAuth — comparacao timing-safe', () => {
+  const ORIGINAL_ENV = process.env.INTERNAL_API_KEY;
+  afterEach(() => {
+    if (ORIGINAL_ENV === undefined) delete process.env.INTERNAL_API_KEY;
+    else process.env.INTERNAL_API_KEY = ORIGINAL_ENV;
+  });
+
+  it('401 (sem lancar) quando o header tem tamanho diferente da chave', () => {
+    process.env.INTERNAL_API_KEY = 'segredo-123';
+    const req = { headers: { 'x-internal-key': 'segredo-1234567' } };
+    const res = mockRes();
+    const next = jest.fn();
+
+    internalAuth(req, res, next);
+
+    expect(res.status).toHaveBeenCalledWith(401);
+    expect(next).not.toHaveBeenCalled();
+  });
+
+  it('compara com crypto.timingSafeEqual (resistente a timing attack)', () => {
+    const crypto = require('crypto');
+    const spy = jest.spyOn(crypto, 'timingSafeEqual');
+    try {
+      process.env.INTERNAL_API_KEY = 'segredo-123';
+      const req = { headers: { 'x-internal-key': 'segredo-124' } };
+      const res = mockRes();
+      const next = jest.fn();
+
+      internalAuth(req, res, next);
+
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(res.status).toHaveBeenCalledWith(401);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});

@@ -311,6 +311,69 @@ describe('routes/rh.js — acompanhamento diário de AFD', () => {
     });
   });
 
+  describe('reinicio de relogio — triggeredBy', () => {
+    it('triggeredBy e sanitizado antes de auditar e repassar ao proxy', async () => {
+      process.env.FEATURE_CLOCK_REBOOT = 'true';
+      let received;
+      await mountReboot((req, res) => {
+        let b = '';
+        req.on('data', c => { b += c; });
+        req.on('end', () => {
+          received = JSON.parse(b);
+          json(res, 200, { ok: true, ip: IP, store: 'Metro' });
+        });
+      });
+      const res = await reboot({ offSeconds: 10, triggeredBy: 'andre\n[reboot] forjado' + 'x'.repeat(100) });
+      expect(res.status).toBe(200);
+      const audited = db.logClockOperation.mock.calls[0][0].triggeredBy;
+      expect(audited).not.toMatch(/[\n[\]]/);
+      expect(audited.length).toBeLessThanOrEqual(64);
+      expect(audited.startsWith('andrereboot forjado')).toBe(true);
+      expect(received.triggeredBy).toBe(audited);
+    });
+
+    it('triggeredBy que vira vazio apos sanitizar -> dashboard', async () => {
+      process.env.FEATURE_CLOCK_REBOOT = 'true';
+      await mountReboot((req, res) => json(res, 200, { ok: true, ip: IP }));
+      await reboot({ offSeconds: 10, triggeredBy: '<>\n' });
+      expect(db.logClockOperation.mock.calls[0][0].triggeredBy).toBe('dashboard');
+    });
+  });
+
+  describe('reinicio de relogio — fila ocupada e resposta invalida do proxy', () => {
+    it('proxy 409 (fila ocupada) -> 409 com o mesmo body', async () => {
+      process.env.FEATURE_CLOCK_REBOOT = 'true';
+      const body = { error: 'Relogio ocupado com outra operacao, tente de novo em alguns minutos' };
+      await mountReboot((req, res) => json(res, 409, body));
+      const res = await reboot();
+      expect(res.status).toBe(409);
+      expect(res.body).toEqual(body);
+      expect(db.logClockOperation.mock.calls[0][0].success).toBe(false);
+    });
+
+    it.each([404, 200])('proxy devolve HTML (status %i) -> 502 e audita como falha', async (status) => {
+      process.env.FEATURE_CLOCK_REBOOT = 'true';
+      await mountReboot((req, res) => {
+        res.writeHead(status, { 'Content-Type': 'text/html' });
+        res.end('<html><body>Not Found</body></html>');
+      });
+      const res = await reboot();
+      expect(res.status).toBe(502);
+      expect(res.body.error).toBe('Falha ao reiniciar relogio');
+      expect(res.body.detail).toContain('Not Found');
+      expect(db.logClockOperation).toHaveBeenCalledTimes(1);
+      expect(db.logClockOperation.mock.calls[0][0].success).toBe(false);
+    });
+
+    it('proxy 200 JSON sem ok:true -> 502 e audita como falha', async () => {
+      process.env.FEATURE_CLOCK_REBOOT = 'true';
+      await mountReboot((req, res) => json(res, 200, { algo: 'inesperado' }));
+      const res = await reboot();
+      expect(res.status).toBe(502);
+      expect(db.logClockOperation.mock.calls[0][0].success).toBe(false);
+    });
+  });
+
   describe('reinicio de relogio — erros do clock-proxy', () => {
     it('proxy 429 -> 429 com retryAfterSec repassado', async () => {
       process.env.FEATURE_CLOCK_REBOOT = 'true';

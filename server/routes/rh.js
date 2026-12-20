@@ -231,6 +231,23 @@ async function auditClockReboot(triggeredBy, success, detail) {
   }
 }
 
+// triggeredBy do corpo, sanitizado antes de auditar/repassar (mesma regra de
+// clock-proxy/clockReboot.js:sanitizeTriggeredBy): sem quebra de linha nem
+// caractere estranho, no maximo 64. Vazio/ausente -> 'dashboard'.
+function rebootTriggeredBy(body) {
+  const by = body && body.triggeredBy;
+  if (typeof by !== 'string') return 'dashboard';
+  return by.replace(/[^\w .@-]/g, '').slice(0, 64) || 'dashboard';
+}
+
+// callClockProxy resolve { error: <texto> } quando o corpo nao e JSON (ex.: HTML de
+// um proxy/nginx), com qualquer status -- sem ok:true nao houve corte confirmado.
+// Devolve o motivo da falha, ou null se o proxy confirmou o corte.
+function rebootResultProblem(result) {
+  if (result && result.ok === true) return null;
+  return String((result && result.error) || 'resposta inesperada do clock-proxy').slice(0, 500);
+}
+
 // Pre-condicoes da rota de reinicio (flag, token do proxy, IP) -> { status, body } ou null.
 function rebootPreconditionError(ip) {
   if (process.env.FEATURE_CLOCK_REBOOT !== 'true') {
@@ -244,15 +261,21 @@ function rebootPreconditionError(ip) {
 // POST /api/rh/clock/:ip/reboot
 // Reinicia o relogio cortando a energia via Shelly (clock-proxy). Exige x-internal-key
 // (router) + X-Admin-Secret. Body: { offSeconds?: number, triggeredBy?: string }
+// Erros <500 do proxy (400/404/409/429) sao repassados com o mesmo body; o resto vira 502.
 router.post('/clock/:ip/reboot', adminAuth, async (req, res) => {
   const rejection = rebootPreconditionError(req.params.ip);
   if (rejection) return res.status(rejection.status).json(rejection.body);
   const ip = req.params.ip;
-  const { offSeconds, triggeredBy: by } = req.body || {};
-  const triggeredBy = (typeof by === 'string' && by) || 'dashboard';
+  const offSeconds = (req.body || {}).offSeconds;
+  const triggeredBy = rebootTriggeredBy(req.body);
 
   try {
     const result = await callClockProxy(`/clock/${ip}/reboot`, { offSeconds, triggeredBy }, 'POST');
+    const problem = rebootResultProblem(result);
+    if (problem) {
+      await auditClockReboot(triggeredBy, false, { ip, error: problem });
+      return res.status(502).json({ error: 'Falha ao reiniciar relogio', detail: problem });
+    }
     await auditClockReboot(triggeredBy, true, { ip, store: result.store, offSeconds: result.offSeconds, wasOn: result.wasOn });
     res.json(result);
   } catch (err) {
