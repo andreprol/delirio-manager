@@ -25,7 +25,7 @@ function postRpc(host, payload, extraHeaders, timeoutMs) {
       }));
       res.on('error', reject);
     });
-    req.setTimeout(timeoutMs, () => req.destroy(new Error(`timeout apos ${timeoutMs}ms`)));
+    req.setTimeout(timeoutMs, () => req.destroy(Object.assign(new Error(`timeout apos ${timeoutMs}ms`), { code: 'SHELLY_TIMEOUT' })));
     req.on('error', reject);
     req.end(data);
   });
@@ -38,7 +38,11 @@ function createShellyClient({ host, realm, ha1, timeoutMs = 8000 }) {
     try {
       return await postRpc(host, payload, headers, timeoutMs);
     } catch (err) {
-      throw new Error(`${method}: sem resposta do Shelly ${host} (${err.message})`);
+      // timeout = resultado ambiguo (o Shelly pode ter executado o comando e so a
+      // resposta se perdeu); o chamador decide o que fazer com isso.
+      throw Object.assign(new Error(`${method}: sem resposta do Shelly ${host} (${err.message})`), {
+        timeout: err.code === 'SHELLY_TIMEOUT',
+      });
     }
   }
 

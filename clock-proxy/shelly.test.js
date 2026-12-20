@@ -58,7 +58,9 @@ describe('createShellyClient', () => {
   it('timeout -> erro claro', async () => {
     fake = await startFake(() => { /* nunca responde */ });
     const c = createShellyClient({ host: fake.host, realm: REALM, ha1: HA1, timeoutMs: 150 });
-    await expect(c.rpc('Shelly.GetStatus')).rejects.toThrow(/sem resposta do Shelly/);
+    await expect(c.rpc('Shelly.GetStatus')).rejects.toMatchObject({
+      message: expect.stringMatching(/sem resposta do Shelly/), timeout: true,
+    });
   });
 
   it('conexao recusada -> erro claro', async () => {
@@ -66,7 +68,9 @@ describe('createShellyClient', () => {
     const host = fake.host;
     await new Promise((r) => fake.server.close(r));
     const c = createShellyClient({ host, realm: REALM, ha1: HA1, timeoutMs: 500 });
-    await expect(c.rpc('Shelly.GetStatus')).rejects.toThrow(/sem resposta do Shelly/);
+    await expect(c.rpc('Shelly.GetStatus')).rejects.toMatchObject({
+      message: expect.stringMatching(/sem resposta do Shelly/), timeout: false,
+    });
   });
 
   it('resposta sem result -> erro', async () => {

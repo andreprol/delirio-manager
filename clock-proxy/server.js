@@ -34,7 +34,8 @@ const {
   consumeNewClockFlag,
   isSuspiciousReading,
 } = require('./newClockFlags');
-const { parseShellyDevices, createRebootService } = require('./clockReboot');
+const { parseShellyDevices, createRebootService, sanitizeTriggeredBy } = require('./clockReboot');
+const { ClockQueue } = require('./clockQueue');
 
 const app = express();
 const PORT       = process.env.PORT       || 4321;
@@ -67,40 +68,15 @@ const IP_TO_STORE = {
 };
 
 // ─── PER-IP OPERATION QUEUE ───────────────────────────────────────────────────
-// Serializes Playwright browser sessions per clock IP.
-// Prevents concurrent sessions from hitting the same clock simultaneously,
-// which caused race conditions and crashes under multi-user load.
-class ClockQueue {
-  constructor() {
-    this._tails   = {}; // ip → promise (tail of the chain — always resolves)
-    this._pending = {}; // ip → count of queued+running operations
-  }
+// Serializa as sessoes Playwright por IP de relogio (ver clockQueue.js).
 
-  run(ip, fn) {
-    const count = (this._pending[ip] = (this._pending[ip] || 0) + 1);
-    if (count > 1) {
-      console.log(`[ClockQueue] ${IP_TO_STORE[ip] || ip}: enfileirando (${count - 1} aguardando)`);
-    }
-    const prev = this._tails[ip] || Promise.resolve();
-    // Run fn() regardless of whether prev succeeded or failed
-    const tail = prev.then(() => fn(), () => fn());
-    // After each Playwright session, wait INTER_JOB_COOLDOWN_MS before starting the next.
-    // Gives Henry Hexa ADV firmware time to recover — prevents "timeout" on checkReachable.
-    // The stored tail always resolves so the next item always runs.
-    this._tails[ip] = tail.then(
-      () => new Promise(r => setTimeout(r, INTER_JOB_COOLDOWN_MS)),
-      () => new Promise(r => setTimeout(r, INTER_JOB_COOLDOWN_MS)),
-    );
-    tail.finally(() => { this._pending[ip]--; });
-    return tail;
-  }
+// Cooldown entre sessões Playwright consecutivas no mesmo relógio.
+// O firmware Henry Hexa ADV esgota o servidor HTTP embarcado após sessões seguidas —
+// o checkReachable (5s timeout) começa a falhar com "Relógio offline: timeout".
+// 5s de pausa permite ao firmware recuperar antes do próximo job.
+const INTER_JOB_COOLDOWN_MS = parseInt(process.env.INTER_JOB_COOLDOWN_MS || '5000');
 
-  pending(ip) {
-    return this._pending[ip] || 0;
-  }
-}
-
-const clockQueue = new ClockQueue();
+const clockQueue = new ClockQueue({ cooldownMs: INTER_JOB_COOLDOWN_MS, ipLabels: IP_TO_STORE });
 
 // Reinicio de relogio via rele Shelly (SHELLY_DEVICES no .env). Config invalida
 // nao derruba o processo: loga e sobe sem nenhum Shelly.
@@ -118,12 +94,6 @@ const rebootService = createRebootService({ devices: _shellyDevices, queue: cloc
 // The ClockQueue above serializes per-IP; this semaphore caps the global total.
 // Servidor Skill tem 100GB RAM — 4 Chrome simultâneos (~600MB) é trivial.
 const MAX_PW_SLOTS = 4;
-
-// Cooldown entre sessões Playwright consecutivas no mesmo relógio.
-// O firmware Henry Hexa ADV esgota o servidor HTTP embarcado após sessões seguidas —
-// o checkReachable (5s timeout) começa a falhar com "Relógio offline: timeout".
-// 5s de pausa permite ao firmware recuperar antes do próximo job.
-const INTER_JOB_COOLDOWN_MS = parseInt(process.env.INTER_JOB_COOLDOWN_MS || '5000');
 let _pwSlots = MAX_PW_SLOTS;
 const _pwQueue = [];
 
@@ -450,12 +420,14 @@ app.post('/clock/:ip/mark-new', (req, res) => {
 // POST /clock/:ip/reboot
 // Reinicia o relogio cortando a energia pelo rele Shelly (religa sozinho apos offSeconds).
 // Body: { offSeconds?: 5-60 (padrao 10), triggeredBy?: string }
+// Respostas de erro: 400/404 (config), 409 (fila ocupada), 429 (cooldown), 502 (Shelly).
 app.post('/clock/:ip/reboot', async (req, res) => {
   const { ip } = req.params;
   if (!CLOCK_IPS.includes(ip)) {
     return res.status(400).json({ error: `IP ${ip} nao esta em CLOCK_IPS` });
   }
-  const { offSeconds = 10, triggeredBy = 'desconhecido' } = req.body || {};
+  const { offSeconds = 10 } = req.body || {};
+  const triggeredBy = sanitizeTriggeredBy((req.body || {}).triggeredBy);
   const store = IP_TO_STORE[ip] || ip;
   try {
     const r = await rebootService.reboot(ip, offSeconds);
