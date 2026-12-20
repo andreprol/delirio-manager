@@ -45,6 +45,9 @@ module.exports = {
       // (routes/meuPc.js). Kill switch: 'false' + deploy => /meu-pc e /api/meu-pc voltam a 404;
       // os links continuam no banco e voltam a funcionar quando religar.
       FEATURE_MEU_PC: 'true',
+      // Botao "Reiniciar relogio" (corte de energia via Shelly, routes/rh.js). 'false' => rota 404
+      // e rebootAvailable=false em /api/rh/clocks/status.
+      FEATURE_CLOCK_REBOOT: 'false',
       IPBAN_SAAS_URL: 'https://ipban.softwareinovations.com.br',
       PORT:     3847,
       DB_PATH:  '/opt/dt-manager/data/dt-manager.db',

@@ -10,6 +10,12 @@ const http    = require('http');
 const router  = express.Router();
 const db      = require('../db-pg');
 const { asyncHandler } = require('../middleware/asyncHandler');
+const { internalAuth } = require('../middleware/internalAuth');
+const { adminAuth }    = require('../middleware/adminAuth');
+const logger           = require('../services/logger');
+
+// Todas as rotas de RH exigem x-internal-key (antes eram publicas na internet).
+router.use(internalAuth);
 
 const CLOCK_PROXY_URL   = process.env.CLOCK_PROXY_URL   || 'http://192.168.17.252:4321';
 const CLOCK_PROXY_TOKEN = process.env.CLOCK_PROXY_TOKEN || '';
@@ -169,6 +175,10 @@ router.get('/clocks/status', async (req, res) => {
   }
   try {
     const result = await callClockProxy('/rh/clocks/status', null, 'GET');
+    // Flag avaliada a cada request (nao no load do modulo): desligada => botao some.
+    if (process.env.FEATURE_CLOCK_REBOOT !== 'true' && Array.isArray(result.clocks)) {
+      result.clocks = result.clocks.map(c => ({ ...c, rebootAvailable: false }));
+    }
     res.json(result);
   } catch (err) {
     res.status(502).json({
@@ -202,6 +212,55 @@ router.post('/clock/:ip/mark-new', async (req, res) => {
       detail: err.message,
       hint:   `Verifique se o Servidor Skill esta acessivel em ${CLOCK_PROXY_URL}`,
     });
+  }
+});
+
+// Auditoria do reinicio em clock_operation_log (best-effort: falha so loga, nao derruba a resposta).
+async function auditClockReboot(triggeredBy, success, detail) {
+  try {
+    await db.logClockOperation({
+      operation: 'clock_reboot',
+      cpf: '', // coluna cpf e NOT NULL; reinicio nao tem funcionario
+      triggeredBy,
+      timestamp: new Date().toISOString(),
+      success,
+      detail: JSON.stringify(detail),
+    });
+  } catch (e) {
+    logger.error('Falha ao gravar auditoria de reinicio de relogio', { ip: detail.ip, error: e.message });
+  }
+}
+
+// Pre-condicoes da rota de reinicio (flag, token do proxy, IP) -> { status, body } ou null.
+function rebootPreconditionError(ip) {
+  if (process.env.FEATURE_CLOCK_REBOOT !== 'true') {
+    return { status: 404, body: { error: 'Reinicio de relogio desabilitado' } };
+  }
+  if (!CLOCK_PROXY_TOKEN) return { status: 500, body: { error: 'CLOCK_PROXY_TOKEN nao configurado' } };
+  if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) return { status: 400, body: { error: 'IP invalido' } };
+  return null;
+}
+
+// POST /api/rh/clock/:ip/reboot
+// Reinicia o relogio cortando a energia via Shelly (clock-proxy). Exige x-internal-key
+// (router) + X-Admin-Secret. Body: { offSeconds?: number, triggeredBy?: string }
+router.post('/clock/:ip/reboot', adminAuth, async (req, res) => {
+  const rejection = rebootPreconditionError(req.params.ip);
+  if (rejection) return res.status(rejection.status).json(rejection.body);
+  const ip = req.params.ip;
+  const { offSeconds, triggeredBy: by } = req.body || {};
+  const triggeredBy = (typeof by === 'string' && by) || 'dashboard';
+
+  try {
+    const result = await callClockProxy(`/clock/${ip}/reboot`, { offSeconds, triggeredBy }, 'POST');
+    await auditClockReboot(triggeredBy, true, { ip, store: result.store, offSeconds: result.offSeconds, wasOn: result.wasOn });
+    res.json(result);
+  } catch (err) {
+    await auditClockReboot(triggeredBy, false, { ip, status: err.statusCode, error: err.message });
+    if (err.statusCode && err.statusCode < 500) {
+      return res.status(err.statusCode).json(err.body || { error: err.message });
+    }
+    res.status(502).json({ error: 'Falha ao reiniciar relogio', detail: err.message });
   }
 });
 

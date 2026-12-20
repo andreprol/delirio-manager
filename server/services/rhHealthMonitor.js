@@ -13,6 +13,7 @@ const http = require('http');
 const { sendAlert } = require('./resendAlert');
 const logger = require('./logger');
 const leaderElection = require('./leaderElection');
+const { loadInternalKey } = require('../middleware/internalAuth');
 
 const POLL_INTERVAL_MS    = 5 * 60 * 1000;  // 5 min — mesma cadência do infra/watchdog.sh
 const BACKOFF_INTERVAL_MS = 30 * 60 * 1000; // cadência enquanto em circuit-breaker (proxy down)
@@ -33,7 +34,11 @@ const state = {
 function fetchClocksStatus(port) {
   return new Promise((resolve, reject) => {
     const req = http.request(
-      { hostname: 'localhost', port, path: '/api/rh/clocks/status', method: 'GET' },
+      {
+        hostname: 'localhost', port, path: '/api/rh/clocks/status', method: 'GET',
+        // /api/rh exige x-internal-key; sem ela o monitor receberia 401/503 e alertaria falsamente.
+        headers: { 'x-internal-key': loadInternalKey() || '' },
+      },
       (res) => {
         let data = '';
         res.on('data', chunk => { data += chunk; });

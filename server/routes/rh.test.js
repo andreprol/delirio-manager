@@ -11,6 +11,8 @@ const request = require('supertest');
 
 jest.mock('../db-pg', () => ({}));
 
+const KEY = 'test-internal-key';
+
 function startMockClockProxy(handler) {
   return new Promise((resolve) => {
     const server = http.createServer(handler);
@@ -23,6 +25,8 @@ describe('routes/rh.js — acompanhamento diário de AFD', () => {
   let app;
   const savedEnv = { ...process.env };
 
+  beforeEach(() => { process.env.INTERNAL_API_KEY = KEY; });
+
   afterEach(async () => {
     if (mockServer) await new Promise(r => mockServer.close(r));
     mockServer = undefined;
@@ -33,6 +37,7 @@ describe('routes/rh.js — acompanhamento diário de AFD', () => {
     mockServer = await startMockClockProxy(handler);
     process.env.CLOCK_PROXY_URL   = `http://127.0.0.1:${mockServer.address().port}`;
     process.env.CLOCK_PROXY_TOKEN = 'test-token';
+    process.env.INTERNAL_API_KEY  = KEY;
     jest.resetModules();
     jest.mock('../db-pg', () => ({}));
     const router = require('./rh');
@@ -50,13 +55,13 @@ describe('routes/rh.js — acompanhamento diário de AFD', () => {
         res.end(JSON.stringify({ status: 'running', date: '2026-12-02' }));
       });
 
-      const res = await request(app).post('/api/rh/afd/daily/run').send({ date: '2026-12-02' });
+      const res = await request(app).post('/api/rh/afd/daily/run').set('x-internal-key', KEY).send({ date: '2026-12-02' });
       expect(res.status).toBe(202);
       expect(res.body).toEqual({ status: 'running', date: '2026-12-02' });
     });
 
     it('ips com formato inválido (não é lista de strings) → 400, nem tenta conectar no clock-proxy', async () => {
-      const res = await request(app).post('/api/rh/afd/daily/run').send({ ips: 'não-é-array' });
+      const res = await request(app).post('/api/rh/afd/daily/run').set('x-internal-key', KEY).send({ ips: 'não-é-array' });
       expect(res.status).toBe(400);
       expect(res.body.error).toMatch(/lista de strings/);
     });
@@ -72,7 +77,7 @@ describe('routes/rh.js — acompanhamento diário de AFD', () => {
         });
       });
 
-      const res = await request(app).post('/api/rh/afd/daily/run').send({ date: '2026-12-02', ips: ['192.168.14.151'] });
+      const res = await request(app).post('/api/rh/afd/daily/run').set('x-internal-key', KEY).send({ date: '2026-12-02', ips: ['192.168.14.151'] });
       expect(res.status).toBe(202);
       expect(res.body.ips).toEqual(['192.168.14.151']);
     });
@@ -83,7 +88,7 @@ describe('routes/rh.js — acompanhamento diário de AFD', () => {
         res.end(JSON.stringify({ error: 'Já existe uma leitura diária em andamento (2026-12-01)' }));
       });
 
-      const res = await request(app).post('/api/rh/afd/daily/run').send({});
+      const res = await request(app).post('/api/rh/afd/daily/run').set('x-internal-key', KEY).send({});
       expect(res.status).toBe(409);
       expect(res.body.error).toMatch(/em andamento/);
     });
@@ -101,7 +106,7 @@ describe('routes/rh.js — acompanhamento diário de AFD', () => {
       app.use(express.json());
       app.use('/api/rh', router);
 
-      const res = await request(app).post('/api/rh/afd/daily/run').send({});
+      const res = await request(app).post('/api/rh/afd/daily/run').set('x-internal-key', KEY).send({});
       expect(res.status).toBe(502);
       expect(res.body.hint).toContain('127.0.0.1:65533');
     });
@@ -116,7 +121,7 @@ describe('routes/rh.js — acompanhamento diário de AFD', () => {
       app.use(express.json());
       app.use('/api/rh', router);
 
-      const res = await request(app).post('/api/rh/afd/daily/run').send({});
+      const res = await request(app).post('/api/rh/afd/daily/run').set('x-internal-key', KEY).send({});
       expect(res.status).toBe(500);
     });
   });
@@ -130,7 +135,7 @@ describe('routes/rh.js — acompanhamento diário de AFD', () => {
         res.end(JSON.stringify({ ok: true }));
       });
 
-      const res = await request(app).post('/api/rh/afd/backfill/reset');
+      const res = await request(app).post('/api/rh/afd/backfill/reset').set('x-internal-key', KEY);
       expect(res.status).toBe(200);
       expect(res.body).toEqual({ ok: true });
     });
@@ -141,7 +146,7 @@ describe('routes/rh.js — acompanhamento diário de AFD', () => {
         res.end(JSON.stringify({ error: 'Não dá pra resetar com um backfill em andamento.' }));
       });
 
-      const res = await request(app).post('/api/rh/afd/backfill/reset');
+      const res = await request(app).post('/api/rh/afd/backfill/reset').set('x-internal-key', KEY);
       expect(res.status).toBe(409);
       expect(res.body.error).toMatch(/em andamento/);
     });
@@ -161,7 +166,7 @@ describe('routes/rh.js — acompanhamento diário de AFD', () => {
         }));
       });
 
-      const res = await request(app).get('/api/rh/afd/daily/log?date=2026-12-01');
+      const res = await request(app).get('/api/rh/afd/daily/log?date=2026-12-01').set('x-internal-key', KEY);
       expect(res.status).toBe(200);
       expect(res.body.items).toHaveLength(2);
       expect(res.body.items.find(i => i.store === 'Niterói').status).toBe('skipped');
@@ -173,7 +178,7 @@ describe('routes/rh.js — acompanhamento diário de AFD', () => {
         res.end(JSON.stringify({ date: '2026-11-15', status: 'not_run' }));
       });
 
-      const res = await request(app).get('/api/rh/afd/daily/log?date=2026-11-15');
+      const res = await request(app).get('/api/rh/afd/daily/log?date=2026-11-15').set('x-internal-key', KEY);
       expect(res.status).toBe(404);
       expect(res.body.status).toBe('not_run');
     });
@@ -185,9 +190,162 @@ describe('routes/rh.js — acompanhamento diário de AFD', () => {
         res.end(JSON.stringify({ dates: ['2026-12-02', '2026-12-01'] }));
       });
 
-      const res = await request(app).get('/api/rh/afd/daily/log');
+      const res = await request(app).get('/api/rh/afd/daily/log').set('x-internal-key', KEY);
       expect(res.status).toBe(200);
       expect(res.body.dates).toEqual(['2026-12-02', '2026-12-01']);
+    });
+  });
+
+  describe('autenticacao de /api/rh', () => {
+    const okProxy = (req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ clocks: [] }));
+    };
+
+    it('GET sem x-internal-key -> 401', async () => {
+      await mountWithMockClockProxy(okProxy);
+      const res = await request(app).get('/api/rh/clocks/status');
+      expect(res.status).toBe(401);
+    });
+
+    it('POST sem x-internal-key -> 401', async () => {
+      await mountWithMockClockProxy(okProxy);
+      const res = await request(app).post('/api/rh/clock/192.168.14.151/mark-new');
+      expect(res.status).toBe(401);
+    });
+
+    it('GET com x-internal-key correta -> passa', async () => {
+      await mountWithMockClockProxy(okProxy);
+      const res = await request(app).get('/api/rh/clocks/status').set('x-internal-key', KEY);
+      expect(res.status).toBe(200);
+    });
+  });
+
+  const IP = '192.168.14.151';
+  const SECRET = 'test-admin-secret';
+  let db;
+
+  async function mountReboot(handler) {
+    await mountWithMockClockProxy(handler);
+    process.env.ADMIN_SECRET = SECRET;
+    db = require('../db-pg');
+    db.logClockOperation = jest.fn().mockResolvedValue();
+  }
+  const reboot = (body = { offSeconds: 10 }) => request(app)
+    .post(`/api/rh/clock/${IP}/reboot`).set('x-internal-key', KEY).set('X-Admin-Secret', SECRET).send(body);
+  const json = (res, status, obj) => {
+    res.writeHead(status, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(obj));
+  };
+
+  describe('reinicio de relogio — flag e validacao', () => {
+    it('sem X-Admin-Secret -> 401', async () => {
+      process.env.FEATURE_CLOCK_REBOOT = 'true';
+      await mountReboot((req, res) => json(res, 200, { ok: true }));
+      const res = await request(app).post(`/api/rh/clock/${IP}/reboot`).set('x-internal-key', KEY).send({});
+      expect(res.status).toBe(401);
+    });
+
+    it('flag desligada -> 404 e nao chama o clock-proxy', async () => {
+      delete process.env.FEATURE_CLOCK_REBOOT;
+      const proxy = jest.fn((req, res) => json(res, 200, { ok: true }));
+      await mountReboot(proxy);
+      const res = await reboot();
+      expect(res.status).toBe(404);
+      expect(res.body.error).toBe('Reinicio de relogio desabilitado');
+      expect(proxy).not.toHaveBeenCalled();
+    });
+
+    it('flag desligada -> clocks/status forca rebootAvailable:false', async () => {
+      delete process.env.FEATURE_CLOCK_REBOOT;
+      await mountReboot((req, res) => json(res, 200, { clocks: [{ ip: IP, rebootAvailable: true }, { ip: '1.1.1.1', rebootAvailable: true }] }));
+      const res = await request(app).get('/api/rh/clocks/status').set('x-internal-key', KEY);
+      expect(res.body.clocks.map(c => c.rebootAvailable)).toEqual([false, false]);
+    });
+
+    it('flag ligada -> clocks/status preserva rebootAvailable do proxy', async () => {
+      process.env.FEATURE_CLOCK_REBOOT = 'true';
+      await mountReboot((req, res) => json(res, 200, { clocks: [{ ip: IP, rebootAvailable: true }] }));
+      const res = await request(app).get('/api/rh/clocks/status').set('x-internal-key', KEY);
+      expect(res.body.clocks[0].rebootAvailable).toBe(true);
+    });
+
+    it('IP invalido -> 400', async () => {
+      process.env.FEATURE_CLOCK_REBOOT = 'true';
+      await mountReboot((req, res) => json(res, 200, { ok: true }));
+      const res = await request(app).post('/api/rh/clock/abc/reboot')
+        .set('x-internal-key', KEY).set('X-Admin-Secret', SECRET).send({});
+      expect(res.status).toBe(400);
+    });
+  });
+
+  describe('reinicio de relogio — sucesso e auditoria', () => {
+    it('flag ligada + proxy 200 -> 200, repassa offSeconds/triggeredBy e grava auditoria', async () => {
+      process.env.FEATURE_CLOCK_REBOOT = 'true';
+      let received;
+      await mountReboot((req, res) => {
+        let b = '';
+        req.on('data', c => { b += c; });
+        req.on('end', () => {
+          received = { url: req.url, body: JSON.parse(b) };
+          json(res, 200, { ok: true, ip: IP, store: 'Tijuca', offSeconds: 10, wasOn: true, at: 'x' });
+        });
+      });
+      const res = await reboot({ offSeconds: 10 });
+      expect(res.status).toBe(200);
+      expect(res.body.ok).toBe(true);
+      expect(received).toEqual({ url: `/clock/${IP}/reboot`, body: { offSeconds: 10, triggeredBy: 'dashboard' } });
+      expect(db.logClockOperation).toHaveBeenCalledTimes(1);
+      const arg = db.logClockOperation.mock.calls[0][0];
+      expect(arg).toMatchObject({ operation: 'clock_reboot', triggeredBy: 'dashboard', success: true });
+      expect(arg.detail).toContain(IP);
+      expect(arg.detail).toContain('Tijuca');
+    });
+
+    it('falha ao gravar auditoria nao derruba a resposta', async () => {
+      process.env.FEATURE_CLOCK_REBOOT = 'true';
+      await mountReboot((req, res) => json(res, 200, { ok: true, ip: IP, store: 'Tijuca' }));
+      db.logClockOperation.mockRejectedValue(new Error('db fora'));
+      const res = await reboot();
+      expect(res.status).toBe(200);
+    });
+  });
+
+  describe('reinicio de relogio — erros do clock-proxy', () => {
+    it('proxy 429 -> 429 com retryAfterSec repassado', async () => {
+      process.env.FEATURE_CLOCK_REBOOT = 'true';
+      await mountReboot((req, res) => json(res, 429, { error: 'Aguarde', retryAfterSec: 120 }));
+      const res = await reboot();
+      expect(res.status).toBe(429);
+      expect(res.body).toEqual({ error: 'Aguarde', retryAfterSec: 120 });
+      expect(db.logClockOperation.mock.calls[0][0].success).toBe(false);
+    });
+
+    it('proxy 404 -> 404 com o mesmo body', async () => {
+      process.env.FEATURE_CLOCK_REBOOT = 'true';
+      await mountReboot((req, res) => json(res, 404, { error: 'Sem Shelly' }));
+      const res = await reboot();
+      expect(res.status).toBe(404);
+      expect(res.body).toEqual({ error: 'Sem Shelly' });
+    });
+
+    it('proxy 500 -> 502 Falha ao reiniciar relogio', async () => {
+      process.env.FEATURE_CLOCK_REBOOT = 'true';
+      await mountReboot((req, res) => json(res, 500, { error: 'boom' }));
+      const res = await reboot();
+      expect(res.status).toBe(502);
+      expect(res.body.error).toBe('Falha ao reiniciar relogio');
+    });
+
+    it('proxy fora do ar -> 502', async () => {
+      process.env.FEATURE_CLOCK_REBOOT = 'true';
+      await mountReboot((req, res) => json(res, 200, {}));
+      await new Promise(r => mockServer.close(r));
+      mockServer = undefined;
+      const res = await reboot();
+      expect(res.status).toBe(502);
+      expect(res.body.error).toBe('Falha ao reiniciar relogio');
+      expect(res.body.detail).toBeTruthy();
     });
   });
 });

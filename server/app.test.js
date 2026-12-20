@@ -91,6 +91,7 @@ jest.mock('./services/blobSas', () => ({
 // process.env uma única vez, no load do módulo.
 process.env.CLOCK_PROXY_TOKEN = 'test-clock-proxy-token';
 process.env.CLOCK_PROXY_URL   = 'http://127.0.0.1:34521';
+process.env.INTERNAL_API_KEY  = 'test-internal-key';
 
 // Importa app depois dos mocks
 const app = require('./app');
@@ -891,19 +892,19 @@ describe('POST /api/rh/clock/:ip/mark-new', () => {
   afterAll((done) => { fakeClockProxy.close(done); });
 
   it('proxeia a marcação e retorna ok:true', async () => {
-    const res = await request(app).post('/api/rh/clock/192.168.14.151/mark-new');
+    const res = await request(app).post('/api/rh/clock/192.168.14.151/mark-new').set('x-internal-key', 'test-internal-key');
     expect(res.status).toBe(200);
     expect(res.body).toEqual({ ok: true, ip: '192.168.14.151' });
   });
 
   it('repassa erro 400 do clock-proxy com o status e mensagem originais', async () => {
-    const res = await request(app).post('/api/rh/clock/192.168.99.99/mark-new');
+    const res = await request(app).post('/api/rh/clock/192.168.99.99/mark-new').set('x-internal-key', 'test-internal-key');
     expect(res.status).toBe(400);
     expect(res.body.error).toBe('IP 192.168.99.99 nao esta em CLOCK_IPS');
   });
 
   it('rejeita IP mal formado com 400 sem chamar o clock-proxy', async () => {
-    const res = await request(app).post('/api/rh/clock/192.168.1.1%2F..%2Fadmin/mark-new');
+    const res = await request(app).post('/api/rh/clock/192.168.1.1%2F..%2Fadmin/mark-new').set('x-internal-key', 'test-internal-key');
     expect(res.status).toBe(400);
     expect(res.body.error).toBe('IP invalido');
   });
