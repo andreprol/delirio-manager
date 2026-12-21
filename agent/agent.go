@@ -77,6 +77,11 @@ type Agent struct {
 	// que como campo porque terminateCompanion precisa dos atomics acima
 	// (não é função livre).
 	terminateCompanionFn func()
+
+	// systemCompanion: companion SYSTEM da tela de login (sem usuário logado),
+	// separado do companion de usuário acima -- sessionWatchTick nunca mexe
+	// nele. Ver companion_system_windows.go.
+	systemCompanion systemCompanionState
 }
 
 // enumerateSessionsFn/isCompanionAliveFn/launchCompanionFn: substituíveis em
@@ -995,6 +1000,7 @@ func (a *Agent) doTerminateCompanion() {
 func (a *Agent) stop() {
 	close(a.stopCh)
 	a.terminateCompanion()
+	a.systemCompanion.terminate()
 	logInfo("Agente parado.")
 }
 

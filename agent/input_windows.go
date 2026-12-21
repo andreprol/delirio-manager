@@ -121,6 +121,10 @@ func dispatchLiveSessionInput(msg inputMessage, sessionID string, w frameWriter)
 	case "keyup":
 		applyKeyboardInput(sessionID, msg, false)
 	default:
+		if !systemModeAllowsInput(msg.Type) {
+			logWarn(fmt.Sprintf("companion SYSTEM: input %q recusado (só mouse/teclado/colar texto)", msg.Type))
+			return
+		}
 		dispatchSessionControlInput(msg, sessionID, w)
 	}
 }
@@ -142,7 +146,7 @@ func dispatchSessionControlInput(msg inputMessage, sessionID string, w frameWrit
 	case "unlock-local-input":
 		applyLocalInputLock(sessionID, false)
 	case "clipboard-paste":
-		applyClipboardPaste(msg)
+		applyClipboardPaste(sessionID, msg)
 	case "clipboard-get-file":
 		applyClipboardGetFile(msg, w)
 	case "clipboard-get-sequence":
@@ -231,8 +235,12 @@ func applyKeyboardInput(sessionID string, msg inputMessage, down bool) {
 // applyClipboardPaste chama injectClipboardPasteFn e loga o resultado —
 // mesmo motivo de applyMouseMove/applyKeyboardInput (extração pra não
 // estourar a complexidade ciclomática de dispatchLiveSessionInput).
-func applyClipboardPaste(msg inputMessage) {
-	if err := injectClipboardPasteFn(msg.Text); err != nil {
+func applyClipboardPaste(sessionID string, msg inputMessage) {
+	// withActiveDesktopIfSessionZero: no companion SYSTEM o Ctrl+V sintético
+	// precisa ir pra desktop de input atual (Winlogon ou Default), igual
+	// mouse/teclado.
+	err := withActiveDesktopIfSessionZero(sessionID, func() error { return injectClipboardPasteFn(msg.Text) })
+	if err != nil {
 		logWarn(fmt.Sprintf("companion: falha ao colar via clipboard: %v", err))
 	}
 }

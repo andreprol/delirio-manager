@@ -53,23 +53,26 @@ const pipeDialRetryInterval = 50 * time.Millisecond
 // inicialização, não por timeout real — confirmado via repro isolado
 // (dial falha em ~500µs com "file not found", nunca espera o timeout).
 func sendPipeRequest(msg pipeMessage, timeout time.Duration) (pipeMessage, error) {
+	return sendPipeRequestOn(pipeName, msg, timeout, nil)
+}
+
+// sendPipeRequestOn: sendPipeRequest numa pipe qualquer. verify (opcional)
+// roda logo após conectar, antes de mandar qualquer byte -- usado pelo
+// companion SYSTEM pra conferir o PID de quem serve a pipe.
+func sendPipeRequestOn(name string, msg pipeMessage, timeout time.Duration, verify func(net.Conn) error) (pipeMessage, error) {
 	var resp pipeMessage
 	deadline := time.Now().Add(timeout)
 
-	var conn net.Conn
-	var err error
-	for {
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			return resp, fmt.Errorf("conectar na pipe do companion: timeout após %s: %w", timeout, err)
-		}
-		conn, err = winio.DialPipe(pipeName, &remaining)
-		if err == nil {
-			break
-		}
-		time.Sleep(pipeDialRetryInterval)
+	conn, err := dialPipeUntil(name, deadline, timeout)
+	if err != nil {
+		return resp, err
 	}
 	defer conn.Close()
+	if verify != nil {
+		if err := verify(conn); err != nil {
+			return resp, err
+		}
+	}
 	// deadline (não time.Now().Add(timeout) de novo): o loop de retry acima
 	// já pode ter consumido parte do timeout em tentativas de dial — rearmar
 	// o timeout inteiro aqui faria uma chamada bloquear até ~2×timeout no
@@ -125,6 +128,24 @@ func currentUserSID() (string, error) {
 		return "", fmt.Errorf("obter SID do usuário atual: %w", err)
 	}
 	return u.User.Sid.String(), nil
+}
+
+// dialPipeUntil: retry de winio.DialPipe até deadline (ver comentário de
+// sendPipeRequest pro porquê do retry próprio).
+func dialPipeUntil(name string, deadline time.Time, timeout time.Duration) (net.Conn, error) {
+	var err error
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return nil, fmt.Errorf("conectar na pipe do companion: timeout após %s: %w", timeout, err)
+		}
+		var conn net.Conn
+		conn, err = winio.DialPipe(name, &remaining)
+		if err == nil {
+			return conn, nil
+		}
+		time.Sleep(pipeDialRetryInterval)
+	}
 }
 
 // pipeSecurityDescriptor monta o SDDL do DACL aplicado à pipe. Histórico da
@@ -204,6 +225,12 @@ func currentUserSID() (string, error) {
 // Everyone/anônimo/outros usuários da máquina — não bloqueia outro processo
 // do MESMO usuário logado.
 func pipeSecurityDescriptor() (string, error) {
+	if companionSystemMode {
+		// Companion SYSTEM: só SYSTEM (serviço + o próprio companion). Sem BA --
+		// a maioria das contas de loja é admin, e esta pipe carrega o
+		// CompanionToken de uma sessão que roda como SYSTEM.
+		return "D:P(A;;GA;;;SY)", nil
+	}
 	selfSID, err := currentUserSID()
 	if err != nil {
 		return "", fmt.Errorf("obter SID própria pra restringir ACL da pipe: %w", err)
@@ -237,7 +264,7 @@ func listenPipe(handler func(pipeMessage) pipeMessage, stopCh <-chan struct{}) e
 		return fmt.Errorf("não restringiu ACL da pipe, recusando abrir (fail-closed): %w", err)
 	}
 	cfg := &winio.PipeConfig{SecurityDescriptor: sd}
-	listener, err := winio.ListenPipe(pipeName, cfg)
+	listener, err := winio.ListenPipe(activePipeName(), cfg)
 	if err != nil {
 		return fmt.Errorf("falha ao abrir pipe: %w", err)
 	}

@@ -305,6 +305,7 @@ func (a *Agent) checkAndUpdate(latest UpdateInfo) {
 	//    pipe (winio.ListenPipe/FILE_CREATE falha se já existir uma
 	//    instância), impedindo o companion novo de nascer de verdade depois.
 	a.terminateCompanion()
+	a.systemCompanion.terminate()
 
 	// 6. Sai com codigo nao-zero — o SCM aplica a recovery action e reinicia
 	//    o servico com o novo binario ja no lugar.

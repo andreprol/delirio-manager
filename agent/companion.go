@@ -26,7 +26,15 @@ func isCompanionMode(args []string) bool {
 // interativa do usuário (lançado pelo serviço via CreateProcessAsUser),
 // nunca no serviço (Session 0). Lê o mesmo config.json do serviço.
 func runCompanion() error {
-	initLogger("companion.log")
+	// argv do PRÓPRIO processo decide o modo -- nunca a pipe (ver
+	// companion_system_windows.go). Log separado: o companion de usuário e o
+	// SYSTEM podem rodar ao mesmo tempo (usuário loga com sessão aberta).
+	companionSystemMode = isSystemSessionMode(os.Args)
+	if companionSystemMode {
+		initLogger("companion-system.log")
+	} else {
+		initLogger("companion.log")
+	}
 
 	// Instância única garantida por companionPipeLoop (não por um probe
 	// separado aqui): se já existir outra instância servindo a pipe,
@@ -52,7 +60,11 @@ func runCompanion() error {
 		return err
 	}
 
-	logInfo("Companion iniciado.")
+	if companionSystemMode {
+		logInfo("Companion iniciado (modo SYSTEM, sessão do console).")
+	} else {
+		logInfo("Companion iniciado.")
+	}
 
 	// Trava já de cara, antes de qualquer sessão poder pedir lock-local-input
 	// ("Travar usuário") — ver comentário de startBlockInputWorker em
@@ -77,7 +89,11 @@ func runCompanion() error {
 	// ainda incompleta (Task 3/13 do agente), nunca reportar atividade pro
 	// servidor antes dele ter a rota /api/activity habilitada, senão as 224
 	// máquinas martelam 404 a cada 4s indefinidamente.
-	if featureLiveAccessEnabled() {
+	// Companion SYSTEM: sem usuário, sem relatório de atividade; e sai sozinho
+	// quando fica sem sessão ao vivo (não deixa processo SYSTEM sobrando).
+	if companionSystemMode {
+		go systemCompanionIdleWatch(stopCh, func() { os.Exit(0) }, systemCompanionIdleTick, systemCompanionIdleExit)
+	} else if featureLiveAccessEnabled() {
 		go activityReportLoop(cfg, stopCh)
 	}
 	go companionPipeLoop(cfg, stopCh)
@@ -197,6 +213,11 @@ func companionPipeLoop(cfg *Config, stopCh <-chan struct{}) {
 // cfg.ServerURL garante que o companion só conecta no servidor real,
 // mesmo que o resto da mensagem tenha vindo de um processo não confiável.
 func handleCompanionPipeMessage(msg pipeMessage, cfg *Config) pipeMessage {
+	// Companion SYSTEM só atende a sessão ao vivo: screenshot avulso (e
+	// qualquer coisa futura, como arquivo/clipboard) nunca roda como SYSTEM.
+	if !systemModeAllows(msg.Type) {
+		return pipeMessage{RequestID: msg.RequestID, Error: fmt.Sprintf("companion SYSTEM não atende %q", msg.Type)}
+	}
 	switch msg.Type {
 	case "capture-screenshot":
 		jpegBytes, err := captureOneScreenshotJPEG(defaultJPEGQuality)
@@ -222,11 +243,10 @@ func handleCompanionPipeMessage(msg pipeMessage, cfg *Config) pipeMessage {
 		// de check-then-act real entre ele e esta chamada (pipe aceita
 		// conexões concorrentes), fazendo o ACK mentir sobre duplicata.
 		// cfg.ServerURL (local), nunca msg.ServerURL — ver comentário da
-		// função sobre por quê. sessionZero=false sempre aqui: o companion
-		// só existe quando JÁ há sessão interativa de verdade (ver
-		// session_windows.go) -- modo session-zero é exclusivo do serviço
-		// assumindo direto, sem companion (handleStartLiveSession, commands.go).
-		if !startLiveSessionFn(msg.SessionID, msg.Mode, msg.CompanionToken, cfg.ServerURL, false) {
+		// função sobre por quê.
+		// companionSystemMode: o companion SYSTEM é o novo modo session-zero
+		// (tela de login) -- reanexa à desktop de input a cada frame.
+		if !startLiveSessionFn(msg.SessionID, msg.Mode, msg.CompanionToken, cfg.ServerURL, companionSystemMode) {
 			return pipeMessage{RequestID: msg.RequestID, Error: fmt.Sprintf("sessão %s já está ativa", msg.SessionID)}
 		}
 		return pipeMessage{RequestID: msg.RequestID}

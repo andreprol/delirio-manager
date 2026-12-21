@@ -273,7 +273,16 @@ func launchCompanion(sessionID uint32) (companionPID uint32, companionHandle win
 	}
 	defer primaryToken.Close() //nolint:errcheck
 
-	// Bloco de ambiente do USUÁRIO da sessão (não do SYSTEM que lança o
+	return spawnCompanionProcess(primaryToken, "", `winsta0\default`)
+}
+
+// spawnCompanionProcess: parte comum a launchCompanion (token do usuário) e
+// launchSystemCompanion (token SYSTEM na sessão do console) -- ambiente do
+// token, cmdline "<exe> --companion<extraArgs>", desktop inicial, Job Object
+// kill-on-close e CREATE_SUSPENDED (ver comentários abaixo).
+func spawnCompanionProcess(primaryToken windows.Token, extraArgs string, desktop string) (companionPID uint32, companionHandle windows.Handle, companionJob windows.Handle, err error) {
+	// Bloco de ambiente do TOKEN recebido (usuário da sessão em launchCompanion;
+	// SYSTEM em launchSystemCompanion) -- não do serviço que lança o
 	// processo — sem isso o companion herdaria %APPDATA%/%USERPROFILE% do
 	// contexto errado; documentado pela Microsoft como o jeito correto de
 	// popular lpEnvironment em CreateProcessAsUser). FEATURE_LIVE_ACCESS não
@@ -290,12 +299,12 @@ func launchCompanion(sessionID uint32) (companionPID uint32, companionHandle win
 	if err != nil {
 		return 0, 0, 0, fmt.Errorf("os.Executable: %w", err)
 	}
-	cmdLine := fmt.Sprintf(`"%s" --companion`, exePath)
+	cmdLine := fmt.Sprintf(`"%s" --companion%s`, exePath, extraArgs)
 	cmdLineUTF16, err := windows.UTF16PtrFromString(cmdLine)
 	if err != nil {
 		return 0, 0, 0, fmt.Errorf("UTF16PtrFromString(cmdLine): %w", err)
 	}
-	desktopUTF16, err := windows.UTF16PtrFromString(`winsta0\default`)
+	desktopUTF16, err := windows.UTF16PtrFromString(desktop)
 	if err != nil {
 		return 0, 0, 0, fmt.Errorf("UTF16PtrFromString(desktop): %w", err)
 	}

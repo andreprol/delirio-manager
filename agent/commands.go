@@ -398,16 +398,22 @@ func (a *Agent) handleStartLiveSession(cmd Command) (string, error) {
 	// Windows interativa, 14/11/2026) -- sem companion vivo AGORA (tela de
 	// login/lock/UAC/boot, ou companion ainda não teve tempo de nascer),
 	// o caminho de sempre (pipe) falharia de cara (ninguém escutando do
-	// outro lado). Com FEATURE_SESSION0_CAPTURE ligada, o PRÓPRIO SERVIÇO
-	// assume direto (sessionZero=true), sem esperar nenhum companion.
+	// outro lado). Com FEATURE_SESSION0_CAPTURE ligada, o serviço lança o
+	// companion SYSTEM na sessão do console e a sessão roda nele.
 	if !a.hasLiveCompanion() {
 		if !featureSessionZeroCaptureEnabled() {
 			return "", fmt.Errorf("start-live-session: sem companion ativo e FEATURE_SESSION0_CAPTURE desabilitada neste agente")
 		}
-		if !startLiveSessionFn(params.SessionID, params.Mode, params.CompanionToken, a.cfg.ServerURL, true) {
-			return "", fmt.Errorf("start-live-session: sessão %s já está ativa (modo session-zero)", params.SessionID)
+		// Companion SYSTEM na sessão do console (21/12/2026): o serviço, na
+		// sessão 0, só via um display vazio (tela preta) -- ver
+		// companion_system_windows.go.
+		if err := a.systemCompanion.startLiveSession(pipeMessage{
+			Type: "start-live-session", RequestID: generateUUID(),
+			SessionID: params.SessionID, Mode: params.Mode, CompanionToken: params.CompanionToken,
+		}); err != nil {
+			return "", fmt.Errorf("start-live-session (companion SYSTEM): %w", err)
 		}
-		return "Sessão ao vivo iniciada em modo session-zero (sem sessão interativa).", nil
+		return "Sessão ao vivo iniciada no companion SYSTEM (sem sessão interativa).", nil
 	}
 
 	_, err := sendPipeRequestFn(pipeMessage{
@@ -456,6 +462,12 @@ func (a *Agent) handleStopLiveSession(cmd Command) (string, error) {
 	// ver livesession_windows.go) -- só pergunta "este processo (serviço)
 	// tem uma sessão local com essa sessionID", nunca reavalia a condição
 	// que levou a ela existir.
+	// Aberta no companion SYSTEM: mesma lógica de "registro gravado no
+	// START" -- nunca reavaliar se há companion de usuário agora.
+	if a.systemCompanion.owns(params.SessionID) {
+		a.systemCompanion.stopLiveSession(params.SessionID)
+		return "Sessão ao vivo encerrada (companion SYSTEM).", nil
+	}
 	if isLiveSessionActive(params.SessionID) {
 		stopLiveSessionFn(params.SessionID)
 		return "Sessão ao vivo encerrada (modo session-zero).", nil

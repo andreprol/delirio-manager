@@ -606,46 +606,56 @@ func TestHandleStopLiveSessionFeatureDisabled(t *testing.T) {
 
 // ── modo session-zero (item 1, 14/11/2026 -- acesso sem sessão interativa) ───
 
-// TestHandleStartLiveSessionSessionZeroEnabled: sem companion vivo
-// (hasLiveCompanion=false, default de newTestAgent/isCompanionAliveFn real
-// com handle 0) e FEATURE_SESSION0_CAPTURE ligada -- o SERVIÇO assume
-// direto via startLiveSessionFn(sessionZero=true), nunca passa pela pipe.
+// TestHandleStartLiveSessionSessionZeroEnabled: sem companion de usuário
+// vivo e FEATURE_SESSION0_CAPTURE ligada -- desde 21/12/2026 o serviço NÃO
+// captura mais direto (sessão 0 = tela preta): lança o companion SYSTEM na
+// sessão do console e manda start-live-session pela pipe dele, conferindo o
+// PID de quem serve a pipe. Nunca usa a pipe do companion de usuário nem
+// startLiveSessionFn local.
 func TestHandleStartLiveSessionSessionZeroEnabled(t *testing.T) {
 	setFeatureLiveAccessEnabled(true)
 	t.Cleanup(func() { setFeatureLiveAccessEnabled(false) })
 	setFeatureSessionZeroCaptureEnabled(true)
 	t.Cleanup(func() { setFeatureSessionZeroCaptureEnabled(false) })
+	mocks := mockSystemCompanion(t)
 
 	origPipe := sendPipeRequestFn
 	t.Cleanup(func() { sendPipeRequestFn = origPipe })
 	sendPipeRequestFn = func(msg pipeMessage, timeout time.Duration) (pipeMessage, error) {
-		t.Fatal("não deveria chamar a pipe -- sem companion, devia ir direto pro modo session-zero")
+		t.Fatal("não deveria chamar a pipe do companion de usuário -- não há companion de usuário")
 		return pipeMessage{}, nil
 	}
-
 	origStart := startLiveSessionFn
 	t.Cleanup(func() { startLiveSessionFn = origStart })
-	var gotSessionID, gotServerURL string
-	var gotSessionZero bool
 	startLiveSessionFn = func(sessionID, mode, companionToken, serverURL string, sessionZero bool) bool {
-		gotSessionID, gotServerURL, gotSessionZero = sessionID, serverURL, sessionZero
-		return true
+		t.Fatal("serviço não deveria capturar direto (sessão 0 = tela preta)")
+		return false
 	}
 
 	a := newTestAgent("https://exemplo.test")
-	cmd := Command{ID: "cmd-1", Type: "start-live-session", Params: json.RawMessage(`{"sessionId":"s1","mode":"normal"}`)}
+	cmd := Command{ID: "cmd-1", Type: "start-live-session", Params: json.RawMessage(`{"sessionId":"s1","mode":"normal","companionToken":"ct"}`)}
 	msg, err := a.handleStartLiveSession(cmd)
 	if err != nil {
 		t.Fatalf("erro inesperado: %v", err)
 	}
-	if gotSessionID != "s1" || gotServerURL != "https://exemplo.test" {
-		t.Errorf("startLiveSessionFn recebeu sessionID=%q serverURL=%q, want s1/https://exemplo.test", gotSessionID, gotServerURL)
+	if mocks.launches != 1 {
+		t.Fatalf("esperava 1 lançamento do companion SYSTEM, veio %d", mocks.launches)
 	}
-	if !gotSessionZero {
-		t.Error("esperava sessionZero=true (sem companion vivo)")
+	if len(mocks.sent) != 1 {
+		t.Fatalf("esperava 1 mensagem na pipe SYSTEM, veio %d", len(mocks.sent))
 	}
-	if !strings.Contains(msg, "session-zero") {
-		t.Errorf("mensagem de sucesso deveria mencionar session-zero, veio %q", msg)
+	got := mocks.sent[0]
+	if got.msg.Type != "start-live-session" || got.msg.SessionID != "s1" || got.msg.Mode != "normal" || got.msg.CompanionToken != "ct" {
+		t.Errorf("mensagem errada na pipe SYSTEM: %+v", got.msg)
+	}
+	if got.expectedPID != fakeSystemCompanionPID {
+		t.Errorf("PID esperado passado pra pipe = %d, want %d", got.expectedPID, fakeSystemCompanionPID)
+	}
+	if !a.systemCompanion.owns("s1") {
+		t.Error("sessão s1 deveria ficar registrada no companion SYSTEM")
+	}
+	if !strings.Contains(msg, "companion SYSTEM") {
+		t.Errorf("mensagem de sucesso deveria mencionar companion SYSTEM, veio %q", msg)
 	}
 }
 
@@ -683,27 +693,28 @@ func TestHandleStartLiveSessionSessionZeroDisabled(t *testing.T) {
 	}
 }
 
-// TestHandleStartLiveSessionSessionZeroDuplicate: startLiveSessionFn
-// devolvendo false (sessão já ativa) tem que virar erro, mesmo
-// comportamento do caminho via pipe (TestHandleCompanionPipeMessage_
-// StartLiveSessionDuplicate, companion_test.go).
+// TestHandleStartLiveSessionSessionZeroDuplicate: o companion SYSTEM
+// recusando (sessão já ativa nele) vira erro, e o processo é encerrado se
+// não sobrou nenhuma sessão nele (não deixa SYSTEM sobrando).
 func TestHandleStartLiveSessionSessionZeroDuplicate(t *testing.T) {
 	setFeatureLiveAccessEnabled(true)
 	t.Cleanup(func() { setFeatureLiveAccessEnabled(false) })
 	setFeatureSessionZeroCaptureEnabled(true)
 	t.Cleanup(func() { setFeatureSessionZeroCaptureEnabled(false) })
-
-	origStart := startLiveSessionFn
-	t.Cleanup(func() { startLiveSessionFn = origStart })
-	startLiveSessionFn = func(sessionID, mode, companionToken, serverURL string, sessionZero bool) bool {
-		return false
-	}
+	mocks := mockSystemCompanion(t)
+	mocks.respError = "sessão s1 já está ativa"
 
 	a := newTestAgent("https://exemplo.test")
 	cmd := Command{ID: "cmd-1", Type: "start-live-session", Params: json.RawMessage(`{"sessionId":"s1"}`)}
 	_, err := a.handleStartLiveSession(cmd)
 	if err == nil {
-		t.Fatal("esperava erro quando startLiveSessionFn devolve false")
+		t.Fatal("esperava erro quando o companion SYSTEM recusa a sessão")
+	}
+	if mocks.kills != 1 {
+		t.Errorf("companion SYSTEM sem sessões deveria ser encerrado (kills=%d, want 1)", mocks.kills)
+	}
+	if a.systemCompanion.owns("s1") {
+		t.Error("sessão recusada não pode ficar registrada")
 	}
 }
 
