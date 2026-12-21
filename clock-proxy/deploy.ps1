@@ -1,7 +1,15 @@
 # deploy.ps1 -- copia arquivos do PC local e reinicia via PM2
 # Executar no Servidor Skill: .\deploy.ps1
+# -Src: pasta clock-proxy de origem (precisa ter a pasta irma deploy\ ao lado). Padrao e o F:
+# redirecionado pelo RDP; sem ele (RDP de outra maquina), baixar o repo do GitHub numa pasta
+# local e passar -Src C:\Temp\...\clock-proxy (21/12/2026).
+param([string]$Src = "\\tsclient\F\RichClub\clock-proxy")
 
-$src = "\\tsclient\F\RichClub\clock-proxy"
+$src = $Src
+if (-not (Test-Path -LiteralPath "$src\server.js")) {
+    Write-Host "ERRO -- $src\server.js nao encontrado (drive F: nao redirecionado no RDP?). Passe -Src. Nada foi copiado." -ForegroundColor Red
+    exit 1
+}
 $dst = "C:\DtClockProxy"
 
 # Ferramentas do Shelly (reinicio do relogio) ficam no proprio servidor: na loja o Andre
