@@ -4,6 +4,21 @@
 $src = "\\tsclient\F\RichClub\clock-proxy"
 $dst = "C:\DtClockProxy"
 
+# Ferramentas do Shelly (reinicio do relogio) ficam no proprio servidor: na loja o Andre
+# entra por RDP do laptop, sem o drive F: redirecionado. O cadastro (senhas dos Shelly) e os
+# backups do .env ficam em $dst\.secrets, so para Administradores/SYSTEM/quem rodou o deploy.
+# Vem ANTES da copia dos modulos: se a permissao falhar, o deploy para sem mexer em nada.
+New-Item -ItemType Directory -Force "$dst\.secrets" | Out-Null
+icacls "$dst\.secrets" /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' "${env:USERDOMAIN}\${env:USERNAME}:(OI)(CI)F" | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "ERRO -- nao consegui restringir as permissoes de $dst\.secrets (rode o PowerShell como Administrador). Nada foi copiado." -ForegroundColor Red
+    exit 1
+}
+New-Item -ItemType Directory -Force "$dst\shelly" | Out-Null
+Copy-Item "$(Split-Path $src)\deploy\shelly-relogio.ps1" "$dst\shelly\shelly-relogio.ps1" -Force
+Copy-Item "$src\set-shelly-devices.ps1" "$dst\shelly\set-shelly-devices.ps1" -Force
+Write-Host "Ferramentas do Shelly em $dst\shelly (PowerShell $($PSVersionTable.PSVersion))" -ForegroundColor Cyan
+
 Write-Host "Copiando arquivos..." -ForegroundColor Cyan
 # Todos os modulos que o server.js carrega (require('./...')). A lista antiga copiava so
 # henry-hexa/server/ecosystem e deixava de fora utils, newClockFlags e os modulos novos do
@@ -14,7 +29,6 @@ $modulos = 'server.js', 'henry-hexa.js', 'utils.js', 'newClockFlags.js',
 foreach ($m in $modulos) {
     Copy-Item "$src\$m" "$dst\$m" -Force
 }
-
 Write-Host "Reiniciando via PM2..." -ForegroundColor Cyan
 Set-Location $dst
 
