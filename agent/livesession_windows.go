@@ -2,10 +2,12 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -262,7 +264,7 @@ var (
 // permite testar o loop de reconexão (runLiveSessionWithReconnect) sem
 // discar um WebSocket de verdade, mesmo padrão de injectMouseMoveFn
 // (input_windows.go).
-var runLiveSessionLoopFn = runLiveSessionLoop
+var runLiveSessionLoopFn = runLiveSessionLoop // bool: true = encerrada pelo servidor, não reconectar
 
 // runLiveSessionWithReconnect chama runLiveSessionLoopFn repetidamente
 // enquanto a sessão cair de forma INESPERADA, com backoff exponencial, até
@@ -284,7 +286,14 @@ func runLiveSessionWithReconnect(sessionID, wsURL, mode string, stopCh <-chan st
 	delay := liveSessionReconnectInitialDelay
 	retries := 0
 	for {
-		runLiveSessionLoopFn(sessionID, wsURL, mode, stopCh, sessionZero)
+		if terminal := runLiveSessionLoopFn(sessionID, wsURL, mode, stopCh, sessionZero); terminal {
+			// Servidor disse que a sessão acabou/não existe (4000-4004):
+			// reconectar só criaria sessão zumbi disputando a tela com a
+			// sessão de verdade (visto ao vivo 21/12/2026: 3 capturas
+			// simultâneas numa abertura só).
+			logInfo(fmt.Sprintf("companion: sessão %s encerrada pelo servidor, sem reconectar", sessionID))
+			return
+		}
 
 		select {
 		case <-stopCh:
@@ -333,11 +342,30 @@ func selectLiveSessionCapturer(sessionZero bool) (capturer screenCapturer, backe
 	return newScreenCapturerFn()
 }
 
-func runLiveSessionLoop(sessionID, wsURL, mode string, stopCh <-chan struct{}, sessionZero bool) {
+// isTerminalLiveSessionCloseCode: códigos do relay (server/services/
+// liveSessionRelay.js, CLOSE_CODES) que dizem "não adianta reconectar":
+// 4001 token inválido, 4002 role inválido, 4003 substituído por conexão
+// mais nova, 4004 sessão encerrada. 4000 ("sessão inexistente") NÃO é
+// terminal: o relay guarda sessões na memória de cada VM e o balanceador
+// HA não é sticky -- o Dial pode cair na VM que não tem a sessão, e outra
+// tentativa pode acertar a certa. 4005 só vai pro dashboard. Qualquer
+// outra queda (rede, 1006) continua reconectando.
+func isTerminalLiveSessionCloseCode(code int) bool {
+	return code >= 4001 && code <= 4004
+}
+
+// liveSessionReaderGrace: depois de uma falha de escrita, quanto esperar a
+// goroutine leitora entregar o código de fechamento do servidor.
+const liveSessionReaderGrace = 500 * time.Millisecond
+
+// runLiveSessionLoop devolve terminal=true quando o servidor fechou a
+// conexão com um código terminal (isTerminalLiveSessionCloseCode) -- o
+// chamador não reconecta nesse caso.
+func runLiveSessionLoop(sessionID, wsURL, mode string, stopCh <-chan struct{}, sessionZero bool) (terminal bool) {
 	conn, _, err := liveSessionDialer.Dial(wsURL, nil)
 	if err != nil {
 		logError(fmt.Sprintf("companion: falha ao conectar em %s: %v", redactLiveSessionURL(wsURL), err))
-		return
+		return false
 	}
 
 	// sessionZero já foi gravado em liveSessions[sessionID].sessionZero por
@@ -399,19 +427,60 @@ func runLiveSessionLoop(sessionID, wsURL, mode string, stopCh <-chan struct{}, s
 	// `go` puro) porque handleLiveSessionInput vai processar dado vindo
 	// direto da rede (Task 12/SendInput) — panic ali não pode derrubar o
 	// processo do agent inteiro.
+	reader := &liveSessionReader{exit: make(chan struct{})}
 	safeGo("liveSession-reader-"+sessionID, func() {
 		defer readerDone.Done()
-		readLiveSessionInput(conn, mode, sessionID, writer)
+		defer close(reader.exit)
+		reader.code.Store(int32(readLiveSessionInput(conn, mode, sessionID, writer)))
 	})
 
-	// 1 capturer por sessão inteira (não por frame) — DXGI mantém
-	// device/duplication vivos entre frames, só AcquireNextFrame+cópia por
-	// tick, em vez de recriar todo o contexto de captura 10x/s como o GDI
-	// fazia. Close() garantido mesmo se a sessão terminar por stopCh ou por
-	// falha de escrita (return dentro do loop abaixo).
-	capturer, backend := selectLiveSessionCapturerFn(sessionZero)
-	defer capturer.Close()
-	logInfo(fmt.Sprintf("companion: sessão %s usando backend de captura %s", sessionID, backend))
+	return runLiveSessionFrames(sessionID, writer, stopCh, reader, sessionZero)
+}
+
+// liveSessionReader: fim da goroutine leitora. exit fecha quando ela sai
+// (close do servidor, erro de rede, ou panic recuperado por safeGo num
+// handler de input -- nesse caso code=0 e a sessão reconecta inteira, em
+// vez de seguir só com vídeo e input morto); code é gravado antes disso,
+// então ler depois de <-exit é seguro.
+type liveSessionReader struct {
+	exit chan struct{}
+	code atomic.Int32
+}
+
+// terminal: a leitora saiu por um close terminal do servidor?
+func (r *liveSessionReader) terminal(sessionID string) bool {
+	code := int(r.code.Load())
+	if isTerminalLiveSessionCloseCode(code) {
+		logInfo(fmt.Sprintf("companion: servidor fechou a sessão %s com código %d", sessionID, code))
+		return true
+	}
+	return false
+}
+
+// terminalAfterWriteFailure: escrita falhou -- espera um pouco a leitora
+// entregar o código de fechamento do servidor, se houver.
+func (r *liveSessionReader) terminalAfterWriteFailure(sessionID string) bool {
+	select {
+	case <-r.exit:
+		return r.terminal(sessionID)
+	case <-time.After(liveSessionReaderGrace):
+		return false
+	}
+}
+
+// runLiveSessionFrames: loop de frames da sessão. 1 capturer por sessão
+// inteira (não por frame) — DXGI mantém device/duplication vivos entre
+// frames. Criado só no 1o tick (não logo após o Dial): o relay aceita o
+// upgrade e só DEPOIS fecha com 4000 quando a sessão não existe -- nesse
+// intervalo a leitora já recebeu o close e nenhum capturer (que disputaria
+// o IDD/DXGI com a sessão de verdade) chega a nascer.
+func runLiveSessionFrames(sessionID string, writer frameWriter, stopCh <-chan struct{}, reader *liveSessionReader, sessionZero bool) bool {
+	var capturer screenCapturer
+	defer func() {
+		if capturer != nil {
+			capturer.Close()
+		}
+	}()
 
 	ticker := time.NewTicker(time.Duration(liveSessionFrameIntervalMs()) * time.Millisecond)
 	defer ticker.Stop()
@@ -420,10 +489,24 @@ func runLiveSessionLoop(sessionID, wsURL, mode string, stopCh <-chan struct{}, s
 	for {
 		select {
 		case <-stopCh:
-			return
+			return false
+		case <-reader.exit:
+			return reader.terminal(sessionID)
 		case <-ticker.C:
+			if capturer == nil {
+				// select escolhe ao acaso quando exit e ticker ficam prontos
+				// juntos: confere de novo antes de criar o capturer.
+				select {
+				case <-reader.exit:
+					return reader.terminal(sessionID)
+				default:
+				}
+				var backend string
+				capturer, backend = selectLiveSessionCapturerFn(sessionZero)
+				logInfo(fmt.Sprintf("companion: sessão %s usando backend de captura %s", sessionID, backend))
+			}
 			if !sendLiveSessionFrame(writer, sessionID, capturer, &captureFailures) {
-				return
+				return reader.terminalAfterWriteFailure(sessionID)
 			}
 		}
 	}
@@ -447,7 +530,10 @@ type messageReader interface {
 // runLiveSessionLoop) repassada até handleLiveSessionInput/
 // dispatchLiveSessionInput só pra alimentar applyFileTransferFn — o case
 // "file-transfer" precisa escrever progresso de volta na conexão.
-func readLiveSessionInput(conn messageReader, mode string, sessionID string, w frameWriter) {
+//
+// Devolve o código de fechamento do WebSocket quando a conexão terminou com
+// um close frame (ex.: 4000 do relay), 0 em qualquer outro erro.
+func readLiveSessionInput(conn messageReader, mode string, sessionID string, w frameWriter) int {
 	if mode != liveSessionNormalMode {
 		// mode é fixo pra vida inteira da conexão — se for != normal, vai
 		// recusar TODA mensagem até a conexão cair. Loga 1x aqui, não a
@@ -458,7 +544,11 @@ func readLiveSessionInput(conn messageReader, mode string, sessionID string, w f
 	for {
 		_, data, err := conn.ReadMessage()
 		if err != nil {
-			return
+			var ce *websocket.CloseError
+			if errors.As(err, &ce) {
+				return ce.Code
+			}
+			return 0
 		}
 		handleLiveSessionInput(data, mode, sessionID, w)
 	}

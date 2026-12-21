@@ -1,12 +1,15 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
 )
 
 func TestLiveSessionFrameIntervalMs(t *testing.T) {
@@ -255,9 +258,10 @@ func TestRunLiveSessionWithReconnect(t *testing.T) {
 	t.Run("stop explícito (stopCh já fechado quando o loop retorna) nunca tenta de novo", func(t *testing.T) {
 		calls := 0
 		stopCh := make(chan struct{})
-		runLiveSessionLoopFn = func(sessionID, wsURL, mode string, stop <-chan struct{}, sessionZero bool) {
+		runLiveSessionLoopFn = func(sessionID, wsURL, mode string, stop <-chan struct{}, sessionZero bool) bool {
 			calls++
 			close(stopCh) // simula stopLiveSession tendo sido chamado DURANTE esta "conexão"
+			return false
 		}
 		runLiveSessionWithReconnect("s1", "ws://x", "normal", stopCh, false)
 		if calls != 1 {
@@ -268,12 +272,13 @@ func TestRunLiveSessionWithReconnect(t *testing.T) {
 	t.Run("queda inesperada reconecta e eventualmente se recupera", func(t *testing.T) {
 		calls := 0
 		stopCh := make(chan struct{})
-		runLiveSessionLoopFn = func(sessionID, wsURL, mode string, stop <-chan struct{}, sessionZero bool) {
+		runLiveSessionLoopFn = func(sessionID, wsURL, mode string, stop <-chan struct{}, sessionZero bool) bool {
 			calls++
 			if calls >= 3 {
 				close(stopCh) // "conexão estabilizou" -- simula um stop real chegando depois
 			}
 			// calls 1 e 2: retorna sem fechar stopCh -- simula queda inesperada
+			return false
 		}
 		runLiveSessionWithReconnect("s1", "ws://x", "normal", stopCh, false)
 		if calls != 3 {
@@ -285,8 +290,9 @@ func TestRunLiveSessionWithReconnect(t *testing.T) {
 		calls := 0
 		stopCh := make(chan struct{})
 		defer close(stopCh) // limpeza -- não deveria ser necessário pro teste passar, só evita vazar o canal
-		runLiveSessionLoopFn = func(sessionID, wsURL, mode string, stop <-chan struct{}, sessionZero bool) {
+		runLiveSessionLoopFn = func(sessionID, wsURL, mode string, stop <-chan struct{}, sessionZero bool) bool {
 			calls++ // nunca fecha stopCh -- toda tentativa "cai" de novo
+			return false
 		}
 		runLiveSessionWithReconnect("s1", "ws://x", "normal", stopCh, false)
 		wantCalls := 1 + liveSessionReconnectMaxAttempts // 1ª tentativa + N retries
@@ -299,9 +305,10 @@ func TestRunLiveSessionWithReconnect(t *testing.T) {
 		calls := 0
 		stopCh := make(chan struct{})
 		liveSessionReconnectInitialDelay = 50 * time.Millisecond // folga pra fechar stopCh no meio da espera
-		runLiveSessionLoopFn = func(sessionID, wsURL, mode string, stop <-chan struct{}, sessionZero bool) {
+		runLiveSessionLoopFn = func(sessionID, wsURL, mode string, stop <-chan struct{}, sessionZero bool) bool {
 			calls++
 			// nunca fecha stopCh aqui -- quem fecha é a goroutine abaixo, durante o delay de backoff
+			return false
 		}
 		go func() {
 			time.Sleep(10 * time.Millisecond)
@@ -429,6 +436,125 @@ func TestSendLiveSessionFrame(t *testing.T) {
 		failures := 0
 		if sendLiveSessionFrame(w, "s1", cap, &failures) {
 			t.Fatal("falha de escrita deveria encerrar a sessão (false)")
+		}
+	})
+}
+
+// Servidor fechou com código terminal (4000-4004): não reconecta, senão a
+// sessão vira zumbi disputando a tela (3 capturas numa abertura, 21/12/2026).
+func TestRunLiveSessionWithReconnectStopsOnTerminalClose(t *testing.T) {
+	originalFn := runLiveSessionLoopFn
+	originalInitial := liveSessionReconnectInitialDelay
+	defer func() {
+		runLiveSessionLoopFn = originalFn
+		liveSessionReconnectInitialDelay = originalInitial
+	}()
+	liveSessionReconnectInitialDelay = time.Millisecond
+	calls := 0
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+	runLiveSessionLoopFn = func(sessionID, wsURL, mode string, stop <-chan struct{}, sessionZero bool) bool {
+		calls++
+		return true
+	}
+	runLiveSessionWithReconnect("s1", "ws://x", "normal", stopCh, false)
+	if calls != 1 {
+		t.Errorf("calls = %d, want 1 (fechamento terminal não reconecta)", calls)
+	}
+}
+
+func TestIsTerminalLiveSessionCloseCode(t *testing.T) {
+	cases := map[int]bool{0: false, 1000: false, 1006: false, 3999: false, 4000: false, 4001: true, 4002: true, 4003: true, 4004: true, 4005: false}
+	for code, want := range cases {
+		if got := isTerminalLiveSessionCloseCode(code); got != want {
+			t.Errorf("isTerminalLiveSessionCloseCode(%d) = %v, want %v", code, got, want)
+		}
+	}
+}
+
+type closeErrReader struct{ err error }
+
+func (r closeErrReader) ReadMessage() (int, []byte, error) { return 0, nil, r.err }
+
+func TestReadLiveSessionInputReturnsCloseCode(t *testing.T) {
+	if got := readLiveSessionInput(closeErrReader{&websocket.CloseError{Code: 4000, Text: "sessão inexistente"}}, "normal", "s1", nil); got != 4000 {
+		t.Errorf("close 4000 devolveu %d", got)
+	}
+	if got := readLiveSessionInput(closeErrReader{errors.New("conexão resetada")}, "normal", "s1", nil); got != 0 {
+		t.Errorf("erro de rede devolveu %d, want 0", got)
+	}
+}
+
+// stubFrameWriter: escrita sempre OK (ou sempre falha).
+type stubFrameWriter struct{ fail bool }
+
+func (f *stubFrameWriter) WriteMessageWithDeadline(int, []byte, time.Time) error {
+	if f.fail {
+		return errors.New("conexão morta")
+	}
+	return nil
+}
+
+type countingCapturer struct{}
+
+func (countingCapturer) CaptureJPEG(int) ([]byte, error) { return []byte{1}, nil }
+func (countingCapturer) Bounds() (int, int)              { return 1, 1 }
+func (countingCapturer) Close()                          {}
+
+func TestRunLiveSessionFrames(t *testing.T) {
+	orig := selectLiveSessionCapturerFn
+	t.Cleanup(func() { selectLiveSessionCapturerFn = orig })
+	created := 0
+	selectLiveSessionCapturerFn = func(bool) (screenCapturer, string) {
+		created++
+		return countingCapturer{}, "fake"
+	}
+	exitedWith := func(code int32) *liveSessionReader {
+		r := &liveSessionReader{exit: make(chan struct{})}
+		r.code.Store(code)
+		close(r.exit)
+		return r
+	}
+
+	t.Run("close 4004 devolve terminal e não cria capturer", func(t *testing.T) {
+		created = 0
+		if !runLiveSessionFrames("s1", &stubFrameWriter{}, make(chan struct{}), exitedWith(4004), false) {
+			t.Error("4004 deveria ser terminal")
+		}
+		if created != 0 {
+			t.Errorf("capturer criado %d vez(es) com a leitora já encerrada -- é a captura zumbi", created)
+		}
+	})
+
+	t.Run("queda de rede (1006/0) não é terminal", func(t *testing.T) {
+		for _, code := range []int32{1006, 0, 4000} {
+			if runLiveSessionFrames("s1", &stubFrameWriter{}, make(chan struct{}), exitedWith(code), false) {
+				t.Errorf("código %d não deveria ser terminal", code)
+			}
+		}
+	})
+
+	t.Run("stop explícito não é terminal e cria capturer só depois do 1o tick", func(t *testing.T) {
+		created = 0
+		stop := make(chan struct{})
+		r := &liveSessionReader{exit: make(chan struct{})}
+		go func() { time.Sleep(350 * time.Millisecond); close(stop) }()
+		if runLiveSessionFrames("s1", &stubFrameWriter{}, stop, r, false) {
+			t.Error("stop explícito não é terminal")
+		}
+		if created != 1 {
+			t.Errorf("capturer criado %d vez(es), want 1 (um por sessão)", created)
+		}
+	})
+
+	t.Run("falha de escrita sem close do servidor espera o grace e não é terminal", func(t *testing.T) {
+		r := &liveSessionReader{exit: make(chan struct{})}
+		start := time.Now()
+		if runLiveSessionFrames("s1", &stubFrameWriter{fail: true}, make(chan struct{}), r, false) {
+			t.Error("sem código do servidor não pode ser terminal")
+		}
+		if time.Since(start) < liveSessionReaderGrace {
+			t.Error("deveria esperar o grace pela leitora")
 		}
 	})
 }
