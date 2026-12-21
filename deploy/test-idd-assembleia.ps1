@@ -362,21 +362,83 @@ $o | ConvertTo-Json -Compress
     "E" {
         if (-not $Confirm) { throw "Fase E desliga testsigning + REBOOT (HIGH risk) e restaura o agent original. Rode com -Confirm, sempre ANTES da loja reabrir, independente do resultado do teste." }
         Write-Host "FASE E: rollback -- restaura agent.exe original, remove driver, desliga testsigning, reboot." -ForegroundColor Yellow
-        # Ordem pensada pra NADA impedir o testsigning off nem o reboot:
-        # EAP=Continue + try/catch em cada bloco, testsigning off PRIMEIRO
-        # (so vale no reboot, ordem nao muda o efeito), reboot agendado antes
-        # de restaurar o agent, e o agent NAO e morto -- o reboot sobe o exe
-        # original, e a saida inteira volta pro servidor.
+        # Ordem (code-reviewer 21/12): o run_powershell do agent MATA o
+        # powershell em 30s (agent/commands.go). Por isso: 1) agent primeiro,
+        # com copia preparada (.new) e 2 renames seguidos -- se o processo
+        # morrer em qualquer ponto, o exe nunca some do caminho do servico;
+        # 2) testsigning off; 3) driver; 4) cert; 5) reboot POR ULTIMO e so
+        # com o exe no lugar. Morreu antes do reboot = rodar a Fase E de novo
+        # (cada passo e idempotente). O agent NAO e morto: o reboot sobe o exe
+        # restaurado, e a saida inteira volta pro servidor.
         $script = @'
 $ErrorActionPreference = "Continue"
 $tmpDir = "$env:windir\Temp\idd-test"
 New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
 $logFile = "$tmpDir\rollback.log"
 function Log([string]$m) { $l = "[$(Get-Date -Format 'HH:mm:ss')] $m"; Add-Content -Path $logFile -Value $l; Write-Output $l }
+function ShaOf([string]$p) { if (Test-Path $p) { (Get-FileHash $p -Algorithm SHA256).Hash.ToLower() } else { "" } }
 
+# 1) Agent: so troca o exe se o que roda for o BUILD DE TESTE (sha conhecido)
+# e existir copia com o sha OFICIAL. Qualquer outro caso = nao mexe (rebaixar
+# pra 1.10.7/1.10.8 traria de volta o updater sem as travas anti-loop).
+$officialSha = "__OFFICIAL_SHA__"
+$testSha = "__TEST_SHA__"
+$exePath = $null
+$agentOk = $false
+try {
+    $svc = Get-WmiObject Win32_Service -Filter "Name='DelirioAgent'"
+    if (-not $svc -or $svc.PathName -notmatch '^"([^"]+)"') { throw "servico/PathName inesperado: $($svc.PathName)" }
+    $exePath = $matches[1]
+    $running = ShaOf $exePath
+    if ($running -eq $officialSha) {
+        Log "agent em execucao ja e o oficial -- nada a restaurar"
+        $agentOk = $true
+    } elseif ($running -ne $testSha) {
+        Log "AVISO: agent em execucao nao e o oficial nem o build de teste conhecido (sha $running) -- NAO mexido"
+    } else {
+        $restoreFrom = $null
+        foreach ($cand in @("$exePath.idd-test-prev", "$exePath.idd-test-backup")) {
+            if ((ShaOf $cand) -eq $officialSha) { $restoreFrom = $cand; break }
+        }
+        if (-not $restoreFrom) {
+            Log "AVISO: nenhuma copia com o sha oficial -- build de teste MANTIDO (sem IDD sem driver; sai na proxima release)"
+        } else {
+            $newPath = "$exePath.new"
+            $failedPath = "$exePath.idd-test-failed"
+            Copy-Item $restoreFrom $newPath -Force -ErrorAction Stop
+            if ((ShaOf $newPath) -ne $officialSha) { throw "copia preparada em $newPath com sha errado" }
+            if (Test-Path $failedPath) { Remove-Item $failedPath -Force -ErrorAction Stop }
+            # renomear o exe EM EXECUCAO e permitido (deletar nao) -- ver memoria
+            Rename-Item $exePath $failedPath -Force -ErrorAction Stop
+            try {
+                Rename-Item $newPath $exePath -Force -ErrorAction Stop
+            } catch {
+                Rename-Item $failedPath $exePath -Force -ErrorAction SilentlyContinue
+                throw "2o rename falhou, exe de teste devolvido ao lugar: $($_.Exception.Message)"
+            }
+            if ((ShaOf $exePath) -eq $officialSha) {
+                Log "agent oficial restaurado de $restoreFrom (sha conferido); build de teste em $failedPath; sobe no reboot"
+                $agentOk = $true
+            } else {
+                Log "AVISO: sha do exe restaurado nao confere"
+            }
+        }
+    }
+    if ($agentOk) {
+        foreach ($extra in @("$exePath.idd-test-prev", "$exePath.idd-test-backup")) {
+            if (Test-Path $extra) {
+                Remove-Item $extra -Force -ErrorAction SilentlyContinue
+                if (Test-Path $extra) { Log "AVISO: nao consegui remover $extra" } else { Log "removido $extra" }
+            }
+        }
+    }
+} catch { Log "AVISO: restauracao do agent falhou: $($_.Exception.Message)" }
+
+# 2) testsigning off (so vale no reboot)
 $bcdOut = bcdedit /set testsigning off 2>&1
 Log "bcdedit testsigning off (exit $LASTEXITCODE): $bcdOut"
 
+# 3) driver
 try {
     $blocks = ((pnputil /enum-drivers) -join "`n") -split "`n\s*`n"
     $achou = 0
@@ -390,7 +452,7 @@ try {
     if ($achou -eq 0) { Log "nenhum driver IddSampleDriver publicado" }
 } catch { Log "AVISO: remocao do driver falhou: $($_.Exception.Message)" }
 
-# Cert de teste como raiz confiavel numa maquina de loja nao pode ficar pra tras.
+# 4) Cert de teste como raiz confiavel numa maquina de loja nao pode ficar pra tras.
 # Preferir thumbprint do .cer baixado na Fase C; fallback por Subject.
 try {
     $thumb = $null
@@ -399,7 +461,7 @@ try {
     }
     foreach ($store in @("Root", "TrustedPublisher")) {
         $alvos = @(Get-ChildItem "Cert:\LocalMachine\$store" | Where-Object { ($thumb -and $_.Thumbprint -eq $thumb) -or $_.Subject -like "*WDKTestCert*" })
-        if ($alvos.Count -eq 0) { Log "AVISO: nenhum cert de teste encontrado em $store" }
+        if ($alvos.Count -eq 0) { Log "nenhum cert de teste em $store" }
         foreach ($c in $alvos) {
             try { Remove-Item $c.PSPath -Force -ErrorAction Stop; Log "cert removido de ${store}: $($c.Subject) $($c.Thumbprint)" }
             catch { Log "AVISO: falha removendo cert de ${store}: $($_.Exception.Message)" }
@@ -407,29 +469,28 @@ try {
     }
 } catch { Log "AVISO: remocao do cert falhou: $($_.Exception.Message)" }
 
-$shOut = shutdown /r /t 90 /c "Teste IDD Delirio Manager - rollback, reboot programado" 2>&1
-Log "shutdown /r /t 90 agendado (exit $LASTEXITCODE): $shOut"
-
-try {
-    $svc = Get-WmiObject Win32_Service -Filter "Name='DelirioAgent'"
-    if (-not $svc -or $svc.PathName -notmatch '^"([^"]+)"') { throw "servico/PathName inesperado: $($svc.PathName)" }
-    $exePath = $matches[1]
-    $backupPath = "$exePath.idd-test-backup"
-    if (Test-Path $backupPath) {
-        $failedPath = "$exePath.idd-test-failed"
-        if (Test-Path $failedPath) { Remove-Item $failedPath -Force -ErrorAction Stop }
-        # renomear o exe EM EXECUCAO e permitido (deletar nao) -- ver memoria
-        Rename-Item $exePath $failedPath -Force -ErrorAction Stop
-        Rename-Item $backupPath $exePath -Force -ErrorAction Stop
-        Log "agent original restaurado em $exePath (teste em $failedPath); sobe no reboot"
-        # build de teste anterior deixado pela Fase U (nao esta em execucao)
-        if (Test-Path "$exePath.idd-test-prev") { Remove-Item "$exePath.idd-test-prev" -Force -ErrorAction SilentlyContinue }
-    } else {
-        Log "AVISO: backup do agent original nao encontrado em $backupPath -- nao restaurado"
-    }
-} catch { Log "AVISO: restauracao do agent falhou: $($_.Exception.Message)" }
+# 5) reboot por ultimo, e nunca com o caminho do servico vazio
+if ($exePath -and -not (Test-Path $exePath)) {
+    Log "REBOOT NAO AGENDADO -- exe ausente em $exePath. Agent atual segue vivo ate reboot: corrigir antes de reiniciar."
+} else {
+    $shOut = shutdown /r /t 90 /c "Teste IDD Delirio Manager - rollback, reboot programado" 2>&1
+    Log "shutdown /r /t 90 agendado (exit $LASTEXITCODE): $shOut"
+}
 '@
+        $verInfo = Invoke-RestMethod -Uri "$ServidorURL/api/update/version" -TimeoutSec 15
+        $officialSha = "$($verInfo.sha256)".ToLower()
+        if ($officialSha -notmatch '^[0-9a-f]{64}$') { throw "sha256 oficial invalido vindo do servidor: '$officialSha'" }
+        # version.json defasado numa das VMs do par HA ja aconteceu: so confia
+        # no sha se a versao bater com a do codigo (agent/main.go).
+        $mainGo = Get-Content (Join-Path $PSScriptRoot "..\agent\main.go") -Raw
+        if ($mainGo -notmatch 'Version\s*=\s*"([0-9.]+)"') { throw "Version nao encontrada em agent/main.go" }
+        if ("$($verInfo.version)" -ne $matches[1]) { throw "servidor anuncia v$($verInfo.version) mas agent/main.go e v$($matches[1]) -- version.json defasado? Abortado." }
+        if (-not (Test-Path $AgentExePath)) { throw "build de teste nao encontrado em $AgentExePath (precisa do sha dele pra reconhecer o exe de teste)" }
+        $testSha = (Get-FileHash $AgentExePath -Algorithm SHA256).Hash.ToLower()
+        Write-Host "Agent oficial no servidor: v$($verInfo.version) sha256 $officialSha" -ForegroundColor Cyan
+        Write-Host "Build de teste local:      sha256 $testSha" -ForegroundColor Cyan
+        $script = $script.Replace('__OFFICIAL_SHA__', $officialSha).Replace('__TEST_SHA__', $testSha)
         Invoke-RemoteScript -Script $script -WaitTimeoutSec 40
-        Write-Host "Rollback disparado (testsigning off + remove driver + remove cert de teste + restaura agent + reboot em 90s). Confira cada linha acima; copia tambem em $env:windir\Temp\idd-test\rollback.log na maquina (Fase D le depois do reboot)." -ForegroundColor Yellow
+        Write-Host "Rollback disparado (restaura agent oficial + testsigning off + remove driver + remove cert de teste + reboot em 90s). Confira cada linha acima; copia tambem em $env:windir\Temp\idd-test\rollback.log na maquina (Fase D le depois do reboot)." -ForegroundColor Yellow
     }
 }
