@@ -466,12 +466,18 @@ func (a *Agent) handleStartLiveSession(cmd Command) (string, error) {
 		return "Sessão ao vivo iniciada no companion SYSTEM (sem sessão interativa).", nil
 	}
 
-	_, err := sendPipeRequestFn(pipeMessage{
+	msg := pipeMessage{
 		Type: "start-live-session", RequestID: generateUUID(),
 		SessionID: params.SessionID, Mode: params.Mode, CompanionToken: params.CompanionToken,
-	}, pipeHandlerDeadline)
-	if err != nil {
+	}
+	if _, err := sendPipeRequestFn(msg, pipeHandlerDeadline); err != nil {
 		return "", fmt.Errorf("start-live-session: %w", err)
+	}
+	// Registrada pra troca pro companion SYSTEM se o do usuário morrer
+	// (logoff/reinício) -- livehandoff_windows.go. Só com a flag: sem ela
+	// não há companion SYSTEM.
+	if featureSessionZeroCaptureEnabled() {
+		a.liveHandoff.track(msg, time.Now())
 	}
 	return "Sessão ao vivo iniciada no companion.", nil
 }
@@ -496,6 +502,9 @@ func (a *Agent) handleStopLiveSession(cmd Command) (string, error) {
 		return "", fmt.Errorf("stop-live-session: FEATURE_LIVE_ACCESS desabilitada neste agente")
 	}
 	logInfo(fmt.Sprintf("Comando STOP-LIVE-SESSION recebido (ID: %s).", cmd.ID))
+	// Antes de tudo: o dashboard encerrou, nenhuma troca pendente pode
+	// ressuscitar a sessão no companion SYSTEM depois disto.
+	a.liveHandoff.untrack(params.SessionID)
 
 	// isLiveSessionActive(params.SessionID), NÃO a.hasLiveCompanion() --
 	// achado 🔴 CRÍTICO do code-reviewer: hasLiveCompanion() reflete o

@@ -45,6 +45,7 @@ var (
 	procCloseDesktop              = user32.NewProc("CloseDesktop")
 	procGetUserObjectInformationW = user32.NewProc("GetUserObjectInformationW")
 	procGetThreadDesktop          = user32.NewProc("GetThreadDesktop")
+	procGetSystemMetrics          = user32.NewProc("GetSystemMetrics")
 )
 
 // Flags de acesso Win32 pra window station/desktop -- somados explicitamente
@@ -323,6 +324,13 @@ func withActiveDesktopIfSessionZero(sessionID string, fn func() error) error {
 	if !isSessionZeroFn(sessionID) {
 		return fn()
 	}
+	if isWinlogonOnlySessionFn(sessionID) {
+		// Sessão trocada no logoff/reinício: input como SYSTEM só na tela
+		// do Windows, nunca na área de trabalho do usuário.
+		if err := ensureWinlogonDesktopActive(); err != nil {
+			return fmt.Errorf("input bloqueado na sessão trocada: %w", err)
+		}
+	}
 	return withActiveDesktopFn(fn)
 }
 
@@ -358,4 +366,15 @@ func desktopNameOf(desktop uintptr) (string, error) {
 		return "", fmt.Errorf("sessiondesktop: GetUserObjectInformationW falhou: %w", callErr)
 	}
 	return syscall.UTF16ToString(buf), nil
+}
+
+// smShuttingDown: SM_SHUTTINGDOWN de GetSystemMetrics -- não-zero quando a
+// sessão do Windows deste processo está saindo (logoff) ou a máquina
+// desligando/reiniciando.
+const smShuttingDown = 0x2000
+
+// sessionShuttingDown: GetSystemMetrics(SM_SHUTTINGDOWN) != 0.
+func sessionShuttingDown() bool {
+	r, _, _ := procGetSystemMetrics.Call(smShuttingDown)
+	return r != 0
 }

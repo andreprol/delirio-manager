@@ -295,6 +295,39 @@ func (s *systemCompanionState) startLiveSession(msg pipeMessage) error {
 		// trabalho do usuário). sessionWatchTick relança o dele em segundos.
 		return errors.New("há usuário logado no console mas o companion dele não está ativo -- tente de novo em alguns segundos")
 	}
+	return s.startLocked(console, msg, false)
+}
+
+// handoffLiveSession recebe no companion SYSTEM uma sessão que estava no
+// companion do usuário que acabou de morrer (livehandoff_windows.go). Pula a
+// checagem de "usuário logado" (no logoff/reinício ele ainda consta) e, no
+// lugar dela, exige RequireWinlogon: o companion SYSTEM recusa se a desktop
+// ativa não for a Winlogon ou a sessão não estiver saindo/desligando, e
+// encerra a sessão quando a desktop deixar de ser a Winlogon -- nunca
+// assume a área de trabalho do usuário.
+// Falha NÃO derruba o processo SYSTEM (keepOnFailure): a troca é tentada de
+// novo a cada liveHandoffTick e relançar o processo a cada 0,5s seria churn;
+// sem sessões ele sai sozinho por idle (systemCompanionIdleExit).
+func (s *systemCompanionState) handoffLiveSession(msg pipeMessage, stillPending func() bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// Com s.mu: um stop que chegou enquanto esta troca esperava a vez já
+	// fez untrack (antes de owns(), que também precisa de s.mu).
+	if !stillPending() {
+		return errLiveHandoffCancelled
+	}
+	console, err := consoleSessionIDFn()
+	if err != nil {
+		return err
+	}
+	msg.RequestID = generateUUID()
+	msg.RequireWinlogon = true
+	return s.startLocked(console, msg, true)
+}
+
+// startLocked lança/reusa o companion SYSTEM e manda a sessão pela pipe.
+// Chamado com s.mu travado.
+func (s *systemCompanionState) startLocked(console uint32, msg pipeMessage, keepOnFailure bool) error {
 	pid, err := s.ensureLocked(console)
 	if err != nil {
 		return fmt.Errorf("lançar companion SYSTEM: %w", err)
@@ -304,7 +337,7 @@ func (s *systemCompanionState) startLiveSession(msg pipeMessage) error {
 		err = errors.New(resp.Error)
 	}
 	if err != nil {
-		if len(s.sessions) == 0 {
+		if len(s.sessions) == 0 && !keepOnFailure {
 			s.terminateLocked() // nenhuma sessão nele: não deixa SYSTEM sobrando
 		}
 		return err

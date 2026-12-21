@@ -33,6 +33,10 @@ type pipeMessage struct {
 	CompanionToken   string `json:"companionToken,omitempty"`
 	ResultJPEGBase64 string `json:"resultJpegBase64,omitempty"`
 	Error            string `json:"error,omitempty"`
+	// RequireWinlogon: troca de sessão do companion do usuário pro SYSTEM
+	// (livehandoff_windows.go) -- o companion SYSTEM só aceita com a desktop
+	// Winlogon ativa (saindo/reiniciando/atualizando), nunca a do usuário.
+	RequireWinlogon bool `json:"requireWinlogon,omitempty"`
 }
 
 // pipeDialRetryInterval é o intervalo entre tentativas de conexão em

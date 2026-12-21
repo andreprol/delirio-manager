@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -229,27 +231,7 @@ func handleCompanionPipeMessage(msg pipeMessage, cfg *Config) pipeMessage {
 			ResultJPEGBase64: base64.StdEncoding.EncodeToString(jpegBytes),
 		}
 	case "start-live-session":
-		if msg.SessionID == "" {
-			// A pipe é uma fronteira de confiança própria — o ACL (ver
-			// pipeSecurityDescriptor) permite qualquer processo do mesmo
-			// usuário conectar, não só o serviço. Não confiar ciegamente no
-			// que chega, mesmo padrão já validado em commands.go pro lado
-			// do serviço (handleStartLiveSession/handleStopLiveSession).
-			return pipeMessage{RequestID: msg.RequestID, Error: "start-live-session: sessionId obrigatório e ausente"}
-		}
-		logInfo(fmt.Sprintf("companion: start-live-session recebido (sessão %s, mode %s)", msg.SessionID, msg.Mode))
-		// startLiveSessionFn devolve o resultado real (não um pre-check
-		// separado via isLiveSessionActive) — um pre-check teria uma janela
-		// de check-then-act real entre ele e esta chamada (pipe aceita
-		// conexões concorrentes), fazendo o ACK mentir sobre duplicata.
-		// cfg.ServerURL (local), nunca msg.ServerURL — ver comentário da
-		// função sobre por quê.
-		// companionSystemMode: o companion SYSTEM é o novo modo session-zero
-		// (tela de login) -- reanexa à desktop de input a cada frame.
-		if !startLiveSessionFn(msg.SessionID, msg.Mode, msg.CompanionToken, cfg.ServerURL, companionSystemMode) {
-			return pipeMessage{RequestID: msg.RequestID, Error: fmt.Sprintf("sessão %s já está ativa", msg.SessionID)}
-		}
-		return pipeMessage{RequestID: msg.RequestID}
+		return companionStartLiveSession(msg, cfg)
 	case "stop-live-session":
 		if msg.SessionID == "" {
 			return pipeMessage{RequestID: msg.RequestID, Error: "stop-live-session: sessionId obrigatório e ausente"}
@@ -259,6 +241,102 @@ func handleCompanionPipeMessage(msg pipeMessage, cfg *Config) pipeMessage {
 		return pipeMessage{RequestID: msg.RequestID}
 	default:
 		return pipeMessage{RequestID: msg.RequestID, Error: fmt.Sprintf("tipo de mensagem desconhecido: %s", msg.Type)}
+	}
+}
+
+// companionStartLiveSession trata start-live-session na pipe (extraído de
+// handleCompanionPipeMessage pro limite de complexidade).
+func companionStartLiveSession(msg pipeMessage, cfg *Config) pipeMessage {
+	if msg.SessionID == "" {
+		// A pipe é uma fronteira de confiança própria — o ACL (ver
+		// pipeSecurityDescriptor) permite qualquer processo do mesmo
+		// usuário conectar, não só o serviço. Não confiar ciegamente no
+		// que chega, mesmo padrão já validado em commands.go pro lado
+		// do serviço (handleStartLiveSession/handleStopLiveSession).
+		return pipeMessage{RequestID: msg.RequestID, Error: "start-live-session: sessionId obrigatório e ausente"}
+	}
+	logInfo(fmt.Sprintf("companion: start-live-session recebido (sessão %s, mode %s, requireWinlogon %v)", msg.SessionID, msg.Mode, msg.RequireWinlogon))
+	if msg.RequireWinlogon {
+		if err := requireWinlogonDesktopFn(); err != nil {
+			return pipeMessage{RequestID: msg.RequestID, Error: err.Error()}
+		}
+	}
+	// startLiveSessionFn devolve o resultado real (não um pre-check
+	// separado via isLiveSessionActive) — um pre-check teria uma janela
+	// de check-then-act real entre ele e esta chamada (pipe aceita
+	// conexões concorrentes), fazendo o ACK mentir sobre duplicata.
+	// cfg.ServerURL (local), nunca msg.ServerURL — ver comentário da
+	// função sobre por quê.
+	// companionSystemMode: o companion SYSTEM é o novo modo session-zero
+	// (tela de login) -- reanexa à desktop de input a cada frame.
+	if !startLiveSessionFn(msg.SessionID, msg.Mode, msg.CompanionToken, cfg.ServerURL, companionSystemMode) {
+		return pipeMessage{RequestID: msg.RequestID, Error: fmt.Sprintf("sessão %s já está ativa", msg.SessionID)}
+	}
+	if msg.RequireWinlogon {
+		// Logo depois do start: o WS ainda está discando, nenhum input
+		// chegou. Daqui pra frente input só passa com a Winlogon ativa e a
+		// sessão acaba quando ela sai da tela (guardWinlogonOnlySession).
+		markLiveSessionWinlogonOnlyFn(msg.SessionID)
+		safeGo("winlogonGuard-"+msg.SessionID, func() { guardWinlogonOnlySession(msg.SessionID, winlogonGuardInterval) })
+	}
+	return pipeMessage{RequestID: msg.RequestID}
+}
+
+// requireWinlogonDesktopFn: indireção testável de requireWinlogonDesktop.
+var requireWinlogonDesktopFn = requireWinlogonDesktop
+
+// sessionShuttingDownFn: GetSystemMetrics(SM_SHUTTINGDOWN) da sessão deste
+// processo (o companion SYSTEM roda na sessão do console).
+var sessionShuttingDownFn = sessionShuttingDown
+
+// requireWinlogonDesktop recusa a troca de sessão (RequireWinlogon) fora de
+// saída/desligamento real: a desktop Winlogon também está ativa na tela de
+// bloqueio, no UAC (secure desktop), no Ctrl+Alt+Del e na troca rápida de
+// usuário -- por isso exige também SM_SHUTTINGDOWN, que só fica ligado
+// quando a sessão do Windows está saindo ou a máquina desligando.
+func requireWinlogonDesktop() error {
+	if err := ensureWinlogonDesktopActive(); err != nil {
+		return fmt.Errorf("troca de sessão recusada: %w", err)
+	}
+	if !sessionShuttingDownFn() {
+		return errors.New("troca de sessão recusada: a sessão do Windows não está saindo nem desligando")
+	}
+	return nil
+}
+
+// ensureWinlogonDesktopActive: nil só se a desktop de input ativa é a
+// Winlogon (leitura com erro conta como não).
+func ensureWinlogonDesktopActive() error {
+	name, err := activeDesktopNameFn()
+	if err != nil {
+		return fmt.Errorf("desktop ativa não lida: %w", err)
+	}
+	if !strings.EqualFold(name, "Winlogon") {
+		return fmt.Errorf("desktop ativa é %q, não Winlogon", name)
+	}
+	return nil
+}
+
+// winlogonGuardInterval: cadência da vigia de sessões trocadas.
+const winlogonGuardInterval = 500 * time.Millisecond
+
+// guardWinlogonOnlySession encerra (sem reconexão) a sessão trocada assim
+// que a desktop deixar de ser a Winlogon -- ex.: logoff seguido de login
+// numa máquina que não reiniciou. Sai sozinha quando a sessão acaba. O
+// input é barrado também na hora (withActiveDesktopIfSessionZero), sem
+// esperar o próximo tick desta vigia.
+func guardWinlogonOnlySession(sessionID string, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for range ticker.C {
+		if !isLiveSessionActiveFn(sessionID) {
+			return
+		}
+		if err := ensureWinlogonDesktopActive(); err != nil {
+			logInfo(fmt.Sprintf("companion: sessão %s trocada no logoff/reinício encerrada: %v", sessionID, err))
+			stopLiveSessionFn(sessionID)
+			return
+		}
 	}
 }
 

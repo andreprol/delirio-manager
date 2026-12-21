@@ -87,6 +87,10 @@ type Agent struct {
 	// separado do companion de usuário acima -- sessionWatchTick nunca mexe
 	// nele. Ver companion_system_windows.go.
 	systemCompanion systemCompanionState
+	// liveHandoff: sessões ao vivo abertas no companion do usuário, pra
+	// passar pro companion SYSTEM se ele morrer no logoff/reinício (ver
+	// livehandoff_windows.go).
+	liveHandoff liveHandoffState
 }
 
 // enumerateSessionsFn/isCompanionAliveFn/launchCompanionFn: substituíveis em
@@ -225,6 +229,9 @@ func (a *Agent) start() error {
 	// antes do servidor e do restante da feature estarem prontos.
 	if featureLiveAccessEnabled() {
 		go a.sessionWatchLoop()
+		if featureSessionZeroCaptureEnabled() {
+			safeGo("liveHandoff", a.liveHandoffLoop)
+		}
 	}
 
 	safeGo("lhm", func() { ensureLHM(a.cfg.ServerURL) })

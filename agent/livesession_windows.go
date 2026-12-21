@@ -38,7 +38,36 @@ type liveSessionHandle struct {
 	// entrada do mapa, e nunca reavaliar depois, elimina as duas classes
 	// de corrida de uma vez.
 	sessionZero bool
+	// winlogonOnly: sessão passada do companion do usuário pro SYSTEM no
+	// logoff/reinício (livehandoff_windows.go). Input só com a desktop
+	// Winlogon ativa -- ver withActiveDesktopIfSessionZero.
+	winlogonOnly bool
 }
+
+// markLiveSessionWinlogonOnlyFn: indireção testável.
+var markLiveSessionWinlogonOnlyFn = markLiveSessionWinlogonOnly
+
+// markLiveSessionWinlogonOnly marca a sessão como trocada no logoff/reinício.
+func markLiveSessionWinlogonOnly(sessionID string) {
+	liveSessionsMu.Lock()
+	defer liveSessionsMu.Unlock()
+	if h, ok := liveSessions[sessionID]; ok {
+		h.winlogonOnly = true
+	}
+}
+
+// isWinlogonOnlySessionFn: indireção testável de isWinlogonOnlySession.
+var isWinlogonOnlySessionFn = isWinlogonOnlySession
+
+func isWinlogonOnlySession(sessionID string) bool {
+	liveSessionsMu.Lock()
+	defer liveSessionsMu.Unlock()
+	h, ok := liveSessions[sessionID]
+	return ok && h.winlogonOnly
+}
+
+// isLiveSessionActiveFn: indireção testável de isLiveSessionActive.
+var isLiveSessionActiveFn = isLiveSessionActive
 
 // isSessionZero reporta se a sessão sessionID foi iniciada em modo
 // session-zero (ver startLiveSession) -- usado por

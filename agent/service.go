@@ -51,6 +51,21 @@ func ensureServiceRecovery() {
 	}
 }
 
+// serviceAccepts: com featureSessionZeroCapture o serviço NÃO pede o aviso
+// de desligamento (SERVICE_CONTROL_SHUTDOWN). Com o aviso, o SCM parava o
+// agent no começo do desligamento e o Job Object derrubava junto o companion
+// SYSTEM -- justo quem mostra a tela "Reiniciando"/"Trabalhando em
+// atualizações" no Acesso Remoto (livehandoff_windows.go). Sem o aviso o
+// processo segue vivo até o Windows encerrar tudo no fim, como a Zamak faz.
+// Não atrasa o desligamento (quem atrasa é quem pede o aviso) e não perde
+// nada: a.stop() só fecha stopCh e mata os companions, não grava estado.
+func serviceAccepts(sessionZeroCapture bool) svc.Accepted {
+	if sessionZeroCapture {
+		return svc.AcceptStop
+	}
+	return svc.AcceptStop | svc.AcceptShutdown
+}
+
 func (ws *windowsService) Execute(args []string, req <-chan svc.ChangeRequest, status chan<- svc.Status) (bool, uint32) {
 	status <- svc.Status{State: svc.StartPending}
 
@@ -62,7 +77,7 @@ func (ws *windowsService) Execute(args []string, req <-chan svc.ChangeRequest, s
 
 	status <- svc.Status{
 		State:   svc.Running,
-		Accepts: svc.AcceptStop | svc.AcceptShutdown,
+		Accepts: serviceAccepts(featureSessionZeroCaptureEnabled()),
 	}
 
 	// Assincrono, depois de Running: SCM pode estar ocupado (concorrencia com
