@@ -486,6 +486,7 @@ func runLiveSessionFrames(sessionID string, writer frameWriter, stopCh <-chan st
 	defer ticker.Stop()
 
 	captureFailures := 0
+	var recreate capturerRecreateBackoff
 	for {
 		select {
 		case <-stopCh:
@@ -501,15 +502,78 @@ func runLiveSessionFrames(sessionID string, writer frameWriter, stopCh <-chan st
 					return reader.terminal(sessionID)
 				default:
 				}
-				var backend string
-				capturer, backend = selectLiveSessionCapturerFn(sessionZero)
-				logInfo(fmt.Sprintf("companion: sessão %s usando backend de captura %s", sessionID, backend))
 			}
+			capturer = ensureLiveSessionCapturer(capturer, sessionID, sessionZero, &recreate)
 			if !sendLiveSessionFrame(writer, sessionID, capturer, &captureFailures) {
 				return reader.terminalAfterWriteFailure(sessionID)
 			}
+			recreate.observe(captureFailures)
 		}
 	}
+}
+
+// recreatableCapturer: capturer que pode precisar ser recriado do zero no
+// meio da sessão (hoje os de session-zero: a desktop ativa mudou, ex.:
+// login Winlogon -> Default, ou a captura falha seguidamente). Sem recriar,
+// o dashboard congelava no último frame.
+type recreatableCapturer interface {
+	NeedsRecreate() bool
+}
+
+// capturerRecreateBackoff limita recriações seguidas sem nenhum frame bom
+// entre elas (ex.: DXGI cria mas nunca entrega frame): a 1ª é imediata, as
+// seguintes esperam 2s, 4s... até 60s, e só a 1ª de cada sequência vai pro
+// log. Um frame bom zera (reset).
+type capturerRecreateBackoff struct {
+	streak int
+	next   time.Time
+}
+
+const (
+	capturerRecreateBaseDelay = 2 * time.Second
+	capturerRecreateMaxDelay  = 60 * time.Second
+)
+
+func (b *capturerRecreateBackoff) ready(now time.Time) bool { return !now.Before(b.next) }
+
+func (b *capturerRecreateBackoff) recreated(now time.Time) {
+	b.streak++
+	delay := capturerRecreateBaseDelay << (b.streak - 1)
+	if b.streak > 6 || delay > capturerRecreateMaxDelay {
+		delay = capturerRecreateMaxDelay
+	}
+	b.next = now.Add(delay)
+}
+
+func (b *capturerRecreateBackoff) reset() { *b = capturerRecreateBackoff{} }
+
+// observe zera o backoff depois de um frame bom (captureFailures == 0).
+func (b *capturerRecreateBackoff) observe(captureFailures int) {
+	if captureFailures == 0 {
+		b.reset()
+	}
+}
+
+// ensureLiveSessionCapturer cria o capturer na primeira chamada (c == nil) e
+// o recria quando ele pede (recreatableCapturer), respeitando o backoff.
+// Fora disso devolve c sem mudança.
+func ensureLiveSessionCapturer(c screenCapturer, sessionID string, sessionZero bool, b *capturerRecreateBackoff) screenCapturer {
+	if c != nil {
+		r, ok := c.(recreatableCapturer)
+		if !ok || !b.ready(time.Now()) || !r.NeedsRecreate() {
+			return c
+		}
+		if b.streak == 0 {
+			logInfo(fmt.Sprintf("companion: sessão %s: desktop ativa mudou ou captura falhando seguidamente -- recriando captura", sessionID))
+		}
+		b.recreated(time.Now())
+		c.Close()
+	}
+	c, backend := selectLiveSessionCapturerFn(sessionZero)
+	if b.streak <= 1 {
+		logInfo(fmt.Sprintf("companion: sessão %s usando backend de captura %s", sessionID, backend))
+	}
+	return c
 }
 
 // messageReader é o subconjunto de *websocket.Conn que readLiveSessionInput

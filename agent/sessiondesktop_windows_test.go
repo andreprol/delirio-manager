@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 )
@@ -30,9 +31,13 @@ func resetInteractiveWindowStationOnce(t *testing.T) {
 func withSessionDesktopMocks(t *testing.T, ensure func() error, open func() (uintptr, error), setThread func(uintptr) error, close_ func(uintptr)) {
 	t.Helper()
 	origEnsure, origOpen, origSetThread, origClose := ensureInteractiveWindowStationFn, openInputDesktopFn, setThreadDesktopFn, closeDesktopFn
+	origNameOf, origThreadDesktop := desktopNameOfFn, currentThreadDesktopFn
 	ensureInteractiveWindowStationFn, openInputDesktopFn, setThreadDesktopFn, closeDesktopFn = ensure, open, setThread, close_
+	desktopNameOfFn = func(uintptr) (string, error) { return "Default", nil }
+	currentThreadDesktopFn = func() uintptr { return 0 } // 0 = detach não reanexa nada
 	t.Cleanup(func() {
 		ensureInteractiveWindowStationFn, openInputDesktopFn, setThreadDesktopFn, closeDesktopFn = origEnsure, origOpen, origSetThread, origClose
+		desktopNameOfFn, currentThreadDesktopFn = origNameOf, origThreadDesktop
 	})
 }
 
@@ -371,5 +376,28 @@ func TestEnsureInteractiveWindowStationClosesHandleWhenSetProcessFails(t *testin
 	}
 	if closedWith != fakeHandle {
 		t.Errorf("closeWindowStationFn recebeu %v, esperava %v (handle vazando)", closedWith, fakeHandle)
+	}
+}
+
+// detach devolve a thread à desktop anterior ANTES do CloseDesktop: com a
+// thread ainda anexada, CloseDesktop falha (ERROR_BUSY) e vazava 1 handle
+// por captura (achado do code-reviewer 21/12/2026).
+func TestWithActiveDesktopRestoresPreviousDesktopBeforeClose(t *testing.T) {
+	const fakeHandle, prevHandle uintptr = 0xABCD, 0x1111
+	var events []string
+	withSessionDesktopMocks(t,
+		func() error { return nil },
+		func() (uintptr, error) { return fakeHandle, nil },
+		func(h uintptr) error { events = append(events, fmt.Sprintf("set:%x", h)); return nil },
+		func(h uintptr) { events = append(events, fmt.Sprintf("close:%x", h)) },
+	)
+	currentThreadDesktopFn = func() uintptr { return prevHandle }
+
+	if err := withActiveDesktop(func() error { events = append(events, "fn"); return nil }); err != nil {
+		t.Fatalf("erro inesperado: %v", err)
+	}
+	want := []string{"set:abcd", "fn", "set:1111", "close:abcd"}
+	if fmt.Sprint(events) != fmt.Sprint(want) {
+		t.Errorf("ordem = %v, want %v", events, want)
 	}
 }

@@ -78,7 +78,13 @@ func sessionZeroDXGITestMocks(t *testing.T) (closeDesktopCalls *[]uintptr) {
 	originalSetDesktop := setThreadDesktopFn
 	originalCloseDesktop := closeDesktopFn
 	originalDXGI := newDXGIScreenCapturerFn
+	originalDesktopName := activeDesktopNameFn
+	originalNameOf := desktopNameOfFn
+	originalThreadDesktop := currentThreadDesktopFn
 	t.Cleanup(func() {
+		activeDesktopNameFn = originalDesktopName
+		desktopNameOfFn = originalNameOf
+		currentThreadDesktopFn = originalThreadDesktop
 		ensureInteractiveWindowStationFn = originalEnsure
 		openInputDesktopFn = originalOpenDesktop
 		setThreadDesktopFn = originalSetDesktop
@@ -90,6 +96,11 @@ func sessionZeroDXGITestMocks(t *testing.T) (closeDesktopCalls *[]uintptr) {
 	openInputDesktopFn = func() (uintptr, error) { return 0xD35, nil }
 	setThreadDesktopFn = func(uintptr) error { return nil }
 	newDXGIScreenCapturerFn = func() (screenCapturer, error) { return &fakeDXGICapturer{w: 1920, h: 1080}, nil }
+	// sem isso o activeDesktopName real abre/fecha a desktop mockada e soma
+	// chamadas em closeDesktopFn que os testes contam
+	activeDesktopNameFn = func() (string, error) { return "Winlogon", nil }
+	desktopNameOfFn = func(uintptr) (string, error) { return "Winlogon", nil }
+	currentThreadDesktopFn = func() uintptr { return 0 } // 0 = detach não reanexa nada
 
 	calls := []uintptr{}
 	closeDesktopFn = func(h uintptr) { calls = append(calls, h) }

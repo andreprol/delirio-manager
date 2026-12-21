@@ -5,8 +5,11 @@ import (
 	"fmt"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 // sessiondesktop_windows.go dá ao PRÓPRIO SERVIÇO (não só ao companion
@@ -41,6 +44,7 @@ var (
 	procSetThreadDesktop          = user32.NewProc("SetThreadDesktop")
 	procCloseDesktop              = user32.NewProc("CloseDesktop")
 	procGetUserObjectInformationW = user32.NewProc("GetUserObjectInformationW")
+	procGetThreadDesktop          = user32.NewProc("GetThreadDesktop")
 )
 
 // Flags de acesso Win32 pra window station/desktop -- somados explicitamente
@@ -228,7 +232,7 @@ var withActiveDesktopFn = withActiveDesktop
 // Reanexa a cada chamada (não guarda o handle entre capturas/injeções) de
 // propósito -- qual desktop está ativa pode MUDAR no meio de uma sessão
 // (ex: o usuário loga enquanto o operador olha a tela de login), e o custo
-// de 3 syscalls extra por frame/evento é desprezível frente ao uso real
+// de alguns syscalls extra por frame/evento é desprezível frente ao uso real
 // (tela de login/UAC, não um jogo a 60fps).
 func withActiveDesktop(fn func() error) error {
 	if err := ensureInteractiveWindowStationFn(); err != nil {
@@ -238,16 +242,66 @@ func withActiveDesktop(fn func() error) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
+	att, err := attachThreadToInputDesktop(false)
+	if err != nil {
+		return err
+	}
+	defer att.detach()
+	return fn()
+}
+
+// restoreDesktopWarned: throttle do aviso de detach (1x por processo).
+var restoreDesktopWarned atomic.Bool
+
+// currentThreadDesktopFn devolve a desktop da thread chamadora
+// (GetThreadDesktop). O handle NÃO deve ser fechado. 0 = não conseguiu ler.
+var currentThreadDesktopFn = func() uintptr {
+	h, _, _ := procGetThreadDesktop.Call(uintptr(windows.GetCurrentThreadId()))
+	return h
+}
+
+// threadDesktopAttachment: a thread do SO (chamador já em LockOSThread)
+// anexada à input desktop. detach DEVE ser chamado na mesma thread.
+type threadDesktopAttachment struct {
+	desktop uintptr // handle aberto por OpenInputDesktop, fechado em detach
+	prev    uintptr // desktop da thread antes do anexo (0 = desconhecida)
+	name    string  // nome lido do PRÓPRIO handle anexado ("" = não lido)
+}
+
+// attachThreadToInputDesktop abre a input desktop e anexa a thread. Com
+// readName, lê o nome DESTE handle (não de uma 2ª abertura -- se a desktop
+// trocar no meio, o nome gravado ainda corresponde ao que foi de fato
+// anexado). Sem readName (caminho quente: 1 chamada por frame GDI e por
+// evento de input), name fica "".
+func attachThreadToInputDesktop(readName bool) (*threadDesktopAttachment, error) {
 	desktop, err := openInputDesktopFn()
 	if err != nil {
-		return fmt.Errorf("sessiondesktop: %w", err)
+		return nil, fmt.Errorf("sessiondesktop: %w", err)
 	}
-	defer closeDesktopFn(desktop)
-
+	var name string
+	if readName {
+		name, _ = desktopNameOfFn(desktop)
+	}
+	prev := currentThreadDesktopFn()
 	if err := setThreadDesktopFn(desktop); err != nil {
-		return fmt.Errorf("sessiondesktop: %w", err)
+		closeDesktopFn(desktop)
+		return nil, fmt.Errorf("sessiondesktop: %w", err)
 	}
-	return fn()
+	return &threadDesktopAttachment{desktop: desktop, prev: prev, name: name}, nil
+}
+
+// detach devolve a thread à desktop anterior ANTES de fechar o handle:
+// CloseDesktop falha (ERROR_BUSY) enquanto alguma thread do processo usa a
+// desktop, e o erro era ignorado -- vazava 1 handle por captura GDI (10/s)
+// e por troca de desktop no DXGI (achado do code-reviewer 21/12/2026).
+func (a *threadDesktopAttachment) detach() {
+	if a.prev != 0 {
+		if err := setThreadDesktopFn(a.prev); err != nil && restoreDesktopWarned.CompareAndSwap(false, true) {
+			// 1x por processo: caminho quente (10/s + input), falha persistente inundaria o log
+			logWarn(fmt.Sprintf("sessiondesktop: não consegui devolver a thread à desktop anterior (avisa 1x): %v", err))
+		}
+	}
+	closeDesktopFn(a.desktop)
 }
 
 // withActiveDesktopIfSessionZero roda fn diretamente quando ESTA sessão
@@ -273,12 +327,9 @@ func withActiveDesktopIfSessionZero(sessionID string, fn func() error) error {
 }
 
 // activeDesktopName devolve o nome da desktop ativa no momento (ex:
-// "Winlogon", "Default", "Screen-saver") -- só pra diagnóstico/log (achado
-// prático: saber QUAL desktop foi capturada de fato ajuda a confirmar em
-// campo que o mecanismo pegou a tela certa, mesmo padrão de propósito do
-// comentário de largura/altura/bpp em screencapture_windows.go). Nunca
-// usado pra decisão de fluxo -- withActiveDesktop não depende do NOME,
-// só de "qual quer que seja a desktop ativa agora".
+// "Winlogon", "Default", "Screen-saver"). Usado no log de diagnóstico e
+// pelo NeedsRecreate dos capturers session-zero (screencapture_sessionzero_
+// windows.go), que recriam a captura quando a desktop ativa muda.
 func activeDesktopName() (string, error) {
 	if err := ensureInteractiveWindowStationFn(); err != nil {
 		return "", err
@@ -288,7 +339,14 @@ func activeDesktopName() (string, error) {
 		return "", fmt.Errorf("sessiondesktop: %w", err)
 	}
 	defer closeDesktopFn(desktop)
+	return desktopNameOfFn(desktop)
+}
 
+// desktopNameOfFn: indireção testável de desktopNameOf.
+var desktopNameOfFn = desktopNameOf
+
+// desktopNameOf lê o nome de um handle de desktop já aberto.
+func desktopNameOf(desktop uintptr) (string, error) {
 	var needed uint32
 	procGetUserObjectInformationW.Call(desktop, uoiName, 0, 0, uintptr(unsafe.Pointer(&needed))) //nolint:errcheck // 1ª chamada só descobre o tamanho, falha nela é esperada
 	if needed == 0 {
