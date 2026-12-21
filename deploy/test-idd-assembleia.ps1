@@ -27,6 +27,11 @@
     FASE D (verificacao): aponta uma sessao de Acesso Remoto pra essa
            maquina no dashboard, depois roda isto pra confirmar no
            companion.log se o backend escolhido foi "idd".
+    FASE L (so leitura, companion SYSTEM / tela de login sem driver):
+           flags do config.json, sessao do console, processos
+           delirio-agent.exe (sessao, dono, --system-session), LogonUI e o
+           fim do companion-system.log + linhas do agent.log sobre o
+           companion SYSTEM. Rodar logo depois de abrir o Acesso Remoto.
     FASE E (rollback -- ALTO RISCO, reboot de novo): desliga testsigning,
            remove o driver, restaura o agent.exe original (.old que a
            Fase C preservou). Roda isso ANTES de a loja reabrir, nao
@@ -42,7 +47,7 @@
     Assembleia -- Andre escolhe o ID exato na hora (19h, loja vazia).
 #>
 param(
-    [Parameter(Mandatory)][ValidateSet("A", "B", "C", "D", "E", "U", "S")][string]$Phase,
+    [Parameter(Mandatory)][ValidateSet("A", "B", "C", "D", "E", "U", "S", "L")][string]$Phase,
     [Parameter(Mandatory)][string]$MachineId,
     [switch]$Confirm,
     [string]$ServidorURL = "https://dt-manager.brazilsouth.cloudapp.azure.com",
@@ -357,6 +362,51 @@ $o | ConvertTo-Json -Compress
 '@
         $result = Invoke-RemoteScript -Script $script
         $result | ConvertTo-Json -Compress | Write-Host
+    }
+
+    "L" {
+        # So leitura: diagnostico do companion SYSTEM (commit 6310c898). Mostra
+        # se o processo SYSTEM nasceu, em qual sessao, e o que ele logou.
+        Write-Host "FASE L: diagnostico so-leitura do companion SYSTEM (tela de login)." -ForegroundColor Cyan
+        $script = @'
+$o = [ordered]@{}
+$svc = Get-WmiObject Win32_Service -Filter "Name='DelirioAgent'"
+$o.servico = "$($svc.State)"
+$dir = $null
+if ($svc.PathName -match '^"([^"]+)"') {
+    $exe = $matches[1]; $dir = Split-Path $exe
+    $i = Get-Item $exe
+    $o.exe = "$($i.Length) bytes, $($i.LastWriteTime.ToString('dd/MM HH:mm')), sha $((Get-FileHash $exe -Algorithm SHA256).Hash.Substring(0,16).ToLower())"
+    try { $o.versaoExe = (& $exe -version 2>&1 | Select-Object -First 1) } catch { $o.versaoExe = "erro: $($_.Exception.Message)" }
+    $cfgPath = Join-Path $dir "config.json"
+    if (Test-Path $cfgPath) {
+        $cfg = Get-Content $cfgPath -Raw | ConvertFrom-Json
+        $o.featureLiveAccess = "$($cfg.featureLiveAccess)"
+        $o.featureSessionZeroCapture = "$($cfg.featureSessionZeroCapture)"
+    }
+}
+$o.sessoes = ((query session 2>&1) -join " | ") -replace '\s{2,}', ' '
+$o.logonUI = @(Get-Process LogonUI -ErrorAction SilentlyContinue | ForEach-Object { "sessao $($_.SessionId)" }) -join ","
+$o.usuarioLogado = (Get-CimInstance Win32_ComputerSystem).UserName
+$o.processos = @(Get-CimInstance Win32_Process -Filter "Name='delirio-agent.exe'" | ForEach-Object {
+    $own = Invoke-CimMethod -InputObject $_ -MethodName GetOwner
+    $modo = if ($_.CommandLine -match '--system-session') { "companion-SYSTEM" } elseif ($_.CommandLine -match '--companion') { "companion-usuario" } else { "servico" }
+    "$modo pid=$($_.ProcessId) sessao=$($_.SessionId) dono=$($own.Domain)\$($own.User)"
+})
+if ($dir) {
+    $sysLog = Join-Path $dir "companion-system.log"
+    if (Test-Path $sysLog) {
+        $o.companionSystemLog = @(Get-Content $sysLog -Tail 400 | Where-Object { $_ -notmatch '(?i)BI_BITFIELDS' } | Select-Object -Last 30)
+    } else { $o.companionSystemLog = "nao existe (companion SYSTEM nunca rodou nesta maquina)" }
+    $agLog = Join-Path $dir "agent.log"
+    if (Test-Path $agLog) {
+        $o.agentLog = @(Select-String -Path $agLog -Pattern '(?i)companion SYSTEM|START-LIVE-SESSION|stop-live-session|session-zero' | Select-Object -Last 15 | ForEach-Object { $_.Line })
+    }
+}
+$o | ConvertTo-Json -Compress -Depth 3
+'@
+        $result = Invoke-RemoteScript -Script $script
+        $result | ConvertTo-Json -Compress -Depth 4 | Write-Host
     }
 
     "E" {
