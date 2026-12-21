@@ -1,5 +1,8 @@
 'use strict';
 
+const fs   = require('fs');
+const path = require('path');
+
 /**
  * Formata CPF para o padrão Henry Hexa ADV: xxx.xxx.xxx-xx.
  * Remove não-dígitos, limita a 11 caracteres.
@@ -145,7 +148,55 @@ function looksLikeValidAfd(content) {
   return /^0/.test(content || '');
 }
 
+/**
+ * Leva um AFD baixado numa pasta de rascunho (stagedPath) pra pasta final (destDir)
+ * de uma vez só. A pasta final da leitura diária é C:\Linx\AFDs, de onde o Linx
+ * importa direto (21/12/2026): arquivo pela metade ou blob inválido ali vira batida
+ * perdida ou "Inconsistentes". Por isso:
+ *  - blob inválido (ver looksLikeValidAfd) é apagado do rascunho e NUNCA chega no
+ *    destino → { status: 'empty' };
+ *  - arquivo válido entra no destino por rename (atômico no mesmo volume). Se o
+ *    rascunho estiver em outro volume (EXDEV), copia pra `<final>.part` e renomeia,
+ *    pro Linx nunca ver um .txt incompleto;
+ *  - nunca sobrescreve um arquivo que já esteja no destino (lança erro, e o
+ *    arquivo continua no rascunho, nada se perde).
+ * `fsImpl` é injetável só pra teste (simular EXDEV).
+ */
+function placeDailyAfdFile({ stagedPath, destDir, filename, fsImpl = fs }) {
+  const head = fsImpl.readFileSync(stagedPath, { encoding: 'utf8' }).slice(0, 1);
+  if (!looksLikeValidAfd(head)) {
+    fsImpl.unlinkSync(stagedPath);
+    return { status: 'empty' };
+  }
+
+  fsImpl.mkdirSync(destDir, { recursive: true });
+  const finalPath = path.join(destDir, filename);
+  if (fsImpl.existsSync(finalPath)) {
+    throw new Error(`Já existe um arquivo com esse nome no destino: ${finalPath} (download mantido em ${stagedPath})`);
+  }
+
+  try {
+    fsImpl.renameSync(stagedPath, finalPath);
+  } catch (err) {
+    if (err.code !== 'EXDEV') throw err;
+    const partPath = `${finalPath}.part`;
+    try {
+      fsImpl.copyFileSync(stagedPath, partPath, fs.constants.COPYFILE_EXCL);
+      fsImpl.renameSync(partPath, finalPath);
+    } catch (copyErr) {
+      // Não deixar .part esquecido na pasta que o Linx lê.
+      try { fsImpl.unlinkSync(partPath); } catch (_) { /* já não existe */ }
+      throw copyErr;
+    }
+    // Arquivo já está no destino: falha ao limpar o rascunho não pode virar
+    // 'failed' (operador re-rodaria e duplicaria no Linx).
+    try { fsImpl.unlinkSync(stagedPath); } catch (e) { console.warn(`[afd] não consegui apagar o rascunho ${stagedPath}: ${e.message}`); }
+  }
+
+  return { status: 'done', filePath: finalPath, sizeBytes: fsImpl.statSync(finalPath).size };
+}
+
 module.exports = {
   formatCpf, buildMasterCache, pad2, hexaDateStr, monthRangeStrs, dayRangeStrs,
-  formatDateKey, parseDateKey, pontoFilename, looksLikeValidAfd,
+  formatDateKey, parseDateKey, pontoFilename, looksLikeValidAfd, placeDailyAfdFile,
 };

@@ -29,6 +29,8 @@ $modulos = 'server.js', 'henry-hexa.js', 'utils.js', 'newClockFlags.js',
 foreach ($m in $modulos) {
     Copy-Item "$src\$m" "$dst\$m" -Force
 }
+# Ferramenta de migracao da antiga C:\Linx\AFDs\Diario_2026 pra raiz de AFDs (21/12/2026).
+Copy-Item "$src\migrate-afd-diario.ps1" "$dst\migrate-afd-diario.ps1" -Force
 Write-Host "Reiniciando via PM2..." -ForegroundColor Cyan
 Set-Location $dst
 

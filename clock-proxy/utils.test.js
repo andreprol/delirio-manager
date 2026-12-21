@@ -1,6 +1,6 @@
 'use strict';
 
-const { formatCpf, buildMasterCache, pad2, hexaDateStr, monthRangeStrs, dayRangeStrs, formatDateKey, parseDateKey, pontoFilename, looksLikeValidAfd } = require('./utils');
+const { formatCpf, buildMasterCache, pad2, hexaDateStr, monthRangeStrs, dayRangeStrs, formatDateKey, parseDateKey, pontoFilename, looksLikeValidAfd, placeDailyAfdFile } = require('./utils');
 
 // ── formatCpf ─────────────────────────────────────────────────────────────────
 
@@ -336,5 +336,131 @@ describe('looksLikeValidAfd', () => {
   it('null/undefined → inválido, não lança', () => {
     expect(looksLikeValidAfd(null)).toBe(false);
     expect(looksLikeValidAfd(undefined)).toBe(false);
+  });
+});
+
+// ── placeDailyAfdFile ─────────────────────────────────────────────────────────
+// Leitura diária passou a cair direto em C:\Linx\AFDs (21/12/2026), pasta que o
+// Linx importa — só arquivo completo e válido pode chegar lá.
+
+describe('placeDailyAfdFile', () => {
+  const fs   = require('fs');
+  const os   = require('os');
+  const path = require('path');
+
+  let root, staging, dest;
+  beforeEach(() => {
+    root    = fs.mkdtempSync(path.join(os.tmpdir(), 'afd-place-'));
+    staging = path.join(root, 'staging');
+    dest    = path.join(root, 'AFDs');
+    fs.mkdirSync(staging);
+  });
+  afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const stage = (name, content) => {
+    const p = path.join(staging, name);
+    fs.writeFileSync(p, content, 'utf8');
+    return p;
+  };
+
+  it('AFD válido → vai pra raiz do destino (sem subpasta) e some do rascunho', () => {
+    const stagedPath = stage('AJ12345.txt', '0000000011930989399917273\n');
+    const r = placeDailyAfdFile({ stagedPath, destDir: dest, filename: 'Ponto_Gávea_21-12-2026_02-00-10.txt' });
+
+    expect(r.status).toBe('done');
+    expect(r.filePath).toBe(path.join(dest, 'Ponto_Gávea_21-12-2026_02-00-10.txt'));
+    expect(r.sizeBytes).toBe(26);
+    expect(fs.readdirSync(dest)).toEqual(['Ponto_Gávea_21-12-2026_02-00-10.txt']);
+    expect(fs.existsSync(stagedPath)).toBe(false);
+  });
+
+  it('cria a pasta de destino se ainda não existir', () => {
+    const stagedPath = stage('a.txt', '0abc');
+    const deep = path.join(dest, 'nova');
+    placeDailyAfdFile({ stagedPath, destDir: deep, filename: 'x.txt' });
+    expect(fs.existsSync(path.join(deep, 'x.txt'))).toBe(true);
+  });
+
+  it('blob inválido → status empty, nada no destino, rascunho apagado', () => {
+    const stagedPath = stage('blob.txt', 'AFUI3ZXYNONTCDAKJGQLU45TGVZNX3');
+    const r = placeDailyAfdFile({ stagedPath, destDir: dest, filename: 'Ponto_Metro.txt' });
+
+    expect(r).toEqual({ status: 'empty' });
+    expect(fs.existsSync(dest)).toBe(false);
+    expect(fs.existsSync(stagedPath)).toBe(false);
+  });
+
+  it('arquivo vazio (0 bytes) → status empty', () => {
+    const stagedPath = stage('vazio.txt', '');
+    expect(placeDailyAfdFile({ stagedPath, destDir: dest, filename: 'v.txt' }).status).toBe('empty');
+  });
+
+  it('destino já tem arquivo com o mesmo nome → lança, não sobrescreve, rascunho preservado', () => {
+    fs.mkdirSync(dest);
+    fs.writeFileSync(path.join(dest, 'dup.txt'), '0ORIGINAL');
+    const stagedPath = stage('novo.txt', '0NOVO');
+
+    expect(() => placeDailyAfdFile({ stagedPath, destDir: dest, filename: 'dup.txt' })).toThrow(/Já existe/);
+    expect(fs.readFileSync(path.join(dest, 'dup.txt'), 'utf8')).toBe('0ORIGINAL');
+    expect(fs.existsSync(stagedPath)).toBe(true);
+  });
+
+  it('falha ao gravar no destino (ex: sem permissão) → lança e o arquivo continua no rascunho', () => {
+    const stagedPath = stage('a.txt', '0abc');
+    const fsImpl = { ...fs, renameSync: () => { const e = new Error('EPERM: operation not permitted'); e.code = 'EPERM'; throw e; } };
+
+    expect(() => placeDailyAfdFile({ stagedPath, destDir: dest, filename: 'x.txt', fsImpl })).toThrow(/EPERM/);
+    expect(fs.existsSync(stagedPath)).toBe(true);
+    expect(fs.existsSync(path.join(dest, 'x.txt'))).toBe(false);
+  });
+
+  it('rascunho em outro volume (EXDEV) → copia via .part, renomeia e limpa o rascunho', () => {
+    const stagedPath = stage('a.txt', '0conteudo');
+    const finalPath  = path.join(dest, 'x.txt');
+    const renames = [];
+    const fsImpl = {
+      ...fs,
+      renameSync: (from, to) => {
+        renames.push([from, to]);
+        if (from === stagedPath) { const e = new Error('EXDEV: cross-device link'); e.code = 'EXDEV'; throw e; }
+        return fs.renameSync(from, to);
+      },
+    };
+
+    const r = placeDailyAfdFile({ stagedPath, destDir: dest, filename: 'x.txt', fsImpl });
+
+    expect(r.status).toBe('done');
+    expect(renames[1]).toEqual([`${finalPath}.part`, finalPath]);
+    expect(fs.readFileSync(finalPath, 'utf8')).toBe('0conteudo');
+    expect(fs.readdirSync(dest)).toEqual(['x.txt']);
+    expect(fs.existsSync(stagedPath)).toBe(false);
+  });
+
+  it('EXDEV e falha no rename do .part → lança e não deixa .part na pasta do Linx', () => {
+    const stagedPath = stage('a.txt', '0conteudo');
+    const fsImpl = {
+      ...fs,
+      renameSync: () => { const e = new Error('EXDEV'); e.code = 'EXDEV'; throw e; },
+    };
+    expect(() => placeDailyAfdFile({ stagedPath, destDir: dest, filename: 'x.txt', fsImpl })).toThrow();
+    expect(fs.readdirSync(dest)).toEqual([]);
+    expect(fs.existsSync(stagedPath)).toBe(true);
+  });
+
+  it('EXDEV e rascunho não apaga → continua done (arquivo já entrou no destino)', () => {
+    const stagedPath = stage('a.txt', '0conteudo');
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const fsImpl = {
+      ...fs,
+      renameSync: (from, to) => {
+        if (from === stagedPath) { const e = new Error('EXDEV'); e.code = 'EXDEV'; throw e; }
+        return fs.renameSync(from, to);
+      },
+      unlinkSync: (p) => { if (p === stagedPath) throw new Error('EBUSY'); return fs.unlinkSync(p); },
+    };
+    const r = placeDailyAfdFile({ stagedPath, destDir: dest, filename: 'x.txt', fsImpl });
+    expect(r.status).toBe('done');
+    expect(warn).toHaveBeenCalled();
+    warn.mockRestore();
   });
 });

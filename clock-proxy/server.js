@@ -25,7 +25,7 @@ const { HenryHexa } = require('./henry-hexa');
 const cron = require('node-cron');
 const {
   buildMasterCache, pad2, monthRangeStrs, dayRangeStrs, formatDateKey, parseDateKey,
-  pontoFilename, looksLikeValidAfd,
+  pontoFilename, looksLikeValidAfd, placeDailyAfdFile,
 } = require('./utils');
 const {
   loadFlags,
@@ -933,12 +933,19 @@ app.post('/rh/afd/backfill/reset', (req, res) => {
 
 // ─── ACOMPANHAMENTO DIÁRIO DE AFD (02:00) ────────────────────────────────────
 // Todo dia às 02:00, baixa o dia ANTERIOR de todas as lojas em AFD_DAILY_DIR.
+// Destino é a RAIZ de C:\Linx\AFDs, sem subpasta por dia (pedido do André,
+// 21/12/2026): é de lá que o Linx importa; antes caía em AFDs\Diario_2026\<dia>\
+// e o RH tinha que copiar na mão. O download vai primeiro pra AFD_DAILY_STAGING_DIR
+// e só entra no destino completo e válido (placeDailyAfdFile) — o Linx nunca vê
+// arquivo pela metade nem o blob ilegível de dia sem evento.
 // Mesma extração do backfill retroativo acima (downloadEventsRange), só que
 // por dia e automático. Não existe tabela/banco pra AFD (ver comentário do
 // backfill) — log append-only em disco, 1 arquivo JSON por dia em
 // AFD_DAILY_LOG_DIR, é suficiente pro volume (9 lojas/dia) e dá pro dashboard
 // filtrar por dia e mostrar o que faltou.
-const AFD_DAILY_DIR     = process.env.AFD_DAILY_DIR     || 'Z:\\AFDs\\Diario_2026';
+const AFD_DAILY_DIR         = process.env.AFD_DAILY_DIR         || 'C:\\Linx\\AFDs';
+// Mesmo volume do destino (C:) por padrão → entrada no destino por rename atômico.
+const AFD_DAILY_STAGING_DIR = process.env.AFD_DAILY_STAGING_DIR || path.join(process.cwd(), 'afd-daily-staging');
 const AFD_DAILY_LOG_DIR = process.env.AFD_DAILY_LOG_DIR || path.join(process.cwd(), 'afd-daily-logs');
 // Niterói Plaza (192.168.10.150) voltou a responder em 03/12/2026 (relógio
 // inacessível de 05/2026 até então, ver histórico do backfill retroativo,
@@ -983,14 +990,19 @@ function readAfdDailyLogSafe(dateKey) {
 // só a loja que falhou), em vez do dia inteiro. As lojas de fora de onlyIps
 // não são tocadas -- o item delas no log é reaproveitado do log anterior
 // desse dia (se existir), nunca sobrescrito com um "não rodou" genérico.
-async function runAfdDailyJob(targetDate, { onlyIps } = {}) {
+//
+// Loja que JÁ tem leitura 'done' nesse dia não é baixada de novo (reaproveita
+// o item do log), a não ser com force: o destino agora é a pasta que o Linx
+// importa sozinho, e um 2º arquivo do mesmo dia viraria batida em dobro
+// (achado 🟠 do code-reviewer, 21/12/2026).
+async function runAfdDailyJob(targetDate, { onlyIps, force = false } = {}) {
   const dateKey = formatDateKey(targetDate);
   if (_afdDailyRunningDate) {
     throw new Error(`Já existe uma leitura diária em andamento (${_afdDailyRunningDate})`);
   }
   _afdDailyRunningDate = dateKey;
 
-  const previousLog = onlyIps ? readAfdDailyLogSafe(dateKey) : null;
+  const previousLog = readAfdDailyLogSafe(dateKey);
   const log = { date: dateKey, startedAt: new Date().toISOString(), finishedAt: null, items: [] };
   writeAfdDailyLog(dateKey, log); // log parcial já visível enquanto roda
 
@@ -1003,12 +1015,12 @@ async function runAfdDailyJob(targetDate, { onlyIps } = {}) {
   try {
     try {
       fs.mkdirSync(AFD_DAILY_DIR, { recursive: true });
+      fs.mkdirSync(AFD_DAILY_STAGING_DIR, { recursive: true });
     } catch (e) {
       log.error = `Nao foi possivel criar pasta de destino: ${e.message}`;
       return log;
     }
 
-    const dayDir = path.join(AFD_DAILY_DIR, dateKey);
     const { start, end } = dayRangeStrs(targetDate.getFullYear(), targetDate.getMonth() + 1, targetDate.getDate());
 
     for (const ip of Object.keys(IP_TO_STORE)) {
@@ -1031,28 +1043,39 @@ async function runAfdDailyJob(targetDate, { onlyIps } = {}) {
         continue;
       }
 
+      const prevDone = previousLog?.items?.find(i => i.ip === ip && i.status === 'done');
+      if (prevDone && !force) {
+        log.items.push(prevDone);
+        writeAfdDailyLog(dateKey, log);
+        continue;
+      }
+
       const item = { ip, store: storeLabel, status: 'running' };
       log.items.push(item);
       writeAfdDailyLog(dateKey, log);
 
       try {
         const henry = new HenryHexa(ip, getClockCredentials(ip).user, getClockCredentials(ip).pass);
-        fs.mkdirSync(dayDir, { recursive: true });
         const result = await clockQueue.run(ip, () => withPlaywrightSlot(() =>
-          henry.downloadEventsRange({ startStr: start, endStr: end, downloadDir: dayDir })
+          henry.downloadEventsRange({ startStr: start, endStr: end, downloadDir: AFD_DAILY_STAGING_DIR })
         ));
 
         if (result.success) {
-          const finalPath = path.join(dayDir, pontoFilename(storeLabel));
-          fs.renameSync(result.filePath, finalPath);
-          item.filePath  = finalPath;
-          item.sizeBytes = fs.statSync(finalPath).size;
-
           // Mesmo guard do backfill retroativo (ver comentário ali): relógio
-          // pode devolver blob ilegível quando o dia pedido não tem eventos.
-          const head = fs.readFileSync(finalPath, { encoding: 'utf8', flag: 'r' }).slice(0, 1);
-          item.status = looksLikeValidAfd(head) ? 'done' : 'empty';
-          if (item.status === 'empty') item.error = 'Relógio devolveu resposta sem dados reconhecíveis pra esse dia (pode ser que não tenha havido eventos).';
+          // pode devolver blob ilegível quando o dia pedido não tem eventos —
+          // esse é descartado e não chega na pasta do Linx.
+          const placed = placeDailyAfdFile({
+            stagedPath: result.filePath,
+            destDir:    AFD_DAILY_DIR,
+            filename:   pontoFilename(storeLabel),
+          });
+          item.status = placed.status;
+          if (placed.status === 'done') {
+            item.filePath  = placed.filePath;
+            item.sizeBytes = placed.sizeBytes;
+          } else {
+            item.error = 'Relógio devolveu resposta sem dados reconhecíveis pra esse dia (pode ser que não tenha havido eventos).';
+          }
         } else {
           item.status = 'failed';
           item.error  = result.message;
@@ -1080,7 +1103,10 @@ async function runAfdDailyJob(targetDate, { onlyIps } = {}) {
 // re-rodar o dia inteiro). Sem `ips`, roda todas as lojas (comportamento
 // original).
 app.post('/rh/afd/daily/run', (req, res) => {
-  const { date, ips } = req.body || {};
+  const { date, ips, force } = req.body || {};
+  if (force !== undefined && typeof force !== 'boolean') {
+    return res.status(400).json({ error: 'force, se enviado, precisa ser true/false' });
+  }
   let onlyIps;
   if (ips !== undefined) {
     if (!Array.isArray(ips) || ips.length === 0) {
@@ -1114,7 +1140,7 @@ app.post('/rh/afd/daily/run', (req, res) => {
 
   const dateKey = formatDateKey(targetDate);
   res.status(202).json({ status: 'running', date: dateKey, ips: onlyIps || null });
-  runAfdDailyJob(targetDate, { onlyIps }).catch(err => console.error(`[afd-daily] erro no job de ${dateKey}:`, err.message));
+  runAfdDailyJob(targetDate, { onlyIps, force: force === true }).catch(err => console.error(`[afd-daily] erro no job de ${dateKey}:`, err.message));
 });
 
 // GET /rh/afd/daily/log?date=AAAA-MM-DD — log de um dia específico
