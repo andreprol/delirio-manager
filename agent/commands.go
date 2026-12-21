@@ -43,9 +43,9 @@ func (a *Agent) executeCommand(cmd Command) (string, error) {
 // Agent são métodos ligados; os demais são funções standalone.
 func (a *Agent) commandHandlers() map[string]func(Command) (string, error) {
 	return map[string]func(Command) (string, error){
-		"reboot":                 handleReboot,
+		"reboot":                 a.handleReboot,
 		"shutdown":               handleShutdown,
-		"cancel-shutdown":        handleCancelShutdown,
+		"cancel-shutdown":        a.handleCancelShutdown,
 		"wol":                    handleWoL,
 		"uninstall":              handleUninstall,
 		"update":                 a.handleUpdate,
@@ -66,12 +66,49 @@ func (a *Agent) commandHandlers() map[string]func(Command) (string, error) {
 
 // ── Comandos de sistema ───────────────────────────────────────────────────────
 
-func handleReboot(cmd Command) (string, error) {
-	logInfo(fmt.Sprintf("Comando REBOOT recebido (ID: %s). Reinicio em 30s.", cmd.ID))
-	if err := runShutdown("/r", 30); err != nil {
-		return "", fmt.Errorf("reboot falhou: %w", err)
+// runShutdownFn é indireção pra teste (o CI não pode reiniciar a máquina).
+var runShutdownFn = runShutdown
+
+// handleReboot reinicia SEM contagem regressiva. Com "/t N" (N>0) o Windows
+// mostra ao usuário da loja o aviso "Você está prestes a ser
+// desconectado..." durante a contagem; André pediu (21/12/2026) que a
+// máquina simplesmente reinicie. "/t 0" não mostra aviso nenhum.
+//
+// O handler só MARCA o reboot: quem dispara é pollCommands, depois que o
+// lote inteiro de comandos rodou e cada ACK já foi enviado (ver
+// runPendingReboot). Disparar aqui mesmo cortaria o ACK deste comando e
+// qualquer comando seguinte do mesmo lote no meio, deixando-os "sent" pra
+// sempre no servidor.
+func (a *Agent) handleReboot(cmd Command) (string, error) {
+	logInfo(fmt.Sprintf("Comando REBOOT recebido (ID: %s). Reinicio imediato (sem aviso na tela) ao fim do lote de comandos.", cmd.ID))
+	a.rebootMu.Lock()
+	defer a.rebootMu.Unlock()
+	if a.pendingRebootID != "" {
+		return fmt.Sprintf("Reboot já pendente (comando %s) -- não duplicado.", a.pendingRebootID), nil
 	}
-	return "Reboot agendado em 30 segundos.", nil
+	a.pendingRebootID = cmd.ID
+	return "Reinício solicitado (sem aviso na tela).", nil
+}
+
+// runPendingReboot dispara o reboot marcado por handleReboot, se houver.
+// Roda no fim de pollCommands, com todos os ACKs do lote já enviados. Se o
+// shutdown.exe falhar (ex.: erro 1190, já há um desligamento agendado), o
+// ACK de sucesso enviado antes é corrigido pra falha -- o servidor aceita
+// sobrescrever (ackCommand é UPDATE por id) -- pra o dashboard não mostrar
+// "reiniciando" numa máquina que não vai reiniciar.
+func (a *Agent) runPendingReboot() {
+	a.rebootMu.Lock()
+	id := a.pendingRebootID
+	a.pendingRebootID = ""
+	a.rebootMu.Unlock()
+	if id == "" {
+		return
+	}
+	logInfo(fmt.Sprintf("Disparando reboot imediato (comando %s).", id))
+	if err := runShutdownFn("/r", 0); err != nil {
+		logError(fmt.Sprintf("reboot (comando %s) falhou: %v", id, err))
+		a.sendCommandAck(id, false, fmt.Sprintf("reboot falhou: %v", err))
+	}
 }
 
 func handleShutdown(cmd Command) (string, error) {
@@ -82,7 +119,20 @@ func handleShutdown(cmd Command) (string, error) {
 	return "Shutdown agendado em 30 segundos.", nil
 }
 
-func handleCancelShutdown(_ Command) (string, error) {
+// handleCancelShutdown cancela um shutdown/reboot agendado. O reboot agora
+// é imediato (ver handleReboot) e só dispara no fim do lote, então um
+// cancel-shutdown no mesmo lote cancela o reboot ainda pendente aqui -- o
+// "shutdown /a" falharia (nada agendado no Windows ainda) e o reboot
+// dispararia contra o cancelamento explícito do operador.
+func (a *Agent) handleCancelShutdown(_ Command) (string, error) {
+	a.rebootMu.Lock()
+	cancelled := a.pendingRebootID
+	a.pendingRebootID = ""
+	a.rebootMu.Unlock()
+	if cancelled != "" {
+		logInfo(fmt.Sprintf("Reboot pendente (comando %s) cancelado antes de disparar.", cancelled))
+		return "Reboot pendente cancelado.", nil
+	}
 	if err := exec.Command("shutdown", "/a").Run(); err != nil {
 		return "", fmt.Errorf("cancelar shutdown falhou: %w", err)
 	}
@@ -531,6 +581,19 @@ func handleCaptureScreenshot(cmd Command) (string, error) {
 // ── Utilitários ───────────────────────────────────────────────────────────────
 
 func runShutdown(flag string, delaySecs int) error {
-	args := []string{flag, "/t", fmt.Sprintf("%d", delaySecs), "/c", "Delirio Manager: manutencao remota"}
-	return exec.Command("shutdown", args...).Run()
+	return exec.Command("shutdown", shutdownArgs(flag, delaySecs)...).Run()
+}
+
+// shutdownArgs monta os argumentos do shutdown.exe. Com "/t" > 0 o Windows
+// já implica "/f" (fecha apps sem perguntar); com "/t 0" NÃO implica, e um
+// app com trabalho não salvo seguraria o reboot na tela "aplicativos
+// impedindo a reinicialização" -- máquina remota presa sem ninguém pra
+// clicar. Por isso "/f" explícito quando não há contagem, mantendo o mesmo
+// comportamento de fechar apps que o "/t 30" antigo tinha.
+func shutdownArgs(flag string, delaySecs int) []string {
+	args := []string{flag, "/t", fmt.Sprintf("%d", delaySecs)}
+	if delaySecs == 0 {
+		args = append(args, "/f")
+	}
+	return append(args, "/c", "Delirio Manager: manutencao remota")
 }

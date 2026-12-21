@@ -25,6 +25,11 @@ type Agent struct {
 	motherboard string // cached após primeira verificação
 	osVersion   string // cached na inicialização
 
+	// reboot pedido por handleReboot, disparado no fim do lote de comandos
+	// (runPendingReboot). "" = nenhum pendente.
+	rebootMu        sync.Mutex
+	pendingRebootID string
+
 	// offline event detection
 	mu            sync.Mutex
 	lastSuccessAt time.Time // zero = nunca teve sucesso
@@ -730,6 +735,7 @@ func (a *Agent) pollCommands() {
 	for _, cmd := range cmdResp.Commands {
 		a.handleCommand(cmd)
 	}
+	a.runPendingReboot()
 }
 
 // commandExecutionDeadline limita quanto tempo UM comando pode travar
@@ -812,16 +818,30 @@ func (a *Agent) handleCommand(cmd Command) {
 		logInfo(fmt.Sprintf("Comando %s OK: %.200s", cmd.ID, msg))
 	}
 
-	// Envia ACK ao servidor
+	a.sendCommandAck(cmd.ID, success, msg)
+}
+
+// sendCommandAck envia o resultado de um comando ao servidor
+// (POST /api/commands/ack). O servidor grava por UPDATE no id, então um
+// segundo ACK do mesmo comando sobrescreve o primeiro (usado por
+// runPendingReboot pra corrigir o resultado quando o reboot falha).
+func (a *Agent) sendCommandAck(commandID string, success bool, msg string) {
 	ack := CommandAck{
-		CommandID: cmd.ID,
+		CommandID: commandID,
 		MachineID: a.cfg.MachineID,
 		Token:     a.cfg.Token,
 		Success:   success,
 		Message:   msg,
 	}
-	if _, err := a.post("/api/commands/ack", ack); err != nil {
-		logWarn(fmt.Sprintf("ACK falhou para comando %s: %v", cmd.ID, err))
+	resp, err := a.post("/api/commands/ack", ack)
+	if err != nil {
+		logWarn(fmt.Sprintf("ACK falhou para comando %s: %v", commandID, err))
+		return
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	if resp.StatusCode >= 300 {
+		logWarn(fmt.Sprintf("ACK do comando %s rejeitado: HTTP %d", commandID, resp.StatusCode))
 	}
 }
 
