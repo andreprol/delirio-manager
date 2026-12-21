@@ -42,7 +42,7 @@
     Assembleia -- Andre escolhe o ID exato na hora (19h, loja vazia).
 #>
 param(
-    [Parameter(Mandatory)][ValidateSet("A", "B", "C", "D", "E", "U")][string]$Phase,
+    [Parameter(Mandatory)][ValidateSet("A", "B", "C", "D", "E", "U", "S")][string]$Phase,
     [Parameter(Mandatory)][string]$MachineId,
     [switch]$Confirm,
     [string]$ServidorURL = "https://dt-manager.brazilsouth.cloudapp.azure.com",
@@ -294,6 +294,33 @@ foreach ($p in $candidates) {
 '@
         $result = Invoke-RemoteScript -Script $script
         Write-Host "`nLog do companion (procure por 'usando backend de captura idd'):" -ForegroundColor Green
+        $result | ConvertTo-Json -Compress | Write-Host
+    }
+
+    "S" {
+        # So leitura: mostra em que estado o teste deixou a maquina, pra decidir
+        # o proximo passo sem chute (o auto-update pode ter trocado o exe de teste).
+        Write-Host "FASE S: status so-leitura (testsigning, driver, cert, exe, backups)." -ForegroundColor Cyan
+        $script = @'
+$o = [ordered]@{}
+$o.testsigning = ((bcdedit /enum | Select-String "testsigning") -join " ").Trim()
+$blocks = ((pnputil /enum-drivers) -join "`n") -split "`n\s*`n"
+$o.driverIdd = @($blocks | Where-Object { $_ -match '(?i)iddsampledriver\.inf' } | ForEach-Object { if ($_ -match '(?i)(oem\d+\.inf)') { $matches[1] } }) -join ","
+$o.certTeste = @(foreach ($s in "Root","TrustedPublisher") { Get-ChildItem "Cert:\LocalMachine\$s" | Where-Object { $_.Subject -like "*WDKTestCert*" } | ForEach-Object { "${s}:$($_.Thumbprint)" } }) -join ","
+$svc = Get-WmiObject Win32_Service -Filter "Name='DelirioAgent'"
+$o.servico = "$($svc.State)"
+if ($svc.PathName -match '^"([^"]+)"') {
+    $exe = $matches[1]
+    foreach ($f in @($exe, "$exe.idd-test-backup", "$exe.idd-test-prev", "$exe.idd-test-failed")) {
+        if (Test-Path $f) { $i = Get-Item $f; $o[(Split-Path $f -Leaf)] = "$($i.Length) bytes, $($i.LastWriteTime.ToString('dd/MM HH:mm'))" }
+    }
+    try { $o.versaoExe = (& $exe -version 2>&1 | Select-Object -First 1) } catch { $o.versaoExe = "erro: $($_.Exception.Message)" }
+}
+$o.uptime = ((Get-Date) - (Get-CimInstance Win32_OperatingSystem).LastBootUpTime).ToString("d\.hh\:mm")
+$o.usuarioLogado = (Get-CimInstance Win32_ComputerSystem).UserName
+$o | ConvertTo-Json -Compress
+'@
+        $result = Invoke-RemoteScript -Script $script
         $result | ConvertTo-Json -Compress | Write-Host
     }
 
