@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Teste manual, faseado, do prototipo IDD (Indirect Display Driver) numa
     UNICA maquina real da loja Assembleia -- NUNCA fleet-wide, NUNCA via
@@ -396,7 +396,9 @@ $o.processos = @(Get-CimInstance Win32_Process -Filter "Name='delirio-agent.exe'
 if ($dir) {
     $sysLog = Join-Path $dir "companion-system.log"
     if (Test-Path $sysLog) {
-        $o.companionSystemLog = @(Get-Content $sysLog -Tail 400 | Where-Object { $_ -notmatch '(?i)BI_BITFIELDS' } | Select-Object -Last 30)
+        # "$_" forca string pura: sem isso o ConvertTo-Json serializa as
+        # propriedades PS* de cada linha e a saida estoura o limite (visto 21/12).
+        $o.companionSystemLog = @(Get-Content $sysLog -Tail 400 | Where-Object { $_ -notmatch '(?i)BI_BITFIELDS' } | Select-Object -Last 25 | ForEach-Object { "$_" })
     } else { $o.companionSystemLog = "nao existe (companion SYSTEM nunca rodou nesta maquina)" }
     $agLog = Join-Path $dir "agent.log"
     if (Test-Path $agLog) {
