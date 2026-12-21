@@ -1074,7 +1074,10 @@ async function runAfdDailyJob(targetDate, { onlyIps, force = false } = {}) {
             item.filePath  = placed.filePath;
             item.sizeBytes = placed.sizeBytes;
           } else {
-            item.error = 'Relógio devolveu resposta sem dados reconhecíveis pra esse dia (pode ser que não tenha havido eventos).';
+            // Resposta "vazia" do Henry Hexa é sempre um blob de ~100 B; confirmado
+            // em 21/12/2026 (diag-afd-loja.ps1) que só aparece em dia sem nenhuma
+            // batida (ex: Assembleia todo sáb/dom, dias úteis 52-64 batidas).
+            item.error = 'Nenhuma batida registrada no relógio nesse dia.';
           }
         } else {
           item.status = 'failed';
