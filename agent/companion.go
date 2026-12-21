@@ -10,7 +10,10 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 // isCompanionMode detecta a flag --companion nos args brutos (chamado antes
@@ -270,14 +273,15 @@ func companionStartLiveSession(msg pipeMessage, cfg *Config) pipeMessage {
 	// companionSystemMode: o companion SYSTEM é o novo modo session-zero
 	// (tela de login) -- reanexa à desktop de input a cada frame.
 	if !startLiveSessionFn(msg.SessionID, msg.Mode, msg.CompanionToken, cfg.ServerURL, companionSystemMode) {
-		return pipeMessage{RequestID: msg.RequestID, Error: fmt.Sprintf("sessão %s já está ativa", msg.SessionID)}
+		return pipeMessage{RequestID: msg.RequestID, Error: fmt.Sprintf("sessão %s %s", msg.SessionID, liveSessionAlreadyActiveMsg)}
 	}
 	if msg.RequireWinlogon {
 		// Logo depois do start: o WS ainda está discando, nenhum input
 		// chegou. Daqui pra frente input só passa com a Winlogon ativa e a
-		// sessão acaba quando ela sai da tela (guardWinlogonOnlySession).
+		// sessão acaba se a área de trabalho ficar na tela sem o companion
+		// do usuário assumir (guardWinlogonOnlySession).
 		markLiveSessionWinlogonOnlyFn(msg.SessionID)
-		safeGo("winlogonGuard-"+msg.SessionID, func() { guardWinlogonOnlySession(msg.SessionID, winlogonGuardInterval) })
+		safeGo("winlogonGuard-"+msg.SessionID, func() { guardWinlogonOnlySession(msg.SessionID, winlogonGuardInterval, winlogonGuardGrace) })
 	}
 	return pipeMessage{RequestID: msg.RequestID}
 }
@@ -289,19 +293,89 @@ var requireWinlogonDesktopFn = requireWinlogonDesktop
 // processo (o companion SYSTEM roda na sessão do console).
 var sessionShuttingDownFn = sessionShuttingDown
 
-// requireWinlogonDesktop recusa a troca de sessão (RequireWinlogon) fora de
-// saída/desligamento real: a desktop Winlogon também está ativa na tela de
-// bloqueio, no UAC (secure desktop), no Ctrl+Alt+Del e na troca rápida de
-// usuário -- por isso exige também SM_SHUTTINGDOWN, que só fica ligado
-// quando a sessão do Windows está saindo ou a máquina desligando.
+// liveSessionAlreadyActiveMsg: fim do erro de start duplicado. O roteador
+// (livehandoff_windows.go) trata como sucesso: o destino já tem a sessão.
+const liveSessionAlreadyActiveMsg = "já está ativa"
+
+// ownSessionLockedFn: a sessão do Windows deste processo está bloqueada?
+var ownSessionLockedFn = ownSessionLocked
+
+// ownSessionHasUserFn: há usuário logado na sessão do Windows deste processo?
+// Erro conta como "há" (o mais restritivo).
+var ownSessionHasUserFn = ownSessionHasUser
+
+func ownSessionID() (uint32, bool) {
+	var sid uint32
+	if err := windows.ProcessIdToSessionId(windows.GetCurrentProcessId(), &sid); err != nil {
+		return 0, false
+	}
+	return sid, true
+}
+
+func ownSessionLocked() bool {
+	sid, ok := ownSessionID()
+	if !ok {
+		return false
+	}
+	locked, known := sessionLockStateFn(sid)
+	return known && locked
+}
+
+func ownSessionHasUser() bool {
+	sid, ok := ownSessionID()
+	if !ok {
+		return true
+	}
+	logged, err := consoleHasLoggedUserFn(sid)
+	return err != nil || logged
+}
+
+// requireWinlogonDesktop recusa a troca de sessão (RequireWinlogon) fora da
+// tela de bloqueio, da tela de login e da saída/desligamento -- ver
+// systemInputAllowed.
 func requireWinlogonDesktop() error {
-	if err := ensureWinlogonDesktopActive(); err != nil {
+	if err := systemInputAllowed(); err != nil {
 		return fmt.Errorf("troca de sessão recusada: %w", err)
 	}
-	if !sessionShuttingDownFn() {
-		return errors.New("troca de sessão recusada: a sessão do Windows não está saindo nem desligando")
-	}
 	return nil
+}
+
+// systemInputAllowed: o companion SYSTEM só pode mostrar/injetar input quando
+// a desktop Winlogon está na tela E a sessão do Windows está bloqueada,
+// saindo/desligando (SM_SHUTTINGDOWN) ou sem ninguém logado (tela de login).
+// A desktop Winlogon sozinha não basta: ela também aparece no UAC (secure
+// desktop) e no Ctrl+Alt+Del com a máquina desbloqueada -- fora do escopo
+// (decisão do André, 21/12/2026).
+func systemInputAllowed() error {
+	if err := ensureWinlogonDesktopActive(); err != nil {
+		return err
+	}
+	if ownSessionLockedFn() || sessionShuttingDownFn() || !ownSessionHasUserFn() {
+		return nil
+	}
+	return errors.New("sessão do Windows desbloqueada com usuário logado")
+}
+
+// systemInputCacheTTL: mouse gera dezenas de eventos por segundo; as
+// consultas Win32 de systemInputAllowed são reaproveitadas por este tempo.
+const systemInputCacheTTL = 250 * time.Millisecond
+
+var systemInputCache struct {
+	mu  sync.Mutex
+	at  time.Time
+	err error
+}
+
+// systemInputAllowedCachedFn: indireção testável de systemInputAllowedCached.
+var systemInputAllowedCachedFn = systemInputAllowedCached
+
+func systemInputAllowedCached() error {
+	systemInputCache.mu.Lock()
+	defer systemInputCache.mu.Unlock()
+	if now := time.Now(); now.Sub(systemInputCache.at) >= systemInputCacheTTL {
+		systemInputCache.err, systemInputCache.at = systemInputAllowed(), now
+	}
+	return systemInputCache.err
 }
 
 // ensureWinlogonDesktopActive: nil só se a desktop de input ativa é a
@@ -320,20 +394,35 @@ func ensureWinlogonDesktopActive() error {
 // winlogonGuardInterval: cadência da vigia de sessões trocadas.
 const winlogonGuardInterval = 500 * time.Millisecond
 
-// guardWinlogonOnlySession encerra (sem reconexão) a sessão trocada assim
-// que a desktop deixar de ser a Winlogon -- ex.: logoff seguido de login
-// numa máquina que não reiniciou. Sai sozinha quando a sessão acaba. O
-// input é barrado também na hora (withActiveDesktopIfSessionZero), sem
-// esperar o próximo tick desta vigia.
-func guardWinlogonOnlySession(sessionID string, interval time.Duration) {
+// winlogonGuardGrace: quanto tempo a área de trabalho pode ficar na tela
+// numa sessão trocada antes de a vigia encerrá-la. No desbloqueio o serviço
+// devolve a sessão pro companion do usuário em ~1s; depois de um logoff, o
+// companion do usuário novo leva até 15s (sessionWatch) pra nascer.
+const winlogonGuardGrace = 20 * time.Second
+
+// guardWinlogonOnlySession encerra (sem reconexão) a sessão trocada se ela
+// ficar mais de grace fora de systemInputAllowed (área de trabalho, ou UAC/
+// Ctrl+Alt+Del com a máquina desbloqueada) sem o companion do usuário assumir (o relay fecha esta conexão com 4003 quando ele assume, e
+// a sessão sai do mapa). Sai sozinha quando a sessão acaba. O input fora da
+// Winlogon é barrado na hora (withActiveDesktopIfSessionZero).
+func guardWinlogonOnlySession(sessionID string, interval, grace time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-	for range ticker.C {
+	var offSince time.Time
+	for now := range ticker.C {
 		if !isLiveSessionActiveFn(sessionID) {
 			return
 		}
-		if err := ensureWinlogonDesktopActive(); err != nil {
-			logInfo(fmt.Sprintf("companion: sessão %s trocada no logoff/reinício encerrada: %v", sessionID, err))
+		err := systemInputAllowed()
+		if err == nil {
+			offSince = time.Time{}
+			continue
+		}
+		if offSince.IsZero() {
+			offSince = now
+		}
+		if now.Sub(offSince) >= grace {
+			logInfo(fmt.Sprintf("companion: sessão %s trocada encerrada (%v por %s sem o companion do usuário assumir)", sessionID, err, grace))
 			stopLiveSessionFn(sessionID)
 			return
 		}

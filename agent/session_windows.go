@@ -105,9 +105,10 @@ func reconnectSessionToConsole(sessionID uint32) error {
 
 //nolint:unused // ligado pela Task 5 (enumerateSessions chama WTSEnumerateSessionsW de verdade)
 var (
-	wtsapi32                  = syscall.NewLazyDLL("wtsapi32.dll")
-	procWTSEnumerateSessionsW = wtsapi32.NewProc("WTSEnumerateSessionsW")
-	procWTSFreeMemory         = wtsapi32.NewProc("WTSFreeMemory")
+	wtsapi32                        = syscall.NewLazyDLL("wtsapi32.dll")
+	procWTSEnumerateSessionsW       = wtsapi32.NewProc("WTSEnumerateSessionsW")
+	procWTSFreeMemory               = wtsapi32.NewProc("WTSFreeMemory")
+	procWTSQuerySessionInformationW = wtsapi32.NewProc("WTSQuerySessionInformationW")
 )
 
 //nolint:unused // ligado pela Task 5 (campo raw devolvido por WTSEnumerateSessionsW)
@@ -396,4 +397,54 @@ func isCompanionAlive(handle windows.Handle) bool {
 		return false
 	}
 	return exitCode == stillActive
+}
+
+// sessionLockStateFn: indireção testável de sessionLockState.
+var sessionLockStateFn = sessionLockState
+
+const (
+	wtsSessionInfoEx      = 25 // WTS_INFO_CLASS WTSSessionInfoEx
+	wtsSessionStateLock   = 0  // WTS_SESSIONSTATE_LOCK
+	wtsSessionStateUnlock = 1  // WTS_SESSIONSTATE_UNLOCK
+	wtsInfoExFlagsOffset  = 16 // WTSINFOEXW.Level (4) + padding (4, union alinhado em 8) + SessionId + SessionState
+	wtsInfoExMinBytes     = wtsInfoExFlagsOffset + 4
+)
+
+// sessionLockState lê se a sessão do Windows está bloqueada (tela de
+// bloqueio) via WTSQuerySessionInformation(WTSSessionInfoEx).SessionFlags.
+// known=false em erro ou estado desconhecido -- quem chama trata como "não
+// mexer". (Win7/2008R2 tinham os flags invertidos; a frota é Win10/11, e o
+// companion SYSTEM ainda exige a desktop Winlogon de qualquer forma.)
+func sessionLockState(sessionID uint32) (locked, known bool) {
+	var buf *byte
+	var n uint32
+	r, _, _ := procWTSQuerySessionInformationW.Call(0, uintptr(sessionID), wtsSessionInfoEx,
+		uintptr(unsafe.Pointer(&buf)), uintptr(unsafe.Pointer(&n)))
+	if r == 0 || buf == nil {
+		return false, false
+	}
+	defer procWTSFreeMemory.Call(uintptr(unsafe.Pointer(buf))) //nolint:errcheck
+	if n < wtsInfoExMinBytes {
+		return false, false
+	}
+	return parseWTSInfoExLockFlags(unsafe.Slice(buf, n))
+}
+
+// parseWTSInfoExLockFlags: Level tem que ser 1; SessionFlags 0 = bloqueada,
+// 1 = desbloqueada, outro valor = desconhecido.
+func parseWTSInfoExLockFlags(b []byte) (locked, known bool) {
+	if len(b) < wtsInfoExMinBytes {
+		return false, false
+	}
+	le := func(o int) uint32 { return uint32(b[o]) | uint32(b[o+1])<<8 | uint32(b[o+2])<<16 | uint32(b[o+3])<<24 }
+	if le(0) != 1 {
+		return false, false
+	}
+	switch le(wtsInfoExFlagsOffset) {
+	case wtsSessionStateLock:
+		return true, true
+	case wtsSessionStateUnlock:
+		return false, true
+	}
+	return false, false
 }

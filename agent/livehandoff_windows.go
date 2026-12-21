@@ -3,160 +3,392 @@ package main
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 )
 
-// livehandoff_windows.go: quando o companion do USUÁRIO morre com sessão ao
-// vivo aberta (logoff, ou reinício feito pelo próprio Windows com alguém
-// logado), o serviço passa a mesma sessão (mesmo sessionId/companionToken --
-// o relay troca a conexão antiga pela nova) pro companion SYSTEM, que
-// enxerga a tela "Saindo"/"Reiniciando"/"Trabalhando em atualizações" da
-// desktop Winlogon. Sem isso o dashboard congelava no último frame da área
-// de trabalho até a máquina voltar na tela de login (comparado ao vivo com a
-// Zamak na AUXILIAR-ASS, 21/12/2026: ela mostra ~25s de "Reiniciando").
+// livehandoff_windows.go: roteador das sessões ao vivo entre os dois
+// companions. Quem atende uma sessão segue a TELA ATIVA do console:
 //
-// Trava de segurança: a troca vai com RequireWinlogon -- o companion SYSTEM
-// só aceita com a desktop Winlogon ativa E a sessão do Windows saindo/
-// desligando (SM_SHUTTINGDOWN), e encerra a sessão (input bloqueado) assim
-// que a desktop deixar de ser a Winlogon (companion.go). Companion do
-// usuário que caiu por outro motivo (crash, com a área de trabalho, tela de
-// bloqueio ou UAC na tela): a troca é recusada e nada roda como SYSTEM na
-// área de trabalho dele.
+//   - tela do Windows (máquina bloqueada, "Saindo"/"Reiniciando"/
+//     "Trabalhando em atualizações", ou companion do usuário morto) ->
+//     companion SYSTEM, o único que enxerga a desktop Winlogon;
+//   - área de trabalho do usuário (desbloqueada, companion do usuário vivo)
+//     -> companion do usuário.
+//
+// A troca usa a mesma sessão (mesmo sessionId/companionToken): o relay
+// aceita a conexão nova no lugar da antiga e fecha a velha com 4003
+// (terminal, ela não reconecta). Sem isso o dashboard ficava preto na tela
+// de bloqueio e congelava no último frame durante o reinício (comparado ao
+// vivo com a Zamak na AUXILIAR-ASS, 21/12/2026).
+//
+// Trava de segurança: a ida pro SYSTEM com usuário logado vai com
+// RequireWinlogon -- o companion SYSTEM só aceita com a desktop Winlogon
+// ativa E a sessão bloqueada ou saindo/desligando, barra input fora da
+// Winlogon e encerra a sessão se a área de trabalho ficar na tela sem o
+// companion do usuário assumir (companion.go). UAC/Ctrl+Alt+Del com a
+// máquina desbloqueada ficam de fora.
 
 // liveHandoffTick: cadência da checagem. Curta porque a tela "Reiniciando"
 // dura poucas dezenas de segundos.
 const liveHandoffTick = 500 * time.Millisecond
 
-// liveHandoffWindow: por quanto tempo depois da morte do companion a troca é
-// tentada antes de desistir (ex.: crash com a área de trabalho na tela).
-const liveHandoffWindow = 10 * time.Second
-
-// liveHandoffMaxAge: registro mais velho que isso não é trocado. A sessão
-// pode ter acabado dentro do companion do usuário (relay fechou, stop
-// perdido) sem o serviço saber; sem teto, a próxima morte do companion
-// (dias depois, PC de loja fica logado 24/7) tentaria trocar sessão morta.
+// liveHandoffMaxAge: registro mais velho que isso é descartado. A sessão
+// pode ter acabado dentro de um companion (relay fechou, stop perdido) sem o
+// serviço saber; sem teto, uma troca dias depois (PC de loja fica logado
+// 24/7) tentaria mover sessão morta.
 const liveHandoffMaxAge = 12 * time.Hour
 
+// liveMoveMaxBackoff: teto da espera entre tentativas de troca que falharam
+// (1s, 2s, 4s... até isto).
+const liveMoveMaxBackoff = 30 * time.Second
+
+// liveMoveFailureLogEvery: loga a 1ª falha e depois 1 a cada N.
+const liveMoveFailureLogEvery = 10
+
+// liveRouteOrphanTimeout: sessão sem companion nenhum por mais que isto é
+// descartada -- o relay do servidor já a encerrou (companionLostGraceMs =
+// 40s em server/services/liveSessionRelay.js).
+const liveRouteOrphanTimeout = 40 * time.Second
+
+// liveReleaseDelay: espera antes de tirar a sessão do companion de origem
+// depois de uma troca. Normalmente o relay já fechou a conexão de origem com
+// 4003 quando o destino conectou; liberar antes disso faria o relay ver uma
+// queda inesperada (aviso "reconectando" no dashboard e timer de 40s).
+const liveReleaseDelay = 3 * time.Second
+
+// liveMoveCooldown: depois de uma troca, a mesma sessão não troca de novo
+// antes disto. Bloqueia/desbloqueia em ~1s (Windows Hello) com o WS do
+// destino ainda discando faria a cópia velha conectar por último no relay
+// e a liberação atrasada derrubar a outra -- sessão sem companion. Maior que
+// liveReleaseDelay: a origem já foi liberada quando a volta acontece.
+const liveMoveCooldown = 4 * time.Second
+
 // errLiveHandoffCancelled: o dashboard encerrou a sessão enquanto a troca
-// esperava a vez -- não abrir no companion SYSTEM.
+// esperava a vez -- não abrir no destino.
 var errLiveHandoffCancelled = errors.New("troca cancelada: sessão encerrada pelo dashboard")
 
-type trackedLiveSession struct {
+// liveOwner: qual companion está com a sessão.
+type liveOwner int
+
+const (
+	// ownerNone: nenhum (ex.: o companion do usuário caiu com ela).
+	ownerNone liveOwner = iota
+	ownerUser
+	ownerSystem
+)
+
+func (o liveOwner) String() string {
+	switch o {
+	case ownerUser:
+		return "usuário"
+	case ownerSystem:
+		return "SYSTEM"
+	}
+	return "nenhum"
+}
+
+type liveRoute struct {
 	msg       pipeMessage
 	trackedAt time.Time
-}
-
-type pendingLiveHandoff struct {
-	msg      pipeMessage
-	deadline time.Time
+	owner     liveOwner
+	// userGen: geração do companion do usuário que tem a sessão (owner ==
+	// ownerUser). Companion relançado (geração nova) não tem a sessão.
+	userGen  uint64
+	nextTry  time.Time
 	failures int
+	moving   bool // troca em andamento, sem h.mu
+	// target: destino da última tentativa -- mudou, zera o backoff.
+	target liveOwner
+	// noneSince: desde quando nenhum companion tem a sessão.
+	noneSince time.Time
+	// settledUntil: fim do liveMoveCooldown da última troca.
+	settledUntil time.Time
 }
 
-// liveHandoffState guarda as sessões ao vivo abertas no companion do usuário
-// e as trocas pendentes depois que ele morreu.
+// liveHandoffState: rotas das sessões ao vivo abertas pelo serviço.
 type liveHandoffState struct {
-	mu       sync.Mutex
-	sessions map[string]trackedLiveSession
-	pending  map[string]*pendingLiveHandoff
+	mu     sync.Mutex
+	routes map[string]*liveRoute
 }
 
-// track registra uma sessão que acabou de abrir no companion do usuário.
-func (h *liveHandoffState) track(msg pipeMessage, now time.Time) {
+// liveEnv: o que o roteador lê e faz a cada tick (injetável nos testes).
+type liveEnv struct {
+	// userCompanion: geração atual do companion do usuário e se está vivo.
+	userCompanion func() (gen uint64, alive bool)
+	// consoleLock: sessão do console bloqueada? known=false se não deu pra ler.
+	consoleLock func() (locked, known bool)
+	// toSystem abre a sessão no companion SYSTEM; still é checado já com o
+	// lock do companion SYSTEM.
+	toSystem func(msg pipeMessage, still func() bool) error
+	// toUser abre a sessão no companion do usuário.
+	toUser func(msg pipeMessage) error
+	// systemHas: o companion SYSTEM ainda tem a sessão (processo vivo)?
+	systemHas func(sessionID string) bool
+	// stopUser encerra a sessão no companion do usuário na hora (stop do
+	// dashboard que chegou no meio de uma troca).
+	stopUser func(sessionID string)
+	// releaseSystem / releaseUser tiram a sessão do companion de origem
+	// depois de uma troca (com atraso, ver liveReleaseDelay).
+	releaseSystem func(sessionID string)
+	releaseUser   func(sessionID string)
+}
+
+// track registra uma sessão recém-aberta e quem está com ela.
+func (h *liveHandoffState) track(msg pipeMessage, owner liveOwner, userGen uint64, now time.Time) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.sessions == nil {
-		h.sessions = map[string]trackedLiveSession{}
+	if h.routes == nil {
+		h.routes = map[string]*liveRoute{}
 	}
-	h.sessions[msg.SessionID] = trackedLiveSession{msg: msg, trackedAt: now}
+	h.routes[msg.SessionID] = &liveRoute{msg: msg, trackedAt: now, owner: owner, userGen: userGen}
 }
 
-// untrack tira a sessão do registro e de qualquer troca pendente (o
-// dashboard encerrou a sessão).
+// untrack tira a sessão do roteador (o dashboard encerrou). Troca em
+// andamento é cancelada (toSystem) ou desfeita (toUser) -- ver finish.
 func (h *liveHandoffState) untrack(sessionID string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	delete(h.sessions, sessionID)
-	delete(h.pending, sessionID)
+	delete(h.routes, sessionID)
 }
 
-// arm move as sessões registradas pra troca pendente quando o companion do
-// usuário não está mais vivo. companionAlive é avaliado COM o lock: um track
-// de sessão nova (companion recém-relançado) nunca é armado com um "morto"
-// lido antes dele. Devolve um snapshot das pendentes.
-func (h *liveHandoffState) arm(companionAlive func() bool, now time.Time) []*pendingLiveHandoff {
+func (h *liveHandoffState) isCurrent(r *liveRoute) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if len(h.sessions) > 0 && !companionAlive() {
-		if h.pending == nil {
-			h.pending = map[string]*pendingLiveHandoff{}
-		}
-		for sid, t := range h.sessions {
-			if now.Sub(t.trackedAt) > liveHandoffMaxAge {
-				logInfo(fmt.Sprintf("liveHandoff: sessão %s registrada há mais de %s, descartada sem troca", sid, liveHandoffMaxAge))
-				continue
-			}
-			logInfo(fmt.Sprintf("liveHandoff: companion do usuário morreu com a sessão %s aberta -- tentando passar pro companion SYSTEM", sid))
-			h.pending[sid] = &pendingLiveHandoff{msg: t.msg, deadline: now.Add(liveHandoffWindow)}
-		}
-		h.sessions = map[string]trackedLiveSession{}
+	return h.routes[r.msg.SessionID] == r
+}
+
+// desiredOwner: quem deve atender agora. Estado de bloqueio desconhecido
+// (erro ao ler) não move nada que já está atendido.
+func desiredOwner(userAlive, locked, lockKnown bool, current liveOwner) liveOwner {
+	switch {
+	case !userAlive:
+		return ownerSystem
+	case !lockKnown && current != ownerNone:
+		return current
+	case lockKnown && locked:
+		return ownerSystem
+	default:
+		return ownerUser
 	}
-	out := make([]*pendingLiveHandoff, 0, len(h.pending))
-	for _, p := range h.pending {
-		out = append(out, p)
+}
+
+type liveMove struct {
+	route   *liveRoute
+	from    liveOwner
+	to      liveOwner
+	userGen uint64
+}
+
+// plan decide as trocas deste tick, com h.mu (o estado dos companions é
+// lido com o lock: um track novo nunca é avaliado com leitura velha). O
+// companion SYSTEM é consultado ANTES (sem h.mu): handoffLiveSession pega
+// s.mu e depois h.mu (stillPending), então aqui nunca h.mu -> s.mu.
+func (h *liveHandoffState) plan(env liveEnv, now time.Time) []liveMove {
+	systemHas := map[string]bool{}
+	for _, sid := range h.systemOwned() {
+		systemHas[sid] = env.systemHas(sid)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.routes) == 0 {
+		return nil
+	}
+	st := liveState{now: now, systemHas: systemHas}
+	st.gen, st.alive = env.userCompanion()
+	st.locked, st.lockKnown = env.consoleLock()
+	var moves []liveMove
+	for sid, r := range h.routes {
+		m, drop := planRoute(r, st)
+		if drop {
+			delete(h.routes, sid)
+		} else if m != nil {
+			moves = append(moves, *m)
+		}
+	}
+	return moves
+}
+
+// liveState: o que plan leu neste tick.
+type liveState struct {
+	now               time.Time
+	gen               uint64
+	alive             bool
+	locked, lockKnown bool
+	systemHas         map[string]bool
+}
+
+// lostByOwner: o companion dono da rota não tem mais a sessão -- o SYSTEM
+// morreu/perdeu, ou o do usuário morreu/foi relançado (geração nova).
+func lostByOwner(r *liveRoute, st liveState) bool {
+	switch r.owner {
+	case ownerSystem:
+		has, checked := st.systemHas[r.msg.SessionID]
+		return checked && !has
+	case ownerUser:
+		return !st.alive || r.userGen != st.gen
+	}
+	return false
+}
+
+// planRoute: atualiza o dono real da rota e decide se ela troca agora
+// (move != nil) ou sai do registro (drop). Chamado com h.mu.
+func planRoute(r *liveRoute, st liveState) (move *liveMove, drop bool) {
+	if r.moving {
+		return nil, false
+	}
+	if lostByOwner(r, st) {
+		r.owner = ownerNone
+	}
+	if dropLiveRoute(r, st.now) {
+		return nil, true
+	}
+	want := desiredOwner(st.alive, st.locked, st.lockKnown, r.owner)
+	if want == r.owner {
+		return nil, false
+	}
+	if want != r.target {
+		r.target, r.failures, r.nextTry = want, 0, time.Time{}
+	}
+	if st.now.Before(r.nextTry) || st.now.Before(r.settledUntil) {
+		return nil, false
+	}
+	r.moving = true
+	return &liveMove{route: r, from: r.owner, to: want, userGen: st.gen}, false
+}
+
+// systemOwned: sessões que o roteador acha que estão no companion SYSTEM.
+func (h *liveHandoffState) systemOwned() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out []string
+	for sid, r := range h.routes {
+		if r.owner == ownerSystem && !r.moving {
+			out = append(out, sid)
+		}
 	}
 	return out
 }
 
-// stillPending: p ainda é a troca pendente da sessão (nenhum untrack no
-// meio). Chamado pelo companion SYSTEM já com o lock dele (s.mu) -- como o
-// stop faz untrack ANTES de owns() (que pega s.mu), ou o stop vê a sessão
-// no SYSTEM, ou a troca vê o cancelamento; nunca os dois perdem.
-func (h *liveHandoffState) stillPending(p *pendingLiveHandoff) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.pending[p.msg.SessionID] == p
-}
-
-// settle registra o resultado de uma tentativa de troca.
-func (h *liveHandoffState) settle(p *pendingLiveHandoff, err error, now time.Time) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	sid := p.msg.SessionID
-	if h.pending[sid] != p {
-		return // untrack no meio da tentativa: o dashboard já encerrou
+// dropLiveRoute: registro velho demais, ou sessão sem companion há mais do
+// que o relay espera (ele já a encerrou). Atualiza noneSince.
+func dropLiveRoute(r *liveRoute, now time.Time) bool {
+	if r.owner != ownerNone {
+		r.noneSince = time.Time{}
+	} else if r.noneSince.IsZero() {
+		r.noneSince = now
 	}
 	switch {
-	case errors.Is(err, errLiveHandoffCancelled):
-		return
-	case err == nil:
-		delete(h.pending, sid)
-		logInfo(fmt.Sprintf("liveHandoff: sessão %s passou pro companion SYSTEM", sid))
-	case !now.Before(p.deadline):
-		delete(h.pending, sid)
-		logWarn(fmt.Sprintf("liveHandoff: desisti da sessão %s depois de %d tentativa(s): %v", sid, p.failures+1, err))
-	default:
-		p.failures++
-		if p.failures == 1 {
-			logInfo(fmt.Sprintf("liveHandoff: troca da sessão %s ainda não aceita (tentando por até %s): %v", sid, liveHandoffWindow, err))
+	case now.Sub(r.trackedAt) > liveHandoffMaxAge:
+		logInfo(fmt.Sprintf("liveHandoff: sessão %s registrada há mais de %s, descartada", r.msg.SessionID, liveHandoffMaxAge))
+		return true
+	case r.owner == ownerNone && now.Sub(r.noneSince) > liveRouteOrphanTimeout:
+		logInfo(fmt.Sprintf("liveHandoff: sessão %s sem companion há mais de %s (o servidor já a encerrou), descartada", r.msg.SessionID, liveRouteOrphanTimeout))
+		return true
+	}
+	return false
+}
+
+// ownerIfSettled: dono atual da sessão, se não houver troca em andamento.
+func (h *liveHandoffState) ownerIfSettled(sessionID string) (liveOwner, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	r, ok := h.routes[sessionID]
+	if !ok || r.moving {
+		return ownerNone, false
+	}
+	return r.owner, true
+}
+
+// run executa uma troca SEM h.mu (espera pipe de companion por segundos).
+func (h *liveHandoffState) run(m liveMove, env liveEnv, now time.Time) {
+	var err error
+	if m.to == ownerSystem {
+		err = env.toSystem(m.route.msg, func() bool { return h.isCurrent(m.route) })
+	} else {
+		err = env.toUser(m.route.msg)
+	}
+	if isLiveSessionAlreadyActive(err) {
+		err = nil // o destino já tem a sessão (ex.: timeout depois de aceitar)
+	}
+	h.finish(m, err, env, now)
+}
+
+// finish registra o resultado e tira a sessão do companion de origem.
+func (h *liveHandoffState) finish(m liveMove, err error, env liveEnv, now time.Time) {
+	sid := m.route.msg.SessionID
+	current, failures := h.record(m, err, now)
+	switch {
+	case err == nil && !current:
+		// Stop chegou durante a troca: a sessão não pode ficar viva no destino.
+		if m.to == ownerUser {
+			env.stopUser(sid)
 		}
+	case err == nil:
+		logInfo(fmt.Sprintf("liveHandoff: sessão %s passou do companion %s pro companion %s", sid, m.from, m.to))
+		releaseLiveOrigin(m, env)
+	case errors.Is(err, errLiveHandoffCancelled):
+	case failures == 1 || failures%liveMoveFailureLogEvery == 0:
+		logInfo(fmt.Sprintf("liveHandoff: sessão %s não passou pro companion %s (%dª tentativa, tento de novo): %v", sid, m.to, failures, err))
 	}
 }
 
-// liveHandoffTryFn: tenta abrir a sessão no companion SYSTEM; stillPending
-// é checado já com o lock do companion SYSTEM.
-type liveHandoffTryFn func(msg pipeMessage, stillPending func() bool) error
-
-// tick faz uma rodada: arma as trocas se o companion morreu e tenta cada
-// pendente. try roda SEM h.mu (a troca espera a pipe do SYSTEM por até
-// systemCompanionPipeWait).
-func (h *liveHandoffState) tick(companionAlive func() bool, now time.Time, try liveHandoffTryFn) {
-	for _, p := range h.arm(companionAlive, now) {
-		if !h.stillPending(p) {
-			continue
+// record grava o resultado da troca na rota (com h.mu). current=false se o
+// dashboard encerrou a sessão no meio.
+func (h *liveHandoffState) record(m liveMove, err error, now time.Time) (current bool, failures int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	r := m.route
+	r.moving = false
+	current = h.routes[r.msg.SessionID] == r
+	switch {
+	case !current || errors.Is(err, errLiveHandoffCancelled):
+	case err == nil:
+		r.owner, r.failures, r.nextTry = m.to, 0, time.Time{}
+		r.settledUntil = now.Add(liveMoveCooldown)
+		if m.to == ownerUser {
+			r.userGen = m.userGen
 		}
-		p := p
-		h.settle(p, try(p.msg, func() bool { return h.stillPending(p) }), now)
+	default:
+		r.failures++
+		r.nextTry = now.Add(liveMoveBackoff(r.failures))
+	}
+	return current, r.failures
+}
+
+// isLiveSessionAlreadyActive: o companion respondeu que já tem a sessão.
+func isLiveSessionAlreadyActive(err error) bool {
+	return err != nil && strings.Contains(err.Error(), liveSessionAlreadyActiveMsg)
+}
+
+// releaseLiveOrigin tira a sessão do companion que a tinha antes da troca
+// (normalmente o relay já fechou a conexão velha com 4003; isto garante).
+func releaseLiveOrigin(m liveMove, env liveEnv) {
+	sid := m.route.msg.SessionID
+	switch m.from {
+	case ownerSystem:
+		env.releaseSystem(sid)
+	case ownerUser:
+		env.releaseUser(sid)
+	}
+}
+
+func liveMoveBackoff(failures int) time.Duration {
+	if failures > 6 {
+		return liveMoveMaxBackoff
+	}
+	d := time.Second << (failures - 1)
+	if d > liveMoveMaxBackoff {
+		return liveMoveMaxBackoff
+	}
+	return d
+}
+
+// tick faz uma rodada: decide as trocas e executa uma a uma.
+func (h *liveHandoffState) tick(env liveEnv, now time.Time) {
+	for _, m := range h.plan(env, now) {
+		h.run(m, env, now)
 	}
 }
 
@@ -165,23 +397,86 @@ func (h *liveHandoffState) tick(companionAlive func() bool, now time.Time, try l
 func (a *Agent) liveHandoffLoop() {
 	ticker := time.NewTicker(liveHandoffTick)
 	defer ticker.Stop()
+	env := a.liveEnv()
 	for {
 		select {
 		case <-a.stopCh:
 			return
 		case <-ticker.C:
-			a.liveHandoffTickOnce()
+			a.liveHandoffTickOnce(env)
 		}
 	}
 }
 
 // liveHandoffTickOnce: recover por tick (Win32 no lançamento do SYSTEM) --
 // um panic não pode desligar a troca até o serviço reiniciar.
-func (a *Agent) liveHandoffTickOnce() {
+func (a *Agent) liveHandoffTickOnce(env liveEnv) {
 	defer func() {
 		if r := recover(); r != nil {
 			logError(fmt.Sprintf("liveHandoff panic: %v", r))
 		}
 	}()
-	a.liveHandoff.tick(a.hasLiveCompanion, time.Now(), a.systemCompanion.handoffLiveSession)
+	a.liveHandoff.tick(env, time.Now())
+}
+
+func (a *Agent) liveEnv() liveEnv {
+	return liveEnv{
+		userCompanion: func() (uint64, bool) { return a.companionGen.Load(), a.hasLiveCompanion() },
+		consoleLock:   consoleLockState,
+		toSystem:      a.systemCompanion.handoffLiveSession,
+		toUser:        startOnUserCompanion,
+		systemHas:     a.systemCompanion.hasLiveSession,
+		stopUser:      stopOnUserCompanion,
+		releaseSystem: func(sid string) {
+			a.releaseLiveOriginLater(sid, ownerUser, func() { a.systemCompanion.stopLiveSession(sid) })
+		},
+		releaseUser: func(sid string) {
+			a.releaseLiveOriginLater(sid, ownerSystem, func() { stopOnUserCompanion(sid) })
+		},
+	}
+}
+
+// releaseLiveOriginLater libera a origem depois de liveReleaseDelay, só se a
+// sessão continuar (sem troca em andamento) no destino da troca -- se ela
+// já voltou pra origem nesse meio tempo, liberar mataria a sessão nova.
+func (a *Agent) releaseLiveOriginLater(sessionID string, destination liveOwner, release func()) {
+	safeGo("liveRelease-"+sessionID, func() {
+		time.Sleep(liveReleaseDelay)
+		if owner, settled := a.liveHandoff.ownerIfSettled(sessionID); settled && owner == destination {
+			release()
+		}
+	})
+}
+
+// consoleLockState: a sessão do console está bloqueada?
+func consoleLockState() (locked, known bool) {
+	console, err := consoleSessionIDFn()
+	if err != nil {
+		return false, false
+	}
+	return sessionLockStateFn(console)
+}
+
+// consoleLocked: bloqueio confirmado (erro de leitura conta como não).
+func consoleLocked() bool {
+	locked, known := consoleLockState()
+	return known && locked
+}
+
+// startOnUserCompanion abre a sessão no companion do usuário (pipe).
+func startOnUserCompanion(msg pipeMessage) error {
+	msg.RequestID = generateUUID()
+	msg.RequireWinlogon = false
+	_, err := sendPipeRequestFn(msg, pipeHandlerDeadline)
+	return err
+}
+
+// stopOnUserCompanion encerra a sessão no companion do usuário, se houver
+// (sem sessão lá é no-op do lado dele).
+func stopOnUserCompanion(sessionID string) {
+	if _, err := sendPipeRequestFn(pipeMessage{
+		Type: "stop-live-session", RequestID: generateUUID(), SessionID: sessionID,
+	}, pipeHandlerDeadline); err != nil {
+		logWarn(fmt.Sprintf("liveHandoff: stop da sessão %s no companion do usuário falhou: %v", sessionID, err))
+	}
 }

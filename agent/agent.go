@@ -61,6 +61,10 @@ type Agent struct {
 	companionPID              atomic.Uint32
 	companionSession          atomic.Uint32
 	companionHandle           atomic.Uintptr // windows.Handle do processo companion vivo (0 = nenhum)
+	// companionGen: sobe a cada companion de usuário lançado -- o roteador de
+	// sessões ao vivo (livehandoff_windows.go) sabe que um companion novo não
+	// tem as sessões do anterior.
+	companionGen atomic.Uint64
 	consecutiveLaunchFailures int
 	nextLaunchAttemptAt       time.Time // zero = sem backoff pendente
 	companionLaunchedAt       time.Time // zero = nenhum companion lançado ainda; ver companionMinHealthyUptime
@@ -573,6 +577,7 @@ func (a *Agent) recordCompanionLaunched(activeID, pid uint32, handle, job window
 	a.companionSession.Store(activeID)
 	a.companionHandle.Store(uintptr(handle))
 	a.companionJob.Store(uintptr(job))
+	a.companionGen.Add(1)
 	logInfo(fmt.Sprintf("Companion lançado (PID %d, sessão %d).", pid, activeID))
 }
 

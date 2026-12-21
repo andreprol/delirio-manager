@@ -6,125 +6,323 @@ import (
 	"strings"
 	"testing"
 	"time"
-)
 
-func alive(v bool) func() bool { return func() bool { return v } }
+	"golang.org/x/sys/windows"
+)
 
 func handoffMsg(sid string) pipeMessage {
 	return pipeMessage{Type: "start-live-session", RequestID: "r-" + sid, SessionID: sid, Mode: "normal", CompanionToken: "tok-" + sid}
 }
 
-func TestLiveHandoffStateTick(t *testing.T) {
-	t0 := time.Date(2026, 12, 21, 20, 0, 0, 0, time.UTC)
-
-	t.Run("companion vivo: nada é tentado", func(t *testing.T) {
-		var h liveHandoffState
-		h.track(handoffMsg("s1"), t0)
-		h.tick(alive(true), t0, func(pipeMessage, func() bool) error { t.Fatal("não podia tentar troca com companion vivo"); return nil })
-	})
-
-	t.Run("companion morreu: troca com mesmo id e token, uma vez só", func(t *testing.T) {
-		var h liveHandoffState
-		h.track(handoffMsg("s1"), t0)
-		var got []pipeMessage
-		try := func(m pipeMessage, _ func() bool) error { got = append(got, m); return nil }
-		h.tick(alive(false), t0, try)
-		h.tick(alive(false), t0.Add(liveHandoffTick), try)
-		if len(got) != 1 {
-			t.Fatalf("tentativas = %d, want 1", len(got))
-		}
-		if got[0].SessionID != "s1" || got[0].CompanionToken != "tok-s1" || got[0].Mode != "normal" {
-			t.Errorf("mensagem da troca = %+v", got[0])
-		}
-	})
-
-	t.Run("recusada (desktop do usuário): tenta até o prazo e desiste", func(t *testing.T) {
-		var h liveHandoffState
-		h.track(handoffMsg("s1"), t0)
-		calls := 0
-		refuse := func(pipeMessage, func() bool) error { calls++; return errors.New("desktop ativa é \"Default\"") }
-		h.tick(alive(false), t0, refuse)
-		h.tick(alive(false), t0.Add(5*time.Second), refuse)
-		h.tick(alive(false), t0.Add(liveHandoffWindow), refuse)
-		h.tick(alive(false), t0.Add(liveHandoffWindow+time.Second), refuse)
-		if calls != 3 {
-			t.Errorf("tentativas = %d, want 3 (a do prazo é a última)", calls)
-		}
-		if len(h.pending) != 0 || len(h.sessions) != 0 {
-			t.Errorf("estado não limpo depois de desistir: pending=%d sessions=%d", len(h.pending), len(h.sessions))
-		}
-	})
-
-	t.Run("dashboard encerrou antes da morte: sem troca", func(t *testing.T) {
-		var h liveHandoffState
-		h.track(handoffMsg("s1"), t0)
-		h.untrack("s1")
-		h.tick(alive(false), t0, func(pipeMessage, func() bool) error { t.Fatal("sessão encerrada não pode ir pro SYSTEM"); return nil })
-	})
-
-	t.Run("dashboard encerrou com troca pendente: para de tentar", func(t *testing.T) {
-		var h liveHandoffState
-		h.track(handoffMsg("s1"), t0)
-		calls := 0
-		h.tick(alive(false), t0, func(pipeMessage, func() bool) error { calls++; return errors.New("ainda não") })
-		h.untrack("s1")
-		h.tick(alive(false), t0.Add(time.Second), func(pipeMessage, func() bool) error { calls++; return nil })
-		if calls != 1 {
-			t.Errorf("tentativas = %d, want 1", calls)
-		}
-	})
-
-	t.Run("untrack durante a tentativa não ressuscita a pendência", func(t *testing.T) {
-		var h liveHandoffState
-		h.track(handoffMsg("s1"), t0)
-		h.tick(alive(false), t0, func(pipeMessage, func() bool) error { h.untrack("s1"); return errors.New("falhou") })
-		if len(h.pending) != 0 {
-			t.Errorf("pending = %d, want 0", len(h.pending))
-		}
-	})
-
-	t.Run("sessão nova depois da morte fica registrada, não é trocada", func(t *testing.T) {
-		var h liveHandoffState
-		h.tick(alive(false), t0, func(pipeMessage, func() bool) error { t.Fatal("nada registrado"); return nil })
-		h.track(handoffMsg("s2"), t0)
-		h.tick(alive(true), t0.Add(time.Second), func(pipeMessage, func() bool) error { t.Fatal("companion novo vivo"); return nil })
-		if _, ok := h.sessions["s2"]; !ok {
-			t.Error("s2 deveria continuar registrada")
-		}
-	})
+// fakeLiveEnv: estado dos companions e do bloqueio, com registro das trocas.
+type fakeLiveEnv struct {
+	gen       uint64
+	alive     bool
+	locked    bool
+	lockKnown bool
+	sysErr    error
+	userErr   error
+	toSys     []pipeMessage
+	toUsr     []pipeMessage
+	stopped   []string
+	released  []string // tirada do SYSTEM depois de troca
+	relUser   []string // tirada do companion do usuário depois de troca
+	sysLost   map[string]bool
+	// onMove roda dentro de toSystem/toUser (antes do resultado) -- simula um
+	// stop chegando no meio da troca.
+	onMove func()
 }
 
-func TestSystemCompanionHandoffSkipsLoggedUserCheckAndRequiresWinlogon(t *testing.T) {
+func newFakeLiveEnv() *fakeLiveEnv {
+	return &fakeLiveEnv{gen: 1, alive: true, lockKnown: true}
+}
+
+func (f *fakeLiveEnv) env() liveEnv {
+	return liveEnv{
+		userCompanion: func() (uint64, bool) { return f.gen, f.alive },
+		consoleLock:   func() (bool, bool) { return f.locked, f.lockKnown },
+		toSystem: func(m pipeMessage, still func() bool) error {
+			if f.onMove != nil {
+				f.onMove()
+			}
+			if !still() {
+				return errLiveHandoffCancelled
+			}
+			f.toSys = append(f.toSys, m)
+			return f.sysErr
+		},
+		toUser: func(m pipeMessage) error {
+			if f.onMove != nil {
+				f.onMove()
+			}
+			f.toUsr = append(f.toUsr, m)
+			return f.userErr
+		},
+		systemHas:     func(sid string) bool { return !f.sysLost[sid] },
+		stopUser:      func(sid string) { f.stopped = append(f.stopped, sid) },
+		releaseSystem: func(sid string) { f.released = append(f.released, sid) },
+		releaseUser:   func(sid string) { f.relUser = append(f.relUser, sid) },
+	}
+}
+
+func ownerOf(h *liveHandoffState, sid string) liveOwner {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if r, ok := h.routes[sid]; ok {
+		return r.owner
+	}
+	return -1
+}
+
+func TestDesiredOwner(t *testing.T) {
+	cases := []struct {
+		name                 string
+		alive, locked, known bool
+		current, want        liveOwner
+	}{
+		{"companion do usuário morto vai pro SYSTEM", false, false, true, ownerUser, ownerSystem},
+		{"bloqueada vai pro SYSTEM", true, true, true, ownerUser, ownerSystem},
+		{"desbloqueada volta pro usuário", true, false, true, ownerSystem, ownerUser},
+		{"bloqueio desconhecido não move", true, false, false, ownerSystem, ownerSystem},
+		{"bloqueio desconhecido sem dono vai pro usuário", true, false, false, ownerNone, ownerUser},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := desiredOwner(c.alive, c.locked, c.known, c.current); got != c.want {
+				t.Errorf("got %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
+func TestLiveRouterLockAndUnlock(t *testing.T) {
+	t0 := time.Date(2026, 12, 21, 21, 0, 0, 0, time.UTC)
+	f := newFakeLiveEnv()
+	var h liveHandoffState
+	h.track(handoffMsg("s1"), ownerUser, 1, t0)
+
+	h.tick(f.env(), t0)
+	if len(f.toSys)+len(f.toUsr) != 0 {
+		t.Fatal("desbloqueada com companion vivo: nada a trocar")
+	}
+
+	f.locked = true
+	h.tick(f.env(), t0.Add(time.Second))
+	if len(f.toSys) != 1 || f.toSys[0].SessionID != "s1" || f.toSys[0].CompanionToken != "tok-s1" {
+		t.Fatalf("bloqueio: toSystem = %+v", f.toSys)
+	}
+	if ownerOf(&h, "s1") != ownerSystem || len(f.relUser) != 1 || len(f.stopped) != 0 {
+		t.Errorf("owner=%v relUser=%v stopped=%v, want SYSTEM e origem liberada (com atraso)", ownerOf(&h, "s1"), f.relUser, f.stopped)
+	}
+	h.tick(f.env(), t0.Add(2*time.Second))
+	if len(f.toSys) != 1 {
+		t.Error("já está no SYSTEM: não pode trocar de novo")
+	}
+
+	f.locked = false
+	h.tick(f.env(), t0.Add(3*time.Second))
+	if len(f.toUsr) != 0 {
+		t.Fatal("dentro do liveMoveCooldown a sessão não pode voltar")
+	}
+	h.tick(f.env(), t0.Add(time.Second+liveMoveCooldown))
+	if len(f.toUsr) != 1 || f.toUsr[0].CompanionToken != "tok-s1" {
+		t.Fatalf("desbloqueio: toUser = %+v", f.toUsr)
+	}
+	if ownerOf(&h, "s1") != ownerUser || len(f.released) != 1 || f.released[0] != "s1" {
+		t.Errorf("owner=%v released=%v, want usuário e SYSTEM liberado", ownerOf(&h, "s1"), f.released)
+	}
+}
+
+func TestLiveRouterLoginScreenSessionGoesToUserAfterLogin(t *testing.T) {
+	t0 := time.Now()
+	f := newFakeLiveEnv()
+	f.alive = false
+	var h liveHandoffState
+	h.track(handoffMsg("s1"), ownerSystem, 0, t0)
+	h.tick(f.env(), t0)
+	if len(f.toSys)+len(f.toUsr) != 0 {
+		t.Fatal("ninguém logado: fica no SYSTEM")
+	}
+	f.alive, f.gen = true, 2 // usuário logou, companion nasceu
+	h.tick(f.env(), t0.Add(time.Second))
+	if len(f.toUsr) != 1 || ownerOf(&h, "s1") != ownerUser || len(f.released) != 1 {
+		t.Errorf("toUser=%d owner=%v released=%v", len(f.toUsr), ownerOf(&h, "s1"), f.released)
+	}
+}
+
+func TestLiveRouterCompanionDiesThenComesBack(t *testing.T) {
+	t0 := time.Now()
+	f := newFakeLiveEnv()
+	f.sysErr = errors.New("desktop ativa é \"Default\"") // crash com a área de trabalho na tela
+	var h liveHandoffState
+	h.track(handoffMsg("s1"), ownerUser, 1, t0)
+
+	f.alive = false
+	h.tick(f.env(), t0)
+	if len(f.toSys) != 1 || ownerOf(&h, "s1") != ownerNone {
+		t.Fatalf("toSys=%d owner=%v", len(f.toSys), ownerOf(&h, "s1"))
+	}
+	h.tick(f.env(), t0.Add(500*time.Millisecond))
+	if len(f.toSys) != 1 {
+		t.Error("backoff de 1s depois da 1ª falha não respeitado")
+	}
+	h.tick(f.env(), t0.Add(1100*time.Millisecond))
+	if len(f.toSys) != 2 {
+		t.Errorf("toSys = %d, want 2 (nova tentativa depois do backoff)", len(f.toSys))
+	}
+
+	// Companion relançado (geração nova): a sessão reabre nele.
+	f.alive, f.gen = true, 2
+	h.tick(f.env(), t0.Add(10*time.Second))
+	if len(f.toUsr) != 1 || ownerOf(&h, "s1") != ownerUser {
+		t.Fatalf("toUsr=%d owner=%v", len(f.toUsr), ownerOf(&h, "s1"))
+	}
+	if len(f.released)+len(f.stopped)+len(f.relUser) != 0 {
+		t.Errorf("nada a liberar (dono anterior: nenhum): released=%v stopped=%v relUser=%v", f.released, f.stopped, f.relUser)
+	}
+}
+
+func TestLiveRouterNewCompanionGenerationLosesSession(t *testing.T) {
+	f := newFakeLiveEnv()
+	var h liveHandoffState
+	h.track(handoffMsg("s1"), ownerUser, 1, time.Now())
+	f.gen = 2 // companion trocado entre ticks (vivo, mas outro processo)
+	h.tick(f.env(), time.Now())
+	if len(f.toUsr) != 1 {
+		t.Errorf("toUsr = %d, want 1 (reabrir no companion novo)", len(f.toUsr))
+	}
+}
+
+func TestLiveRouterUnknownLockStateKeepsOwner(t *testing.T) {
+	f := newFakeLiveEnv()
+	f.lockKnown = false
+	var h liveHandoffState
+	h.track(handoffMsg("s1"), ownerSystem, 0, time.Now())
+	h.track(handoffMsg("s2"), ownerUser, 1, time.Now())
+	h.tick(f.env(), time.Now())
+	if len(f.toSys)+len(f.toUsr) != 0 {
+		t.Errorf("erro lendo bloqueio não pode mover nada: toSys=%d toUsr=%d", len(f.toSys), len(f.toUsr))
+	}
+}
+
+func TestLiveRouterStopDuringMoveToUser(t *testing.T) {
+	f := newFakeLiveEnv()
+	var h liveHandoffState
+	h.track(handoffMsg("s1"), ownerSystem, 0, time.Now())
+	f.onMove = func() { h.untrack("s1") } // stop do dashboard no meio
+	h.tick(f.env(), time.Now())
+	if len(f.stopped) != 1 || f.stopped[0] != "s1" {
+		t.Errorf("stopped = %v, want [s1] (sessão aberta no usuário depois do stop tem que ser fechada)", f.stopped)
+	}
+	if len(f.released) != 0 {
+		t.Errorf("released = %v (o stop já cuidou do SYSTEM)", f.released)
+	}
+}
+
+func TestLiveRouterStopDuringMoveToSystem(t *testing.T) {
+	f := newFakeLiveEnv()
+	f.locked = true
+	var h liveHandoffState
+	h.track(handoffMsg("s1"), ownerUser, 1, time.Now())
+	f.onMove = func() { h.untrack("s1") }
+	h.tick(f.env(), time.Now())
+	if len(f.toSys)+len(f.stopped)+len(f.relUser) != 0 {
+		t.Errorf("troca cancelada: toSys=%d stopped=%v relUser=%v", len(f.toSys), f.stopped, f.relUser)
+	}
+}
+
+func TestLiveRouterDropsStaleRoutes(t *testing.T) {
+	t0 := time.Now()
+	f := newFakeLiveEnv()
+	f.locked = true
+	var h liveHandoffState
+	h.track(handoffMsg("velha"), ownerUser, 1, t0)
+	h.track(handoffMsg("nova"), ownerUser, 1, t0.Add(liveHandoffMaxAge))
+	h.tick(f.env(), t0.Add(liveHandoffMaxAge+time.Minute))
+	if len(f.toSys) != 1 || f.toSys[0].SessionID != "nova" {
+		t.Errorf("toSys = %+v, want só [nova]", f.toSys)
+	}
+	if ownerOf(&h, "velha") != -1 {
+		t.Error("velha deveria ter saído do registro")
+	}
+}
+
+func TestLiveRouterReadsStateOnlyWithSessions(t *testing.T) {
+	var h liveHandoffState
+	h.tick(liveEnv{
+		userCompanion: func() (uint64, bool) { t.Fatal("sem sessão não consulta companion"); return 0, false },
+		consoleLock:   func() (bool, bool) { t.Fatal("sem sessão não consulta bloqueio"); return false, false },
+	}, time.Now())
+}
+
+func TestLiveMoveBackoff(t *testing.T) {
+	for failures, want := range map[int]time.Duration{1: time.Second, 2: 2 * time.Second, 5: 16 * time.Second, 6: liveMoveMaxBackoff, 50: liveMoveMaxBackoff} {
+		if got := liveMoveBackoff(failures); got != want {
+			t.Errorf("liveMoveBackoff(%d) = %v, want %v", failures, got, want)
+		}
+	}
+}
+
+// Stop chega enquanto a troca de OUTRA sessão segura o companion SYSTEM: a
+// sessão parada nunca pode abrir no SYSTEM depois do stop.
+func TestLiveRouterStopDuringOtherHandoffWithRealSystemCompanion(t *testing.T) {
 	m := mockSystemCompanion(t)
-	m.userOn = true // no logoff/reinício o usuário ainda consta como logado
+	m.userOn = true
+	var s systemCompanionState
+	s.sessions = map[string]struct{}{}
+	f := newFakeLiveEnv()
+	f.locked = true
+	env := f.env()
+	var h liveHandoffState
+	env.toSystem = func(msg pipeMessage, still func() bool) error {
+		if len(m.sent) == 0 {
+			other := "s2"
+			if msg.SessionID == "s2" {
+				other = "s1"
+			}
+			h.untrack(other)
+		}
+		return s.handoffLiveSession(msg, still)
+	}
+	h.track(handoffMsg("s1"), ownerUser, 1, time.Now())
+	h.track(handoffMsg("s2"), ownerUser, 1, time.Now())
+	h.tick(env, time.Now())
+	if len(m.sent) != 1 || len(s.sessions) != 1 {
+		t.Errorf("enviadas=%d no SYSTEM=%d, want 1/1 (a cancelada não pode ir)", len(m.sent), len(s.sessions))
+	}
+}
+
+func TestSystemCompanionHandoffRequireWinlogonOnlyWithLoggedUser(t *testing.T) {
+	m := mockSystemCompanion(t)
+	m.userOn = true // bloqueada / saindo: o usuário ainda consta como logado
 	var s systemCompanionState
 	s.sessions = map[string]struct{}{}
 
 	if err := s.handoffLiveSession(handoffMsg("s1"), func() bool { return true }); err != nil {
 		t.Fatalf("troca falhou: %v", err)
 	}
-	if m.launches != 1 || len(m.sent) != 1 {
-		t.Fatalf("launches=%d sent=%d, want 1/1", m.launches, len(m.sent))
-	}
-	got := m.sent[0].msg
-	if !got.RequireWinlogon {
-		t.Error("troca tem que ir com RequireWinlogon")
-	}
-	if got.SessionID != "s1" || got.CompanionToken != "tok-s1" {
-		t.Errorf("mensagem = %+v", got)
+	if got := m.sent[0].msg; !got.RequireWinlogon || got.SessionID != "s1" || got.CompanionToken != "tok-s1" {
+		t.Errorf("com usuário logado: mensagem = %+v, want RequireWinlogon", got)
 	}
 	if !s.owns("s1") {
 		t.Error("SYSTEM deveria ser dono da sessão depois da troca (stop vai pra ele)")
 	}
-
-	// startLiveSession comum continua recusando com usuário logado.
 	if err := s.startLiveSession(handoffMsg("s2")); err == nil {
-		t.Error("start comum com usuário logado deveria ser recusado")
+		t.Error("start comum com usuário logado continua recusado")
+	}
+
+	m.userOn = false // logoff terminou: tela de login
+	if err := s.handoffLiveSession(handoffMsg("s3"), func() bool { return true }); err != nil {
+		t.Fatal(err)
+	}
+	if m.sent[len(m.sent)-1].msg.RequireWinlogon {
+		t.Error("sem usuário logado é tela de login comum: sem RequireWinlogon")
 	}
 }
 
 func TestSystemCompanionHandoffRefusedKeepsProcess(t *testing.T) {
 	m := mockSystemCompanion(t)
+	m.userOn = true
 	m.respError = "troca de sessão recusada: desktop ativa é \"Default\", não Winlogon"
 	var s systemCompanionState
 	s.sessions = map[string]struct{}{}
@@ -133,7 +331,7 @@ func TestSystemCompanionHandoffRefusedKeepsProcess(t *testing.T) {
 		t.Fatalf("err = %v, want recusa por Winlogon", err)
 	}
 	if m.kills != 0 {
-		t.Errorf("kills = %d, want 0 (retentativa a cada 0,5s não pode relançar processo)", m.kills)
+		t.Errorf("kills = %d, want 0 (retentativa não pode relançar processo)", m.kills)
 	}
 	if s.owns("s1") {
 		t.Error("sessão recusada não pode ficar registrada no SYSTEM")
@@ -143,193 +341,6 @@ func TestSystemCompanionHandoffRefusedKeepsProcess(t *testing.T) {
 	}
 	if m.launches != 1 {
 		t.Errorf("launches = %d, want 1 (reusa o processo)", m.launches)
-	}
-}
-
-func TestCompanionStartLiveSessionRequireWinlogon(t *testing.T) {
-	setSystemModeForTest(t, true)
-	origStart, origReq := startLiveSessionFn, requireWinlogonDesktopFn
-	t.Cleanup(func() { startLiveSessionFn, requireWinlogonDesktopFn = origStart, origReq })
-	started := 0
-	startLiveSessionFn = func(string, string, string, string, bool) bool { started++; return true }
-
-	desktop := "Default"
-	shuttingDown := true
-	origName, origShut, origMark := activeDesktopNameFn, sessionShuttingDownFn, markLiveSessionWinlogonOnlyFn
-	t.Cleanup(func() {
-		activeDesktopNameFn, sessionShuttingDownFn, markLiveSessionWinlogonOnlyFn = origName, origShut, origMark
-	})
-	sessionShuttingDownFn = func() bool { return shuttingDown }
-	var marked []string
-	markLiveSessionWinlogonOnlyFn = func(sid string) { marked = append(marked, sid) }
-	origActive := isLiveSessionActiveFn
-	t.Cleanup(func() { isLiveSessionActiveFn = origActive })
-	isLiveSessionActiveFn = func(string) bool { return false } // vigia sai na hora
-	activeDesktopNameFn = func() (string, error) { return desktop, nil }
-
-	cfg := &Config{ServerURL: "https://real.test"}
-	msg := pipeMessage{Type: "start-live-session", RequestID: "r1", SessionID: "s1", RequireWinlogon: true}
-
-	if resp := handleCompanionPipeMessage(msg, cfg); resp.Error == "" || started != 0 {
-		t.Fatalf("desktop Default: resp=%+v started=%d, want recusa", resp, started)
-	}
-
-	activeDesktopNameFn = func() (string, error) { return "", errors.New("acesso negado") }
-	if resp := handleCompanionPipeMessage(msg, cfg); resp.Error == "" || started != 0 {
-		t.Fatalf("erro lendo desktop: resp=%+v started=%d, want recusa", resp, started)
-	}
-
-	activeDesktopNameFn = func() (string, error) { return desktop, nil }
-	desktop = "winlogon" // nome comparado sem diferenciar maiúsculas
-	shuttingDown = false // tela de bloqueio/UAC/Ctrl+Alt+Del: Winlogon sem desligamento
-	if resp := handleCompanionPipeMessage(msg, cfg); resp.Error == "" || started != 0 {
-		t.Fatalf("Winlogon sem SM_SHUTTINGDOWN: resp=%+v started=%d, want recusa", resp, started)
-	}
-
-	shuttingDown = true
-	if resp := handleCompanionPipeMessage(msg, cfg); resp.Error != "" || started != 1 {
-		t.Fatalf("Winlogon saindo/reiniciando: resp=%+v started=%d, want aceita", resp, started)
-	}
-	if len(marked) != 1 || marked[0] != "s1" {
-		t.Errorf("sessão trocada não foi marcada winlogonOnly: %v", marked)
-	}
-
-	// Sem RequireWinlogon (tela de login normal) não consulta a desktop.
-	desktop = "Default"
-	msg.RequireWinlogon = false
-	msg.SessionID = "s2"
-	if resp := handleCompanionPipeMessage(msg, cfg); resp.Error != "" || started != 2 {
-		t.Fatalf("sem RequireWinlogon: resp=%+v started=%d", resp, started)
-	}
-	if len(marked) != 1 {
-		t.Errorf("sessão comum não pode ser marcada winlogonOnly: %v", marked)
-	}
-}
-
-func TestHandleStartLiveSessionTracksForHandoffOnlyWithFlag(t *testing.T) {
-	setFeatureLiveAccessEnabled(true)
-	t.Cleanup(func() { setFeatureLiveAccessEnabled(false) })
-	withFakeLiveCompanion(t)
-	orig := sendPipeRequestFn
-	t.Cleanup(func() { sendPipeRequestFn = orig })
-	sendPipeRequestFn = func(msg pipeMessage, _ time.Duration) (pipeMessage, error) {
-		return pipeMessage{RequestID: msg.RequestID}, nil
-	}
-	start := Command{ID: "c1", Type: "start-live-session", Params: json.RawMessage(`{"sessionId":"s1","mode":"normal","companionToken":"tok"}`)}
-
-	a := newTestAgent("https://exemplo.test")
-	if _, err := a.handleStartLiveSession(start); err != nil {
-		t.Fatal(err)
-	}
-	if len(a.liveHandoff.sessions) != 0 {
-		t.Error("flag desligada: nada pode ser registrado pra troca")
-	}
-
-	setFeatureSessionZeroCaptureEnabled(true)
-	t.Cleanup(func() { setFeatureSessionZeroCaptureEnabled(false) })
-	b := newTestAgent("https://exemplo.test")
-	if _, err := b.handleStartLiveSession(start); err != nil {
-		t.Fatal(err)
-	}
-	if got := b.liveHandoff.sessions["s1"].msg; got.CompanionToken != "tok" || got.Mode != "normal" {
-		t.Errorf("registro = %+v", got)
-	}
-
-	stop := Command{ID: "c2", Type: "stop-live-session", Params: json.RawMessage(`{"sessionId":"s1"}`)}
-	if _, err := b.handleStopLiveSession(stop); err != nil {
-		t.Fatal(err)
-	}
-	if len(b.liveHandoff.sessions) != 0 {
-		t.Error("stop tem que tirar a sessão do registro de troca")
-	}
-}
-
-func TestHandleStartLiveSessionPipeFailureNotTracked(t *testing.T) {
-	setFeatureLiveAccessEnabled(true)
-	t.Cleanup(func() { setFeatureLiveAccessEnabled(false) })
-	setFeatureSessionZeroCaptureEnabled(true)
-	t.Cleanup(func() { setFeatureSessionZeroCaptureEnabled(false) })
-	withFakeLiveCompanion(t)
-	orig := sendPipeRequestFn
-	t.Cleanup(func() { sendPipeRequestFn = orig })
-	sendPipeRequestFn = func(pipeMessage, time.Duration) (pipeMessage, error) { return pipeMessage{}, errors.New("pipe fora") }
-
-	a := newTestAgent("https://exemplo.test")
-	start := Command{ID: "c1", Type: "start-live-session", Params: json.RawMessage(`{"sessionId":"s1"}`)}
-	if _, err := a.handleStartLiveSession(start); err == nil {
-		t.Fatal("esperava erro")
-	}
-	if len(a.liveHandoff.sessions) != 0 {
-		t.Error("sessão que não abriu não pode ser registrada")
-	}
-}
-
-func TestLiveHandoffLoopStopsWithAgent(t *testing.T) {
-	a := newTestAgent("https://exemplo.test")
-	a.stopCh = make(chan struct{})
-	done := make(chan struct{})
-	go func() { a.liveHandoffLoop(); close(done) }()
-	close(a.stopCh)
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("liveHandoffLoop não parou com stopCh")
-	}
-}
-
-func TestLiveHandoffDropsStaleEntries(t *testing.T) {
-	t0 := time.Date(2026, 12, 21, 20, 0, 0, 0, time.UTC)
-	var h liveHandoffState
-	h.track(handoffMsg("velha"), t0)
-	h.track(handoffMsg("nova"), t0.Add(liveHandoffMaxAge))
-	var got []string
-	h.tick(alive(false), t0.Add(liveHandoffMaxAge+time.Minute), func(m pipeMessage, _ func() bool) error {
-		got = append(got, m.SessionID)
-		return nil
-	})
-	if len(got) != 1 || got[0] != "nova" {
-		t.Errorf("trocadas = %v, want só [nova]", got)
-	}
-}
-
-func TestLiveHandoffAliveEvaluatedOnlyWithSessions(t *testing.T) {
-	var h liveHandoffState
-	h.tick(func() bool { t.Fatal("sem sessão registrada não precisa consultar o companion"); return true },
-		time.Now(), func(pipeMessage, func() bool) error { return nil })
-}
-
-// Stop da 2ª sessão chega enquanto a troca da 1ª segura o companion SYSTEM:
-// a 2ª nunca pode abrir no SYSTEM depois do stop.
-func TestLiveHandoffStopDuringOtherHandoffCancels(t *testing.T) {
-	m := mockSystemCompanion(t)
-	var s systemCompanionState
-	s.sessions = map[string]struct{}{}
-	t0 := time.Now()
-	var h liveHandoffState
-	h.track(handoffMsg("s1"), t0)
-	h.track(handoffMsg("s2"), t0)
-
-	try := func(msg pipeMessage, still func() bool) error {
-		if len(m.sent) == 0 {
-			// 1ª troca em andamento: o stop da outra sessão chega agora.
-			other := "s2"
-			if msg.SessionID == "s2" {
-				other = "s1"
-			}
-			h.untrack(other)
-		}
-		return s.handoffLiveSession(msg, still)
-	}
-	h.tick(alive(false), t0, try)
-
-	if len(m.sent) != 1 {
-		t.Fatalf("enviadas ao SYSTEM = %d, want 1 (a cancelada não pode ir)", len(m.sent))
-	}
-	if len(s.sessions) != 1 {
-		t.Errorf("sessões no SYSTEM = %d, want 1", len(s.sessions))
-	}
-	if len(h.pending) != 0 {
-		t.Errorf("pending = %d, want 0", len(h.pending))
 	}
 }
 
@@ -346,31 +357,285 @@ func TestSystemCompanionHandoffCancelledDoesNotLaunch(t *testing.T) {
 	}
 }
 
-func TestGuardWinlogonOnlySession(t *testing.T) {
-	origName, origActive, origStop := activeDesktopNameFn, isLiveSessionActiveFn, stopLiveSessionFn
-	t.Cleanup(func() { activeDesktopNameFn, isLiveSessionActiveFn, stopLiveSessionFn = origName, origActive, origStop })
-	isLiveSessionActiveFn = func(string) bool { return true }
-	ticks := 0
-	activeDesktopNameFn = func() (string, error) {
-		ticks++
-		if ticks < 3 {
-			return "Winlogon", nil
-		}
-		return "Default", nil
+// mockSystemPredicate: estado lido por systemInputAllowed.
+type systemPredicateMock struct {
+	desktop                       string
+	desktopErr                    error
+	locked, shuttingDown, hasUser bool
+}
+
+func mockSystemPredicate(t *testing.T) *systemPredicateMock {
+	t.Helper()
+	p := &systemPredicateMock{desktop: "Default", hasUser: true}
+	origName, origShut, origLock, origUser := activeDesktopNameFn, sessionShuttingDownFn, ownSessionLockedFn, ownSessionHasUserFn
+	t.Cleanup(func() {
+		activeDesktopNameFn, sessionShuttingDownFn, ownSessionLockedFn, ownSessionHasUserFn = origName, origShut, origLock, origUser
+	})
+	activeDesktopNameFn = func() (string, error) { return p.desktop, p.desktopErr }
+	sessionShuttingDownFn = func() bool { return p.shuttingDown }
+	ownSessionLockedFn = func() bool { return p.locked }
+	ownSessionHasUserFn = func() bool { return p.hasUser }
+	return p
+}
+
+func TestSystemInputAllowed(t *testing.T) {
+	p := mockSystemPredicate(t)
+	cases := []struct {
+		name                          string
+		desktop                       string
+		locked, shuttingDown, hasUser bool
+		ok                            bool
+	}{
+		{"área de trabalho, bloqueada", "Default", true, false, true, false},
+		{"tela de bloqueio", "Winlogon", true, false, true, true},
+		{"saindo/reiniciando", "Winlogon", false, true, true, true},
+		{"tela de login sem ninguém", "Winlogon", false, false, false, true},
+		{"UAC/Ctrl+Alt+Del desbloqueado", "Winlogon", false, false, true, false},
+		{"área de trabalho logo depois do login", "Default", false, false, true, false},
 	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			p.desktop, p.locked, p.shuttingDown, p.hasUser = c.desktop, c.locked, c.shuttingDown, c.hasUser
+			if err := systemInputAllowed(); (err == nil) != c.ok {
+				t.Errorf("err = %v, want ok=%v", err, c.ok)
+			}
+		})
+	}
+	p.desktop, p.desktopErr, p.locked = "", errors.New("acesso negado"), true
+	if systemInputAllowed() == nil {
+		t.Error("erro lendo a desktop tem que barrar")
+	}
+}
+
+func TestCompanionStartLiveSessionRequireWinlogon(t *testing.T) {
+	setSystemModeForTest(t, true)
+	origStart, origMark, origActive := startLiveSessionFn, markLiveSessionWinlogonOnlyFn, isLiveSessionActiveFn
+	t.Cleanup(func() {
+		startLiveSessionFn, markLiveSessionWinlogonOnlyFn, isLiveSessionActiveFn = origStart, origMark, origActive
+	})
+	started := 0
+	startLiveSessionFn = func(string, string, string, string, bool) bool { started++; return true }
+	var marked []string
+	markLiveSessionWinlogonOnlyFn = func(sid string) { marked = append(marked, sid) }
+	isLiveSessionActiveFn = func(string) bool { return false } // vigia sai na hora
+	p := mockSystemPredicate(t)
+
+	cfg := &Config{ServerURL: "https://real.test"}
+	msg := pipeMessage{Type: "start-live-session", RequestID: "r1", SessionID: "s1", RequireWinlogon: true}
+	try := func(name string, wantOK bool) {
+		t.Helper()
+		before := started
+		resp := handleCompanionPipeMessage(msg, cfg)
+		if ok := resp.Error == "" && started == before+1; ok != wantOK {
+			t.Fatalf("%s: resp=%+v started=%d->%d, want aceita=%v", name, resp, before, started, wantOK)
+		}
+	}
+
+	p.locked = true
+	try("área de trabalho na tela, mesmo bloqueada", false)
+	p.desktop, p.locked = "winlogon", false // nome comparado sem diferenciar maiúsculas
+	try("Winlogon desbloqueada (UAC, Ctrl+Alt+Del)", false)
+	p.locked = true
+	try("tela de bloqueio", true)
+	p.locked, p.shuttingDown = false, true
+	msg.SessionID = "s2"
+	try("saindo/reiniciando", true)
+	if len(marked) != 2 {
+		t.Errorf("sessões trocadas marcadas winlogonOnly = %v, want 2", marked)
+	}
+
+	p.desktop, p.shuttingDown = "Default", false
+	msg.RequireWinlogon, msg.SessionID = false, "s3"
+	try("tela de login comum (sem RequireWinlogon) não consulta a desktop", true)
+	if len(marked) != 2 {
+		t.Errorf("sessão comum não pode ser marcada winlogonOnly: %v", marked)
+	}
+
+	// Start repetido devolve o erro reconhecido pelo roteador como "já tem".
+	startLiveSessionFn = func(string, string, string, string, bool) bool { return false }
+	if resp := handleCompanionPipeMessage(msg, cfg); !isLiveSessionAlreadyActive(errors.New(resp.Error)) {
+		t.Errorf("resp = %+v, want erro de sessão já ativa", resp)
+	}
+}
+
+func withConsoleLock(t *testing.T, locked, known bool) {
+	t.Helper()
+	orig := sessionLockStateFn
+	t.Cleanup(func() { sessionLockStateFn = orig })
+	sessionLockStateFn = func(uint32) (bool, bool) { return locked, known }
+}
+
+func startCmd(sid string) Command {
+	return Command{ID: "c-" + sid, Type: "start-live-session", Params: json.RawMessage(`{"sessionId":"` + sid + `","mode":"normal","companionToken":"tok"}`)}
+}
+
+func TestHandleStartLiveSessionTracksOnlyWithFlag(t *testing.T) {
+	setFeatureLiveAccessEnabled(true)
+	t.Cleanup(func() { setFeatureLiveAccessEnabled(false) })
+	withFakeLiveCompanion(t)
+	withConsoleLock(t, false, true)
+	orig := sendPipeRequestFn
+	t.Cleanup(func() { sendPipeRequestFn = orig })
+	var stops []string
+	sendPipeRequestFn = func(msg pipeMessage, _ time.Duration) (pipeMessage, error) {
+		if msg.Type == "stop-live-session" {
+			stops = append(stops, msg.SessionID)
+		}
+		return pipeMessage{RequestID: msg.RequestID}, nil
+	}
+
+	a := newTestAgent("https://exemplo.test")
+	if _, err := a.handleStartLiveSession(startCmd("s1")); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.liveHandoff.routes) != 0 {
+		t.Error("flag desligada: nada pode ser registrado")
+	}
+
+	setFeatureSessionZeroCaptureEnabled(true)
+	t.Cleanup(func() { setFeatureSessionZeroCaptureEnabled(false) })
+	b := newTestAgent("https://exemplo.test")
+	b.companionGen.Store(7)
+	if _, err := b.handleStartLiveSession(startCmd("s1")); err != nil {
+		t.Fatal(err)
+	}
+	r := b.liveHandoff.routes["s1"]
+	if r == nil || r.owner != ownerUser || r.userGen != 7 || r.msg.CompanionToken != "tok" {
+		t.Fatalf("registro = %+v", r)
+	}
+
+	if _, err := b.handleStopLiveSession(Command{ID: "c2", Type: "stop-live-session", Params: json.RawMessage(`{"sessionId":"s1"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if len(b.liveHandoff.routes) != 0 || len(stops) != 1 {
+		t.Errorf("stop: routes=%d stops=%v", len(b.liveHandoff.routes), stops)
+	}
+}
+
+func TestHandleStartLiveSessionPipeFailureNotTracked(t *testing.T) {
+	setFeatureLiveAccessEnabled(true)
+	t.Cleanup(func() { setFeatureLiveAccessEnabled(false) })
+	setFeatureSessionZeroCaptureEnabled(true)
+	t.Cleanup(func() { setFeatureSessionZeroCaptureEnabled(false) })
+	withFakeLiveCompanion(t)
+	withConsoleLock(t, false, true)
+	orig := sendPipeRequestFn
+	t.Cleanup(func() { sendPipeRequestFn = orig })
+	sendPipeRequestFn = func(pipeMessage, time.Duration) (pipeMessage, error) { return pipeMessage{}, errors.New("pipe fora") }
+
+	a := newTestAgent("https://exemplo.test")
+	if _, err := a.handleStartLiveSession(startCmd("s1")); err == nil {
+		t.Fatal("esperava erro")
+	}
+	if len(a.liveHandoff.routes) != 0 {
+		t.Error("sessão que não abriu não pode ser registrada")
+	}
+}
+
+func TestHandleStartLiveSessionWhileLocked(t *testing.T) {
+	setFeatureLiveAccessEnabled(true)
+	t.Cleanup(func() { setFeatureLiveAccessEnabled(false) })
+	setFeatureSessionZeroCaptureEnabled(true)
+	t.Cleanup(func() { setFeatureSessionZeroCaptureEnabled(false) })
+	m := mockSystemCompanion(t)
+	m.userOn = true
+	// mockSystemCompanion: handle 0 (companion do usuário) sempre morto; aqui
+	// o do usuário está vivo.
+	isCompanionAliveFn = func(windows.Handle) bool { return true }
+	withConsoleLock(t, true, true)
+	orig := sendPipeRequestFn
+	t.Cleanup(func() { sendPipeRequestFn = orig })
+	userStarts := 0
+	sendPipeRequestFn = func(msg pipeMessage, _ time.Duration) (pipeMessage, error) {
+		userStarts++
+		return pipeMessage{RequestID: msg.RequestID}, nil
+	}
+
+	a := newTestAgent("https://exemplo.test")
+	out, err := a.handleStartLiveSession(startCmd("s1"))
+	if err != nil || !strings.Contains(out, "bloqueada") {
+		t.Fatalf("out=%q err=%v", out, err)
+	}
+	if userStarts != 0 || len(m.sent) != 1 || !m.sent[0].msg.RequireWinlogon {
+		t.Errorf("userStarts=%d sent=%d, want só o SYSTEM com RequireWinlogon", userStarts, len(m.sent))
+	}
+	if r := a.liveHandoff.routes["s1"]; r == nil || r.owner != ownerSystem {
+		t.Errorf("registro = %+v, want dono SYSTEM", r)
+	}
+
+	// SYSTEM recusa: segue pelo companion do usuário, como antes.
+	m.respError = "troca de sessão recusada"
+	out, err = a.handleStartLiveSession(startCmd("s2"))
+	if err != nil || strings.Contains(out, "SYSTEM") || userStarts != 1 {
+		t.Errorf("fallback: out=%q err=%v userStarts=%d", out, err, userStarts)
+	}
+	if r := a.liveHandoff.routes["s2"]; r == nil || r.owner != ownerUser {
+		t.Errorf("registro = %+v, want dono usuário", r)
+	}
+}
+
+func TestHandleStartLiveSessionLoginScreenTracksSystem(t *testing.T) {
+	setFeatureLiveAccessEnabled(true)
+	t.Cleanup(func() { setFeatureLiveAccessEnabled(false) })
+	setFeatureSessionZeroCaptureEnabled(true)
+	t.Cleanup(func() { setFeatureSessionZeroCaptureEnabled(false) })
+	mockSystemCompanion(t) // ninguém logado, companion do usuário morto
+	a := newTestAgent("https://exemplo.test")
+	if _, err := a.handleStartLiveSession(startCmd("s1")); err != nil {
+		t.Fatal(err)
+	}
+	if r := a.liveHandoff.routes["s1"]; r == nil || r.owner != ownerSystem {
+		t.Errorf("registro = %+v, want dono SYSTEM (volta pro usuário quando alguém logar)", r)
+	}
+}
+
+func TestLiveHandoffLoopStopsWithAgent(t *testing.T) {
+	a := newTestAgent("https://exemplo.test")
+	a.stopCh = make(chan struct{})
+	done := make(chan struct{})
+	go func() { a.liveHandoffLoop(); close(done) }()
+	close(a.stopCh)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("liveHandoffLoop não parou com stopCh")
+	}
+}
+
+func TestGuardWinlogonOnlySessionGrace(t *testing.T) {
+	origActive, origStop := isLiveSessionActiveFn, stopLiveSessionFn
+	t.Cleanup(func() { isLiveSessionActiveFn, stopLiveSessionFn = origActive, origStop })
+	isLiveSessionActiveFn = func(string) bool { return true }
+	p := mockSystemPredicate(t)
+	p.desktop, p.locked = "Winlogon", false // UAC com a máquina desbloqueada: conta pro prazo
 	var stopped []string
 	stopLiveSessionFn = func(sid string) { stopped = append(stopped, sid) }
 
+	start := time.Now()
 	done := make(chan struct{})
-	go func() { guardWinlogonOnlySession("s1", time.Millisecond); close(done) }()
+	go func() { guardWinlogonOnlySession("s1", time.Millisecond, 50*time.Millisecond); close(done) }()
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("vigia não saiu")
 	}
-	if len(stopped) != 1 || stopped[0] != "s1" || ticks != 3 {
-		t.Errorf("stopped=%v ticks=%d, want [s1] no 3º tick", stopped, ticks)
+	if len(stopped) != 1 || stopped[0] != "s1" {
+		t.Errorf("stopped = %v, want [s1]", stopped)
 	}
+	if time.Since(start) < 50*time.Millisecond {
+		t.Error("encerrou antes do prazo")
+	}
+}
+
+func TestGuardWinlogonOnlySessionKeepsWhileAllowed(t *testing.T) {
+	origActive, origStop := isLiveSessionActiveFn, stopLiveSessionFn
+	t.Cleanup(func() { isLiveSessionActiveFn, stopLiveSessionFn = origActive, origStop })
+	ticks := 0
+	isLiveSessionActiveFn = func(string) bool { ticks++; return ticks < 20 }
+	p := mockSystemPredicate(t)
+	p.desktop, p.locked = "Winlogon", true
+	stopLiveSessionFn = func(string) { t.Error("tela de bloqueio é permitida: não pode encerrar") }
+	guardWinlogonOnlySession("s1", time.Millisecond, 5*time.Millisecond)
 }
 
 func TestGuardWinlogonOnlySessionExitsWhenSessionEnds(t *testing.T) {
@@ -378,36 +643,47 @@ func TestGuardWinlogonOnlySessionExitsWhenSessionEnds(t *testing.T) {
 	t.Cleanup(func() { isLiveSessionActiveFn, stopLiveSessionFn = origActive, origStop })
 	isLiveSessionActiveFn = func(string) bool { return false }
 	stopLiveSessionFn = func(string) { t.Error("sessão já acabou, nada a parar") }
-	guardWinlogonOnlySession("s1", time.Millisecond)
+	guardWinlogonOnlySession("s1", time.Millisecond, time.Hour)
 }
 
-func TestWithActiveDesktopIfSessionZeroBlocksInputOffWinlogon(t *testing.T) {
-	origZero, origOnly, origName, origWith := isSessionZeroFn, isWinlogonOnlySessionFn, activeDesktopNameFn, withActiveDesktopFn
+func TestWithActiveDesktopIfSessionZeroBlocksSystemInput(t *testing.T) {
+	origZero, origOnly, origWith, origCached := isSessionZeroFn, isWinlogonOnlySessionFn, withActiveDesktopFn, systemInputAllowedCachedFn
 	t.Cleanup(func() {
-		isSessionZeroFn, isWinlogonOnlySessionFn, activeDesktopNameFn, withActiveDesktopFn = origZero, origOnly, origName, origWith
+		isSessionZeroFn, isWinlogonOnlySessionFn, withActiveDesktopFn, systemInputAllowedCachedFn = origZero, origOnly, origWith, origCached
 	})
 	isSessionZeroFn = func(string) bool { return true }
 	withActiveDesktopFn = func(fn func() error) error { return fn() }
-	desktop := "Default"
-	activeDesktopNameFn = func() (string, error) { return desktop, nil }
+	var allowed error
+	systemInputAllowedCachedFn = func() error { return allowed }
 
 	injected := 0
 	inject := func() error { injected++; return nil }
 
+	// Sessão trocada pro SYSTEM (winlogonOnly).
 	isWinlogonOnlySessionFn = func(string) bool { return true }
+	allowed = errors.New("área de trabalho")
 	if err := withActiveDesktopIfSessionZero("s1", inject); err == nil || injected != 0 {
-		t.Fatalf("sessão trocada na Default: err=%v injected=%d, want bloqueio", err, injected)
+		t.Fatalf("sessão trocada fora do permitido: err=%v injected=%d, want bloqueio", err, injected)
 	}
-	desktop = "Winlogon"
+	allowed = nil
 	if err := withActiveDesktopIfSessionZero("s1", inject); err != nil || injected != 1 {
-		t.Fatalf("sessão trocada na Winlogon: err=%v injected=%d", err, injected)
+		t.Fatalf("sessão trocada permitida: err=%v injected=%d", err, injected)
 	}
 
-	// Sessão aberta na tela de login (não trocada) segue a desktop como antes.
+	// Sessão aberta na tela de login, dentro do companion SYSTEM: mesma trava
+	// (depois que alguém loga, nada de input como SYSTEM na área de trabalho).
 	isWinlogonOnlySessionFn = func(string) bool { return false }
-	desktop = "Default"
-	if err := withActiveDesktopIfSessionZero("s2", inject); err != nil || injected != 2 {
-		t.Fatalf("sessão comum: err=%v injected=%d", err, injected)
+	setSystemModeForTest(t, true)
+	allowed = errors.New("área de trabalho logo depois do login")
+	if err := withActiveDesktopIfSessionZero("s2", inject); err == nil || injected != 1 {
+		t.Fatalf("companion SYSTEM fora do permitido: err=%v injected=%d", err, injected)
+	}
+
+	// Modo session-zero antigo do próprio serviço (fora do companion SYSTEM):
+	// sem mudança.
+	companionSystemMode = false
+	if err := withActiveDesktopIfSessionZero("s3", inject); err != nil || injected != 2 {
+		t.Fatalf("session-zero do serviço: err=%v injected=%d", err, injected)
 	}
 }
 
@@ -430,5 +706,119 @@ func TestMarkLiveSessionWinlogonOnly(t *testing.T) {
 	}
 	if isLiveSessionActive("inexistente") {
 		t.Error("mark não pode criar sessão")
+	}
+}
+
+func TestParseWTSInfoExLockFlags(t *testing.T) {
+	buf := func(level, flags uint32) []byte {
+		b := make([]byte, 64)
+		b[0], b[1], b[2], b[3] = byte(level), byte(level>>8), byte(level>>16), byte(level>>24)
+		b[16], b[17], b[18], b[19] = byte(flags), byte(flags>>8), byte(flags>>16), byte(flags>>24)
+		return b
+	}
+	cases := []struct {
+		name          string
+		b             []byte
+		locked, known bool
+	}{
+		{"bloqueada", buf(1, 0), true, true},
+		{"desbloqueada", buf(1, 1), false, true},
+		{"desconhecido", buf(1, 0xFFFFFFFF), false, false},
+		{"level errado", buf(2, 0), false, false},
+		{"curto", make([]byte, 10), false, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			l, k := parseWTSInfoExLockFlags(c.b)
+			if l != c.locked || k != c.known {
+				t.Errorf("got (%v,%v), want (%v,%v)", l, k, c.locked, c.known)
+			}
+		})
+	}
+}
+
+func TestLiveRouterSystemLostReopens(t *testing.T) {
+	t0 := time.Now()
+	f := newFakeLiveEnv()
+	f.locked = true
+	f.sysLost = map[string]bool{}
+	var h liveHandoffState
+	h.track(handoffMsg("s1"), ownerSystem, 0, t0)
+	h.tick(f.env(), t0)
+	if len(f.toSys) != 0 {
+		t.Fatal("SYSTEM ainda tem a sessão: nada a fazer")
+	}
+	f.sysLost["s1"] = true // processo SYSTEM morreu (ex.: logoff troca a sessão do console)
+	h.tick(f.env(), t0.Add(time.Second))
+	if len(f.toSys) != 1 || ownerOf(&h, "s1") != ownerSystem {
+		t.Errorf("toSys=%d owner=%v, want reaberta no SYSTEM", len(f.toSys), ownerOf(&h, "s1"))
+	}
+}
+
+func TestLiveRouterDropsOrphanAfterRelayGrace(t *testing.T) {
+	t0 := time.Now()
+	f := newFakeLiveEnv()
+	f.alive = false
+	f.sysErr = errors.New("recusada")
+	var h liveHandoffState
+	h.track(handoffMsg("s1"), ownerUser, 1, t0)
+	h.tick(f.env(), t0)
+	if ownerOf(&h, "s1") != ownerNone {
+		t.Fatalf("owner = %v, want nenhum", ownerOf(&h, "s1"))
+	}
+	h.tick(f.env(), t0.Add(liveRouteOrphanTimeout+time.Second))
+	if ownerOf(&h, "s1") != -1 {
+		t.Error("sessão sem companion além do prazo do relay deveria ser descartada")
+	}
+}
+
+func TestLiveRouterAlreadyActiveCountsAsSuccess(t *testing.T) {
+	f := newFakeLiveEnv()
+	f.locked = true
+	f.sysErr = errors.New("companion retornou erro: sessão s1 " + liveSessionAlreadyActiveMsg)
+	var h liveHandoffState
+	h.track(handoffMsg("s1"), ownerUser, 1, time.Now())
+	h.tick(f.env(), time.Now())
+	if ownerOf(&h, "s1") != ownerSystem {
+		t.Errorf("owner = %v, want SYSTEM (destino já tinha a sessão)", ownerOf(&h, "s1"))
+	}
+}
+
+func TestLiveRouterBackoffResetsWhenTargetChanges(t *testing.T) {
+	t0 := time.Now()
+	f := newFakeLiveEnv()
+	f.locked = true
+	f.sysErr = errors.New("recusada")
+	var h liveHandoffState
+	h.track(handoffMsg("s1"), ownerSystem, 0, t0)
+	f.locked = false
+	f.userErr = errors.New("pipe fora")
+	for i := 0; i < 4; i++ { // falhas acumuladas indo pro usuário
+		h.tick(f.env(), t0.Add(time.Duration(i)*time.Minute))
+	}
+	f.alive = false // agora o destino é o SYSTEM: não herda o backoff
+	f.sysLost = map[string]bool{"s1": true}
+	f.sysErr = nil
+	h.tick(f.env(), t0.Add(4*time.Minute))
+	if ownerOf(&h, "s1") != ownerSystem {
+		t.Errorf("owner = %v, want SYSTEM na hora (backoff zerado com o destino novo)", ownerOf(&h, "s1"))
+	}
+}
+
+func TestSystemCompanionHasLiveSessionDetectsDeadProcess(t *testing.T) {
+	m := mockSystemCompanion(t)
+	var s systemCompanionState
+	if err := s.handoffLiveSession(handoffMsg("s1"), func() bool { return true }); err != nil {
+		t.Fatal(err)
+	}
+	if !s.hasLiveSession("s1") {
+		t.Fatal("processo vivo com a sessão")
+	}
+	m.alive = false // morreu junto com a sessão do Windows (logoff)
+	if s.hasLiveSession("s1") {
+		t.Error("processo morto não pode contar como tendo a sessão")
+	}
+	if !s.owns("s1") {
+		t.Error("sessão tem que ir pra ended (stop do dashboard responde OK)")
 	}
 }

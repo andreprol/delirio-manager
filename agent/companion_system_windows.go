@@ -277,6 +277,23 @@ func (s *systemCompanionState) owns(sessionID string) bool {
 	return ended
 }
 
+// hasLiveSession: a sessão está no companion SYSTEM e o processo dele está
+// vivo. Processo morto (ex.: logoff sem reinício destrói a sessão do Windows
+// e ele junto) é fechado aqui e as sessões vão pra ended -- o roteador
+// (livehandoff_windows.go) reabre a sessão onde ela deve ficar.
+func (s *systemCompanionState) hasLiveSession(sessionID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.sessions[sessionID]; !ok {
+		return false
+	}
+	if s.handle == 0 || !isCompanionAliveFn(s.handle) {
+		s.terminateLocked()
+		return false
+	}
+	return true
+}
+
 // startLiveSession abre a sessão ao vivo no companion SYSTEM (lança se preciso).
 func (s *systemCompanionState) startLiveSession(msg pipeMessage) error {
 	s.mu.Lock()
@@ -298,16 +315,17 @@ func (s *systemCompanionState) startLiveSession(msg pipeMessage) error {
 	return s.startLocked(console, msg, false)
 }
 
-// handoffLiveSession recebe no companion SYSTEM uma sessão que estava no
-// companion do usuário que acabou de morrer (livehandoff_windows.go). Pula a
-// checagem de "usuário logado" (no logoff/reinício ele ainda consta) e, no
-// lugar dela, exige RequireWinlogon: o companion SYSTEM recusa se a desktop
-// ativa não for a Winlogon ou a sessão não estiver saindo/desligando, e
-// encerra a sessão quando a desktop deixar de ser a Winlogon -- nunca
-// assume a área de trabalho do usuário.
+// handoffLiveSession abre no companion SYSTEM uma sessão que vem do companion
+// do usuário (máquina bloqueou, ou ele morreu no logoff/reinício -- ver
+// livehandoff_windows.go). Com usuário logado no console, no lugar da recusa
+// de startLiveSession vai RequireWinlogon: o companion SYSTEM só aceita com
+// a desktop Winlogon ativa e a sessão bloqueada ou saindo/desligando, barra
+// input fora dela e encerra se a área de trabalho ficar na tela -- nunca
+// assume a área de trabalho do usuário. Sem usuário logado (logoff já
+// terminou: tela de login) é a mesma situação de startLiveSession.
 // Falha NÃO derruba o processo SYSTEM (keepOnFailure): a troca é tentada de
-// novo a cada liveHandoffTick e relançar o processo a cada 0,5s seria churn;
-// sem sessões ele sai sozinho por idle (systemCompanionIdleExit).
+// novo com backoff e relançar o processo a cada tentativa seria churn; sem
+// sessões ele sai sozinho por idle (systemCompanionIdleExit).
 func (s *systemCompanionState) handoffLiveSession(msg pipeMessage, stillPending func() bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -320,8 +338,12 @@ func (s *systemCompanionState) handoffLiveSession(msg pipeMessage, stillPending 
 	if err != nil {
 		return err
 	}
+	logged, err := consoleHasLoggedUserFn(console)
+	if err != nil {
+		return fmt.Errorf("não deu pra confirmar se há usuário logado no console: %w", err)
+	}
 	msg.RequestID = generateUUID()
-	msg.RequireWinlogon = true
+	msg.RequireWinlogon = logged
 	return s.startLocked(console, msg, true)
 }
 
@@ -335,6 +357,9 @@ func (s *systemCompanionState) startLocked(console uint32, msg pipeMessage, keep
 	resp, err := sendSystemPipeRequestFn(msg, systemCompanionPipeWait, pid)
 	if err == nil && resp.Error != "" {
 		err = errors.New(resp.Error)
+	}
+	if keepOnFailure && isLiveSessionAlreadyActive(err) {
+		err = nil // troca: o SYSTEM já tem a sessão (ex.: timeout depois de aceitar)
 	}
 	if err != nil {
 		if len(s.sessions) == 0 && !keepOnFailure {

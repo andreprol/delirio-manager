@@ -324,11 +324,13 @@ func withActiveDesktopIfSessionZero(sessionID string, fn func() error) error {
 	if !isSessionZeroFn(sessionID) {
 		return fn()
 	}
-	if isWinlogonOnlySessionFn(sessionID) {
-		// Sessão trocada no logoff/reinício: input como SYSTEM só na tela
-		// do Windows, nunca na área de trabalho do usuário.
-		if err := ensureWinlogonDesktopActive(); err != nil {
-			return fmt.Errorf("input bloqueado na sessão trocada: %w", err)
+	if companionSystemMode || isWinlogonOnlySessionFn(sessionID) {
+		// Companion SYSTEM: input só na tela do Windows (bloqueio, login,
+		// saindo/reiniciando), nunca na área de trabalho do usuário nem no
+		// UAC/Ctrl+Alt+Del com a máquina desbloqueada -- ver
+		// systemInputAllowed (companion.go).
+		if err := systemInputAllowedCachedFn(); err != nil {
+			return fmt.Errorf("input bloqueado no companion SYSTEM: %w", err)
 		}
 	}
 	return withActiveDesktopFn(fn)

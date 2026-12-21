@@ -450,6 +450,10 @@ func (a *Agent) handleStartLiveSession(cmd Command) (string, error) {
 	// o caminho de sempre (pipe) falharia de cara (ninguém escutando do
 	// outro lado). Com FEATURE_SESSION0_CAPTURE ligada, o serviço lança o
 	// companion SYSTEM na sessão do console e a sessão roda nele.
+	msg := pipeMessage{
+		Type: "start-live-session", RequestID: generateUUID(),
+		SessionID: params.SessionID, Mode: params.Mode, CompanionToken: params.CompanionToken,
+	}
 	if !a.hasLiveCompanion() {
 		if !featureSessionZeroCaptureEnabled() {
 			return "", fmt.Errorf("start-live-session: sem companion ativo e FEATURE_SESSION0_CAPTURE desabilitada neste agente")
@@ -457,29 +461,45 @@ func (a *Agent) handleStartLiveSession(cmd Command) (string, error) {
 		// Companion SYSTEM na sessão do console (21/12/2026): o serviço, na
 		// sessão 0, só via um display vazio (tela preta) -- ver
 		// companion_system_windows.go.
-		if err := a.systemCompanion.startLiveSession(pipeMessage{
-			Type: "start-live-session", RequestID: generateUUID(),
-			SessionID: params.SessionID, Mode: params.Mode, CompanionToken: params.CompanionToken,
-		}); err != nil {
+		if err := a.systemCompanion.startLiveSession(msg); err != nil {
 			return "", fmt.Errorf("start-live-session (companion SYSTEM): %w", err)
 		}
+		// Registrada: quando alguém logar, volta pro companion do usuário
+		// (livehandoff_windows.go).
+		a.liveHandoff.track(msg, ownerSystem, 0, time.Now())
 		return "Sessão ao vivo iniciada no companion SYSTEM (sem sessão interativa).", nil
 	}
-
-	msg := pipeMessage{
-		Type: "start-live-session", RequestID: generateUUID(),
-		SessionID: params.SessionID, Mode: params.Mode, CompanionToken: params.CompanionToken,
+	if out, ok := a.startLiveSessionWhileLocked(msg); ok {
+		return out, nil
 	}
+
+	gen := a.companionGen.Load()
 	if _, err := sendPipeRequestFn(msg, pipeHandlerDeadline); err != nil {
 		return "", fmt.Errorf("start-live-session: %w", err)
 	}
-	// Registrada pra troca pro companion SYSTEM se o do usuário morrer
-	// (logoff/reinício) -- livehandoff_windows.go. Só com a flag: sem ela
-	// não há companion SYSTEM.
+	// Registrada pro roteador (livehandoff_windows.go): se a máquina bloquear
+	// ou o companion morrer no logoff/reinício, a sessão passa pro companion
+	// SYSTEM. Só com a flag: sem ela não há companion SYSTEM.
 	if featureSessionZeroCaptureEnabled() {
-		a.liveHandoff.track(msg, time.Now())
+		a.liveHandoff.track(msg, ownerUser, gen, time.Now())
 	}
 	return "Sessão ao vivo iniciada no companion.", nil
+}
+
+// startLiveSessionWhileLocked: máquina bloqueada com usuário logado -- o
+// companion do usuário só veria preto (não alcança a tela de bloqueio), então
+// a sessão abre direto no companion SYSTEM (com a trava RequireWinlogon). Se
+// o SYSTEM recusar, segue pelo companion do usuário (como era antes).
+func (a *Agent) startLiveSessionWhileLocked(msg pipeMessage) (string, bool) {
+	if !featureSessionZeroCaptureEnabled() || !consoleLocked() {
+		return "", false
+	}
+	if err := a.systemCompanion.handoffLiveSession(msg, func() bool { return true }); err != nil {
+		logWarn(fmt.Sprintf("start-live-session: máquina bloqueada, mas o companion SYSTEM recusou (%v) -- seguindo pelo companion do usuário", err))
+		return "", false
+	}
+	a.liveHandoff.track(msg, ownerSystem, 0, time.Now())
+	return "Sessão ao vivo iniciada no companion SYSTEM (máquina bloqueada).", true
 }
 
 // handleStopLiveSession: uma sessão iniciada em modo session-zero precisa
@@ -503,7 +523,8 @@ func (a *Agent) handleStopLiveSession(cmd Command) (string, error) {
 	}
 	logInfo(fmt.Sprintf("Comando STOP-LIVE-SESSION recebido (ID: %s).", cmd.ID))
 	// Antes de tudo: o dashboard encerrou, nenhuma troca pendente pode
-	// ressuscitar a sessão no companion SYSTEM depois disto.
+	// ressuscitar a sessão em outro companion depois disto (ver finish em
+	// livehandoff_windows.go).
 	a.liveHandoff.untrack(params.SessionID)
 
 	// isLiveSessionActive(params.SessionID), NÃO a.hasLiveCompanion() --
@@ -525,6 +546,11 @@ func (a *Agent) handleStopLiveSession(cmd Command) (string, error) {
 	// START" -- nunca reavaliar se há companion de usuário agora.
 	if a.systemCompanion.owns(params.SessionID) {
 		a.systemCompanion.stopLiveSession(params.SessionID)
+		// Troca recente do usuário pro SYSTEM: garante que não ficou nada
+		// no companion do usuário (sem sessão lá é no-op).
+		if featureSessionZeroCaptureEnabled() && a.hasLiveCompanion() {
+			stopOnUserCompanion(params.SessionID)
+		}
 		return "Sessão ao vivo encerrada (companion SYSTEM).", nil
 	}
 	if isLiveSessionActive(params.SessionID) {
