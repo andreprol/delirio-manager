@@ -6,11 +6,16 @@ import (
 	"fmt"
 	"image"
 	"image/jpeg"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 // screencapture_idd_windows.go — captura de tela via Indirect Display Driver
@@ -63,13 +68,13 @@ const (
 // iddFrameHeader espelha Driver.h/IddFrameHeader byte a byte (32 bytes,
 // little-endian nativo — mesma CPU em ambos os lados, sem serialização).
 type iddFrameHeader struct {
-	Magic       uint32
-	Version     uint32
-	Width       uint32
-	Height      uint32
-	PitchBytes  uint32
-	Reserved    uint32
-	FrameSeq    uint64
+	Magic      uint32
+	Version    uint32
+	Width      uint32
+	Height     uint32
+	PitchBytes uint32
+	Reserved   uint32
+	FrameSeq   uint64
 }
 
 const iddFrameHeaderSize = 32
@@ -81,6 +86,22 @@ const iddFrameHeaderSize = 32
 // na AUXILIAR-ASS: QDC_ALL_PATHS nunca subia). Quando o driver for renomeado
 // pra versão definitiva, mudar os dois lados juntos.
 const iddDriverHardwareID = "IddSampleDriver" // sizeof(iddFrameHeader) — checado em init()
+
+// iddDriverInfName: nome ORIGINAL do .inf do driver (não o oemNN.inf
+// publicado). Usado pra saber se o driver está no DriverStore antes de
+// tentar SwDeviceCreate -- mudar junto com iddDriverHardwareID ao renomear.
+const iddDriverInfName = "iddsampledriver.inf"
+
+// Direitos mínimos que o companion pede nos objetos que o driver cria
+// (winnt.h). TEM que bater com o SDDL do usuário interativo (IU) em
+// Driver.cpp/InitFrameIpc: pedir mais (ex.: MUTEX_ALL_ACCESS, como antes)
+// dá "Acesso negado" mesmo com o DACL certo.
+const (
+	iddSynchronize      = 0x00100000
+	iddMutexModifyState = 0x00000001
+	iddMutexAccess      = iddSynchronize | iddMutexModifyState // WaitForSingleObject + ReleaseMutex
+	iddEventAccess      = iddSynchronize                       // só WaitForSingleObject
+)
 
 func init() {
 	if unsafe.Sizeof(iddFrameHeader{}) != iddFrameHeaderSize {
@@ -278,11 +299,11 @@ func utf16MultiSz(s string) []uint16 {
 // DelirioIddDriver escreve na memória compartilhada — nenhuma chamada D3D11/
 // DXGI aqui, só IPC com um driver que já faz a parte gráfica.
 type iddScreenCapturer struct {
-	hSwDevice    uintptr
-	hMapping     uintptr
-	hMutex       uintptr
-	hFrameEvent  uintptr
-	pView        uintptr
+	hSwDevice   uintptr
+	hMapping    uintptr
+	hMutex      uintptr
+	hFrameEvent uintptr
+	pView       uintptr
 
 	width, height int
 	gotFirstFrame bool
@@ -347,6 +368,13 @@ func newIddScreenCapturer() (*iddScreenCapturer, error) {
 	if iddDisabledInProcess.Load() {
 		return nil, errors.New("IDD desativada neste processo após falha anterior")
 	}
+	// Sem o driver no DriverStore (a frota inteira, hoje), nem tenta: evita
+	// SwDeviceCreate + espera de até ~10s em toda sessão nas máquinas sem
+	// driver, onde o resultado é sempre cair pra DXGI/GDI.
+	if !iddDriverInstalled() {
+		disableIddForProcess("driver IDD não instalado nesta máquina")
+		return nil, errors.New("driver IDD não instalado")
+	}
 	if !iddActive.CompareAndSwap(false, true) {
 		return nil, errors.New("IDD já em uso por outra captura neste processo")
 	}
@@ -358,6 +386,30 @@ func newIddScreenCapturer() (*iddScreenCapturer, error) {
 		disableIddForProcess(err.Error())
 	}
 	return c, err
+}
+
+// iddDriverInstalled: o driver publicado (pnputil /add-driver) deixa uma pasta
+// <inf>_<arch>_<hash> no DriverStore, legível por usuário comum -- o companion
+// roda como o usuário logado, sem elevação. O registro (DriverDatabase) não
+// serve: sem admin a subchave do driver não aparece (visto 21/12/2026).
+// Não consegue listar = assume instalado (comportamento anterior): o gate só
+// corta quando tem certeza de que o driver falta.
+func iddDriverInstalled() bool {
+	sysDir, err := windows.GetSystemDirectory()
+	if err != nil {
+		return true
+	}
+	entries, err := os.ReadDir(filepath.Join(sysDir, "DriverStore", "FileRepository"))
+	if err != nil {
+		return true
+	}
+	prefix := iddDriverInfName + "_"
+	for _, e := range entries {
+		if e.IsDir() && strings.HasPrefix(strings.ToLower(e.Name()), prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // iddResolveSwDeviceProcs: Load/Find explícitos (erro, nunca panic) -- ver
@@ -554,28 +606,28 @@ func (c *iddScreenCapturer) tryOpenFrameChannel() error {
 	}
 
 	mutexNamePtr, _ := syscall.UTF16PtrFromString(iddFrameMutexName)
-	hMutex, _, errno := procOpenMutexW.Call(0x001F0001 /* SYNCHRONIZE|MUTEX_ALL_ACCESS */, 0, uintptr(unsafe.Pointer(mutexNamePtr)))
+	hMutex, _, errno := procOpenMutexW.Call(iddMutexAccess, 0, uintptr(unsafe.Pointer(mutexNamePtr)))
 	if hMutex == 0 {
-		procUnmapViewOfFile.Call(pView)  //nolint:errcheck // best-effort
-		procCloseHandle.Call(hMapping)   //nolint:errcheck // best-effort
+		procUnmapViewOfFile.Call(pView) //nolint:errcheck // best-effort
+		procCloseHandle.Call(hMapping)  //nolint:errcheck // best-effort
 		return fmt.Errorf("OpenMutexW: %w", errno)
 	}
 
 	eventNamePtr, _ := syscall.UTF16PtrFromString(iddFrameEventName)
-	hEvent, _, errno := procOpenEventW.Call(0x001F0003 /* SYNCHRONIZE|EVENT_ALL_ACCESS */, 0, uintptr(unsafe.Pointer(eventNamePtr)))
+	hEvent, _, errno := procOpenEventW.Call(iddEventAccess, 0, uintptr(unsafe.Pointer(eventNamePtr)))
 	if hEvent == 0 {
-		procCloseHandle.Call(hMutex)     //nolint:errcheck // best-effort
-		procUnmapViewOfFile.Call(pView)  //nolint:errcheck // best-effort
-		procCloseHandle.Call(hMapping)   //nolint:errcheck // best-effort
+		procCloseHandle.Call(hMutex)    //nolint:errcheck // best-effort
+		procUnmapViewOfFile.Call(pView) //nolint:errcheck // best-effort
+		procCloseHandle.Call(hMapping)  //nolint:errcheck // best-effort
 		return fmt.Errorf("OpenEventW: %w", errno)
 	}
 
 	header := (*iddFrameHeader)(unsafe.Pointer(pView))
 	if header.Magic != iddFrameMagic {
-		procCloseHandle.Call(hEvent)     //nolint:errcheck // best-effort
-		procCloseHandle.Call(hMutex)     //nolint:errcheck // best-effort
-		procUnmapViewOfFile.Call(pView)  //nolint:errcheck // best-effort
-		procCloseHandle.Call(hMapping)   //nolint:errcheck // best-effort
+		procCloseHandle.Call(hEvent)    //nolint:errcheck // best-effort
+		procCloseHandle.Call(hMutex)    //nolint:errcheck // best-effort
+		procUnmapViewOfFile.Call(pView) //nolint:errcheck // best-effort
+		procCloseHandle.Call(hMapping)  //nolint:errcheck // best-effort
 		return fmt.Errorf("seção de memória com magic inválido (0x%08X) — driver incompatível ou corrompido", header.Magic)
 	}
 

@@ -18,13 +18,20 @@ Environment:
 #include "Driver.h"
 #include "Driver.tmh"
 
+#include <sddl.h>
+#include <aclapi.h>
+#pragma comment(lib, "advapi32.lib")
+
 using namespace std;
 using namespace Microsoft::IndirectDisp;
 using namespace Microsoft::WRL;
 
 #pragma region SampleMonitors
 
-static constexpr DWORD IDD_SAMPLE_MONITOR_COUNT = 3; // If monitor count > ARRAYSIZE(s_SampleMonitors), we create edid-less monitors
+// Delirio Manager (21/12/2026): 1 monitor virtual so. O sample criava 3, e os 3
+// SwapChainProcessors escreviam na MESMA secao Global\DelirioIddFrame (frames de
+// monitores diferentes intercalados). Acesso remoto precisa de um.
+static constexpr DWORD IDD_SAMPLE_MONITOR_COUNT = 1; // If monitor count > ARRAYSIZE(s_SampleMonitors), we create edid-less monitors
 
 // Default modes reported for edid-less monitors. The first mode is set as preferred
 static const struct IndirectSampleMonitor::SampleMonitorMode s_SampleDefaultModes[] = 
@@ -344,6 +351,69 @@ SwapChainProcessor::~SwapChainProcessor()
     ShutdownFrameIpc();
 }
 
+// Descritor de seguranca a partir de SDDL, liberado no destrutor (LocalFree).
+// Valid() falso = SDDL rejeitado: InitFrameIpc desiste em vez de cair no DACL
+// padrao (que negaria acesso ao agent em silencio, exatamente o bug de 21/12).
+class IddIpcSecurity
+{
+public:
+    explicit IddIpcSecurity(LPCWSTR Sddl)
+    {
+        m_Attr.nLength = sizeof(m_Attr);
+        m_Attr.bInheritHandle = FALSE;
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(Sddl, SDDL_REVISION_1, &m_Descriptor, nullptr))
+        {
+            m_Descriptor = nullptr;
+        }
+        m_Attr.lpSecurityDescriptor = m_Descriptor;
+    }
+    ~IddIpcSecurity()
+    {
+        if (m_Descriptor != nullptr)
+        {
+            LocalFree(m_Descriptor);
+        }
+    }
+    IddIpcSecurity(const IddIpcSecurity&) = delete;
+    IddIpcSecurity& operator=(const IddIpcSecurity&) = delete;
+
+    bool Valid() const { return m_Descriptor != nullptr; }
+    SECURITY_ATTRIBUTES* Attributes() { return &m_Attr; }
+
+private:
+    PSECURITY_DESCRIPTOR m_Descriptor = nullptr;
+    SECURITY_ATTRIBUTES m_Attr = {};
+};
+
+// IddObjectOwnedBySelf: o dono do objeto kernel e o mesmo dono-padrao do token
+// deste processo? (WUDFHost roda como LOCAL SERVICE.) Qualquer falha = false.
+static bool IddObjectOwnedBySelf(HANDLE Object)
+{
+    PSID owner = nullptr;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (GetSecurityInfo(Object, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION, &owner, nullptr, nullptr, nullptr, &sd) != ERROR_SUCCESS)
+    {
+        return false;
+    }
+
+    bool same = false;
+    HANDLE token = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+    {
+        DWORD len = 0;
+        GetTokenInformation(token, TokenOwner, nullptr, 0, &len);
+        std::vector<BYTE> buf(len);
+        if (len != 0 && GetTokenInformation(token, TokenOwner, buf.data(), len, &len))
+        {
+            auto* tokenOwner = reinterpret_cast<TOKEN_OWNER*>(buf.data());
+            same = (owner != nullptr && EqualSid(owner, tokenOwner->Owner) != FALSE);
+        }
+        CloseHandle(token);
+    }
+    LocalFree(sd);
+    return same;
+}
+
 bool SwapChainProcessor::InitFrameIpc(UINT Width, UINT Height)
 {
     UNREFERENCED_PARAMETER(Width);
@@ -351,22 +421,70 @@ bool SwapChainProcessor::InitFrameIpc(UINT Width, UINT Height)
 
     const SIZE_T sectionSize = sizeof(IddFrameHeader) + (SIZE_T)IDD_FRAME_MAX_WIDTH * IDD_FRAME_MAX_HEIGHT * 4;
 
-    m_hFrameMutex = CreateMutexW(nullptr, FALSE, L"Global\\DelirioIddFrameMutex");
-    if (m_hFrameMutex == nullptr)
+    // Permissao explicita (Delirio Manager, 21/12/2026): este driver roda no
+    // WUDFHost.exe como LOCAL SERVICE, e o DACL padrao desse token so deixa
+    // LOCAL SERVICE/SYSTEM abrirem os objetos -- o companion do agent roda como
+    // o USUARIO logado e recebia "Acesso negado" no OpenFileMappingW (visto ao
+    // vivo na AUXILIAR-ASS). Usuario interativo (IU) ganha so o minimo que o
+    // agent pede: secao = SECTION_QUERY|SECTION_MAP_READ (nunca escrita, entao
+    // ninguem alem do driver publica frame), evento = SYNCHRONIZE, mutex =
+    // SYNCHRONIZE|MUTEX_MODIFY_STATE (esperar + ReleaseMutex). Espelhado em
+    // agent/screencapture_idd_windows.go (iddMutexAccess/iddEventAccess).
+    IddIpcSecurity mutexSec(L"D:P(A;;GA;;;SY)(A;;GA;;;LS)(A;;0x00100001;;;IU)");
+    IddIpcSecurity eventSec(L"D:P(A;;GA;;;SY)(A;;GA;;;LS)(A;;0x00100000;;;IU)");
+    IddIpcSecurity sectionSec(L"D:P(A;;GA;;;SY)(A;;GA;;;LS)(A;;0x00000005;;;IU)");
+    if (!mutexSec.Valid() || !eventSec.Valid() || !sectionSec.Valid())
     {
         return false;
     }
 
-    m_hFrameReadyEvent = CreateEventW(nullptr, FALSE, FALSE, L"Global\\DelirioIddFrameEvent");
-    if (m_hFrameReadyEvent == nullptr)
+    // Nome ja existente: so reaproveita se o DONO for este mesmo processo/conta
+    // (LOCAL SERVICE do WUDFHost). Caso normal: o companion do agent segura os
+    // handles, entao os objetos sobrevivem quando o Windows recria o
+    // SwapChainProcessor (mudanca de modo, TDR, novo AssignSwapChain) -- recusar
+    // ai congelaria a imagem em silencio (achado ALTO do code-reviewer 21/12).
+    // Dono diferente = alguem pre-criou o nome: nunca publica a tela ali.
+    // Falha de criacao com acesso negado = idem (nome tomado com DACL alheio).
+    // m_FrameIpcDisabled impede retentar a cada frame nesses dois casos.
+    auto adopt = [this](HANDLE created, DWORD createErr, bool& existed) -> bool
+    {
+        existed = false;
+        if (created == nullptr)
+        {
+            m_FrameIpcDisabled = (createErr == ERROR_ACCESS_DENIED);
+            return false;
+        }
+        if (createErr == ERROR_ALREADY_EXISTS)
+        {
+            if (!IddObjectOwnedBySelf(created))
+            {
+                m_FrameIpcDisabled = true;
+                return false;
+            }
+            existed = true;
+        }
+        return true;
+    };
+
+    bool existed = false;
+    m_hFrameMutex = CreateMutexW(mutexSec.Attributes(), FALSE, L"Global\\DelirioIddFrameMutex");
+    if (!adopt(m_hFrameMutex, GetLastError(), existed))
     {
         ShutdownFrameIpc();
         return false;
     }
 
-    m_hFrameMapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+    m_hFrameReadyEvent = CreateEventW(eventSec.Attributes(), FALSE, FALSE, L"Global\\DelirioIddFrameEvent");
+    if (!adopt(m_hFrameReadyEvent, GetLastError(), existed))
+    {
+        ShutdownFrameIpc();
+        return false;
+    }
+
+    m_hFrameMapping = CreateFileMappingW(INVALID_HANDLE_VALUE, sectionSec.Attributes(), PAGE_READWRITE,
         (DWORD)(sectionSize >> 32), (DWORD)(sectionSize & 0xFFFFFFFF), L"Global\\DelirioIddFrame");
-    if (m_hFrameMapping == nullptr)
+    bool sectionExisted = false;
+    if (!adopt(m_hFrameMapping, GetLastError(), sectionExisted))
     {
         ShutdownFrameIpc();
         return false;
@@ -377,6 +495,13 @@ bool SwapChainProcessor::InitFrameIpc(UINT Width, UINT Height)
     {
         ShutdownFrameIpc();
         return false;
+    }
+
+    if (sectionExisted)
+    {
+        // Secao reaproveitada: o agent pode estar lendo -- nao zera o header
+        // fora do mutex; o proximo frame atualiza Width/Height/FrameSeq.
+        return true;
     }
 
     auto* header = reinterpret_cast<IddFrameHeader*>(m_pFrameView);
@@ -511,7 +636,7 @@ void SwapChainProcessor::RunCore()
                 D3D11_TEXTURE2D_DESC desc = {};
                 SourceTex->GetDesc(&desc);
 
-                if (m_hFrameMapping == nullptr)
+                if (m_hFrameMapping == nullptr && !m_FrameIpcDisabled)
                 {
                     InitFrameIpc(desc.Width, desc.Height);
                 }

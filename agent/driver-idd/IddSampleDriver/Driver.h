@@ -119,6 +119,9 @@ namespace Microsoft
             HANDLE m_hFrameMutex = nullptr;
             HANDLE m_hFrameReadyEvent = nullptr;
             void* m_pFrameView = nullptr;
+            // true = nome ja tinha dono (outro monitor deste driver ou terceiro):
+            // este processor nunca publica, nem retenta a cada frame.
+            bool m_FrameIpcDisabled = false;
             bool InitFrameIpc(UINT Width, UINT Height);
             void ShutdownFrameIpc();
         };

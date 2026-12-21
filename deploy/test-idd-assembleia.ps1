@@ -240,12 +240,23 @@ if ($targetPid -and $targetPid -ne 0) { Stop-Process -Id $targetPid -Force -Erro
         Write-Host "FASE U: atualiza so o agent de teste (rode a Fase A antes pra subir o exe novo)." -ForegroundColor Cyan
         $urlsFile = Join-Path $PSScriptRoot "..\.secrets\idd-urls-$MachineId.json"
         if (-not $AgentUrl -and (Test-Path $urlsFile)) {
-            $AgentUrl = (Get-Content $urlsFile -Raw | ConvertFrom-Json).agent
-            Write-Host "URL do agent lida de $urlsFile (gravado $((Get-Item $urlsFile).LastWriteTime), SAS vale 3h)." -ForegroundColor Cyan
+            $u = Get-Content $urlsFile -Raw | ConvertFrom-Json
+            $AgentUrl = $u.agent
+            # Driver novo vai junto (21/12: fix de permissao do IPC no Driver.cpp).
+            if (-not $InfUrl) { $InfUrl = $u.inf }
+            if (-not $DllUrl) { $DllUrl = $u.dll }
+            if (-not $CatUrl) { $CatUrl = $u.cat }
+            Write-Host "URLs lidas de $urlsFile (gravado $((Get-Item $urlsFile).LastWriteTime), SAS vale 3h)." -ForegroundColor Cyan
         }
         if (-not $AgentUrl) { throw "Rode a Fase A antes ou passe -AgentUrl." }
         $urlPattern = '^https://' + [regex]::Escape("$StorageAccount.blob.core.windows.net/$Container/") + '[\w\-.]+\?[\w%&=:\-.]+$'
-        if ($AgentUrl -notmatch $urlPattern) { throw "URL fora do padrao esperado do blob: $AgentUrl" }
+        foreach ($x in @($AgentUrl, $InfUrl, $DllUrl, $CatUrl)) {
+            if ($x -and $x -notmatch $urlPattern) { throw "URL fora do padrao esperado do blob: $x" }
+        }
+        $nDrv = @(@($InfUrl, $DllUrl, $CatUrl) | Where-Object { $_ }).Count
+        if ($nDrv -ne 0 -and $nDrv -ne 3) { throw "URLs do driver incompletas ($nDrv de 3: inf/dll/cat) -- rode a Fase A de novo." }
+        $atualizaDriver = ($nDrv -eq 3)
+        Write-Host ("Driver: " + $(if ($atualizaDriver) { "sera atualizado junto (pnputil /add-driver /install)" } else { "mantido (sem URLs de .inf/.dll/.cat)" })) -ForegroundColor Cyan
         if (-not $Confirm) { throw "Troca o agent em execucao numa maquina real. Rode com -Confirm." }
         $remote = @'
 $ErrorActionPreference = "Stop"
@@ -259,6 +270,25 @@ if (-not $svc) { throw "Servico DelirioAgent nao encontrado" }
 if ($svc.PathName -notmatch '^"([^"]+)"') { throw "PathName inesperado: $($svc.PathName)" }
 $exePath = $matches[1]
 if (-not (Test-Path "$exePath.idd-test-backup")) { throw "sem $exePath.idd-test-backup -- Fase C nao aplicada aqui, use a Fase C" }
+# Driver ANTES do exe: se o pnputil falhar, nada e trocado (throw para tudo).
+# Sem sessao de Acesso Remoto aberta o SwDevice nao existe, entao o driver
+# novo (DriverVer mais novo) so passa a valer na proxima sessao.
+if ("__INF_URL__" -ne "") {
+    $drvDir = "$tmpDir\drv-u"
+    if (Test-Path $drvDir) { Remove-Item $drvDir -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path $drvDir | Out-Null
+    Invoke-WebRequest -UseBasicParsing -Uri "__INF_URL__" -OutFile "$drvDir\IddSampleDriver.inf" -TimeoutSec 20
+    Invoke-WebRequest -UseBasicParsing -Uri "__DLL_URL__" -OutFile "$drvDir\IddSampleDriver.dll" -TimeoutSec 20
+    Invoke-WebRequest -UseBasicParsing -Uri "__CAT_URL__" -OutFile "$drvDir\iddsampledriver.cat" -TimeoutSec 20
+    # PS 5.1 + EAP Stop: linha no stderr do pnputil vira excecao antes do Log
+    # (mesmo problema documentado na Fase C).
+    $ErrorActionPreference = "Continue"
+    $pnpOut = (pnputil /add-driver "$drvDir\IddSampleDriver.inf" /install 2>&1) -join " | "
+    $pnpExit = $LASTEXITCODE
+    $ErrorActionPreference = "Stop"
+    Log "pnputil /add-driver (exit $pnpExit): $pnpOut"
+    if ($pnpExit -ne 0 -and $pnpExit -ne 3010) { throw "pnputil falhou (exit $pnpExit) -- exe NAO trocado" }
+}
 Invoke-WebRequest -UseBasicParsing -Uri "__AGENT_URL__" -OutFile "$tmpDir\delirio-agent-idd-test.exe" -TimeoutSec 20
 $len = (Get-Item "$tmpDir\delirio-agent-idd-test.exe").Length
 if ($len -lt 1000000) { throw "download do agent suspeito: $len bytes" }
@@ -271,9 +301,14 @@ Log "OK: agent de teste novo ($len bytes) em $exePath (build anterior em $prevPa
 if ($targetPid -and $targetPid -ne 0) { Stop-Process -Id $targetPid -Force -ErrorAction SilentlyContinue }
 '@
         $remote = $remote.Replace('__AGENT_URL__', $AgentUrl)
+        if ($atualizaDriver) {
+            $remote = $remote.Replace('__INF_URL__', $InfUrl).Replace('__DLL_URL__', $DllUrl).Replace('__CAT_URL__', $CatUrl)
+        } else {
+            $remote = $remote.Replace('__INF_URL__', '').Replace('__DLL_URL__', '').Replace('__CAT_URL__', '')
+        }
         $remoteB64 = [System.Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($remote))
         $cmd = '$b="{0}";$s=[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($b));Invoke-Expression $s' -f $remoteB64
-        Invoke-RemoteScript -Script $cmd -WaitTimeoutSec 40
+        Invoke-RemoteScript -Script $cmd -WaitTimeoutSec 60
         Write-Host "`n'sem resposta'/504 aqui e ESPERADO (agent morto pra trocar o exe). Espere voltar online e rode a Fase D." -ForegroundColor Yellow
     }
 
