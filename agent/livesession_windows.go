@@ -403,6 +403,7 @@ func runLiveSessionLoop(sessionID, wsURL, mode string, stopCh <-chan struct{}, s
 	// via withActiveDesktopIfSessionZero) já enxerga isso desde já, nenhum
 	// flag adicional pra ligar/desligar aqui. Só o log de diagnóstico
 	// (qual desktop está ativa no início) é específico deste ponto.
+	logInfo(fmt.Sprintf("companion: sessão %s conectada ao servidor", sessionID))
 	if sessionZero {
 		if name, nameErr := activeDesktopName(); nameErr == nil {
 			logInfo(fmt.Sprintf("companion: sessão %s em modo session-zero, desktop ativa no início: %q", sessionID, name))
@@ -482,6 +483,9 @@ func (r *liveSessionReader) terminal(sessionID string) bool {
 	if isTerminalLiveSessionCloseCode(code) {
 		logInfo(fmt.Sprintf("companion: servidor fechou a sessão %s com código %d", sessionID, code))
 		return true
+	}
+	if code != 0 {
+		logInfo(fmt.Sprintf("companion: servidor fechou a sessão %s com código %d (não terminal, reconecta)", sessionID, code))
 	}
 	return false
 }

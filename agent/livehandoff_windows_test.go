@@ -885,3 +885,27 @@ func TestSystemCompanionHasLiveSessionConsoleMovedAway(t *testing.T) {
 		t.Error("sessão tem que ir pra ended")
 	}
 }
+
+func TestHandleStartLiveSessionLockedBeforeUserCompanion(t *testing.T) {
+	setFeatureLiveAccessEnabled(true)
+	t.Cleanup(func() { setFeatureLiveAccessEnabled(false) })
+	setFeatureSessionZeroCaptureEnabled(true)
+	t.Cleanup(func() { setFeatureSessionZeroCaptureEnabled(false) })
+	m := mockSystemCompanion(t)
+	origLogged := consoleHasLoggedUserFn
+	t.Cleanup(func() { consoleHasLoggedUserFn = origLogged })
+	consoleHasLoggedUserFn = func(uint32) (bool, error) { return true, nil } // logado pelo próprio Windows
+	withConsoleLock(t, true, true)
+
+	a := newTestAgent("https://exemplo.test") // sem companion do usuário
+	out, err := a.handleStartLiveSession(startCmd("s1"))
+	if err != nil {
+		t.Fatalf("err = %v, want tela de bloqueio pelo companion SYSTEM", err)
+	}
+	if !strings.Contains(out, "bloqueada") || ownerOf(&a.liveHandoff, "s1") != ownerSystem {
+		t.Errorf("out=%q owner=%v", out, ownerOf(&a.liveHandoff, "s1"))
+	}
+	if len(m.sent) != 1 || !m.sent[0].msg.RequireWinlogon {
+		t.Errorf("pedido ao SYSTEM sem RequireWinlogon com usuário logado: %+v", m.sent)
+	}
+}

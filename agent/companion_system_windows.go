@@ -198,6 +198,35 @@ type systemCompanionState struct {
 	ended map[string]struct{}
 }
 
+// logGoneLocked registra por que o companion SYSTEM atual vai ser
+// descartado: processo saiu (com o código de saída -- 0x40010004 é o
+// encerramento forçado do Windows no logoff/desligamento) ou o console mudou
+// de sessão. Diagnóstico do reinício (21/12/2026): o 1º companion lançado no
+// logoff morria antes do 1º quadro, sem log nenhum dele mesmo.
+func (s *systemCompanionState) logGoneLocked(console uint32) {
+	if s.handle == 0 {
+		return
+	}
+	if !isCompanionAliveFn(s.handle) {
+		logInfo(fmt.Sprintf("companion SYSTEM (PID %d) saiu: %s", s.pid, systemCompanionExitDescFn(s.handle)))
+		return
+	}
+	if console != s.consoleSession {
+		logInfo(fmt.Sprintf("companion SYSTEM (PID %d) ficou na sessão %d, console agora na sessão %d -- descartado", s.pid, s.consoleSession, console))
+	}
+}
+
+// systemCompanionExitDescFn: mockável (handles falsos em teste).
+var systemCompanionExitDescFn = systemCompanionExitDesc
+
+func systemCompanionExitDesc(h windows.Handle) string {
+	var code uint32
+	if err := windows.GetExitCodeProcess(h, &code); err != nil {
+		return fmt.Sprintf("código de saída ilegível (%v)", err)
+	}
+	return fmt.Sprintf("código de saída 0x%X", code)
+}
+
 // maxEndedSessions: teto do conjunto ended (stop que nunca chega não pode
 // crescer o mapa pra sempre).
 const maxEndedSessions = 64
@@ -210,6 +239,7 @@ func (s *systemCompanionState) ensureLocked(consoleSession uint32) (uint32, erro
 	if s.handle != 0 && isCompanionAliveFn(s.handle) && s.consoleSession == consoleSession {
 		return s.pid, nil
 	}
+	s.logGoneLocked(consoleSession)
 	s.terminateLocked() // morto, ou na sessão errada: fecha/mata
 	pid, handle, job, err := launchSystemCompanionFn(consoleSession)
 	if err != nil {
@@ -292,6 +322,10 @@ func (s *systemCompanionState) hasLiveSession(sessionID string) bool {
 	console, err := consoleSessionIDFn()
 	movedAway := err == nil && console != s.consoleSession
 	if movedAway || s.handle == 0 || !isCompanionAliveFn(s.handle) {
+		if !movedAway {
+			console = s.consoleSession
+		}
+		s.logGoneLocked(console)
 		s.terminateLocked()
 		return false
 	}

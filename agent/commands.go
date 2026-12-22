@@ -455,19 +455,7 @@ func (a *Agent) handleStartLiveSession(cmd Command) (string, error) {
 		SessionID: params.SessionID, Mode: params.Mode, CompanionToken: params.CompanionToken,
 	}
 	if !a.hasLiveCompanion() {
-		if !featureSessionZeroCaptureEnabled() {
-			return "", fmt.Errorf("start-live-session: sem companion ativo e FEATURE_SESSION0_CAPTURE desabilitada neste agente")
-		}
-		// Companion SYSTEM na sessão do console (21/12/2026): o serviço, na
-		// sessão 0, só via um display vazio (tela preta) -- ver
-		// companion_system_windows.go.
-		if err := a.systemCompanion.startLiveSession(msg); err != nil {
-			return "", fmt.Errorf("start-live-session (companion SYSTEM): %w", err)
-		}
-		// Registrada: quando alguém logar, volta pro companion do usuário
-		// (livehandoff_windows.go).
-		a.liveHandoff.track(msg, ownerSystem, 0, time.Now())
-		return "Sessão ao vivo iniciada no companion SYSTEM (sem sessão interativa).", nil
+		return a.startLiveSessionWithoutUserCompanion(msg)
 	}
 	if out, ok := a.startLiveSessionWhileLocked(msg); ok {
 		return out, nil
@@ -486,6 +474,32 @@ func (a *Agent) handleStartLiveSession(cmd Command) (string, error) {
 	return "Sessão ao vivo iniciada no companion.", nil
 }
 
+// startLiveSessionWithoutUserCompanion: sem companion do usuário vivo AGORA
+// (tela de login/bloqueio, boot, ou companion ainda nascendo), a sessão vai
+// pro companion SYSTEM.
+func (a *Agent) startLiveSessionWithoutUserCompanion(msg pipeMessage) (string, error) {
+	if !featureSessionZeroCaptureEnabled() {
+		return "", fmt.Errorf("start-live-session: sem companion ativo e FEATURE_SESSION0_CAPTURE desabilitada neste agente")
+	}
+	// Usuário logado com a tela bloqueada e o companion dele ainda não
+	// nasceu (ex.: o Windows loga e bloqueia sozinho depois de
+	// atualização/reinício -- visto ao vivo 21/12/2026): tela de
+	// bloqueio pelo companion SYSTEM, com a mesma trava de sempre.
+	if out, ok := a.startLiveSessionWhileLocked(msg); ok {
+		return out, nil
+	}
+	// Companion SYSTEM na sessão do console (21/12/2026): o serviço, na
+	// sessão 0, só via um display vazio (tela preta) -- ver
+	// companion_system_windows.go.
+	if err := a.systemCompanion.startLiveSession(msg); err != nil {
+		return "", fmt.Errorf("start-live-session (companion SYSTEM): %w", err)
+	}
+	// Registrada: quando alguém logar, volta pro companion do usuário
+	// (livehandoff_windows.go).
+	a.liveHandoff.track(msg, ownerSystem, 0, time.Now())
+	return "Sessão ao vivo iniciada no companion SYSTEM (sem sessão interativa).", nil
+}
+
 // startLiveSessionWhileLocked: máquina bloqueada com usuário logado -- o
 // companion do usuário só veria preto (não alcança a tela de bloqueio), então
 // a sessão abre direto no companion SYSTEM (com a trava RequireWinlogon). Se
@@ -495,7 +509,7 @@ func (a *Agent) startLiveSessionWhileLocked(msg pipeMessage) (string, bool) {
 		return "", false
 	}
 	if err := a.systemCompanion.handoffLiveSession(msg, func() bool { return true }); err != nil {
-		logWarn(fmt.Sprintf("start-live-session: máquina bloqueada, mas o companion SYSTEM recusou (%v) -- seguindo pelo companion do usuário", err))
+		logWarn(fmt.Sprintf("start-live-session: máquina bloqueada, mas o companion SYSTEM recusou (%v) -- seguindo pelo caminho comum", err))
 		return "", false
 	}
 	a.liveHandoff.track(msg, ownerSystem, 0, time.Now())
