@@ -242,6 +242,8 @@ func handleCompanionPipeMessage(msg pipeMessage, cfg *Config) pipeMessage {
 		logInfo(fmt.Sprintf("companion: stop-live-session recebido (sessão %s)", msg.SessionID))
 		stopLiveSessionFn(msg.SessionID)
 		return pipeMessage{RequestID: msg.RequestID}
+	case "live-session-active":
+		return pipeMessage{RequestID: msg.RequestID, Active: liveSessionStatusFn(msg.SessionID)}
 	default:
 		return pipeMessage{RequestID: msg.RequestID, Error: fmt.Sprintf("tipo de mensagem desconhecido: %s", msg.Type)}
 	}

@@ -60,7 +60,11 @@ func systemModeAllows(msgType string) bool {
 	if !companionSystemMode {
 		return true
 	}
-	return msgType == "start-live-session" || msgType == "stop-live-session"
+	switch msgType {
+	case "start-live-session", "stop-live-session", "live-session-active":
+		return true
+	}
+	return false
 }
 
 // activePipeName: a pipe que ESTE processo companion serve.
@@ -330,6 +334,46 @@ func (s *systemCompanionState) hasLiveSession(sessionID string) bool {
 		return false
 	}
 	return true
+}
+
+// liveSessionActive pergunta ao processo SYSTEM se a sessão ainda roda lá
+// (a goroutine dela acaba sozinha quando o servidor encerra a sessão ou a
+// reconexão desiste, sem o serviço saber). Só consulta. known=false: não
+// deu pra perguntar ou a resposta não conclui nada (ver liveSessionStatus).
+func (s *systemCompanionState) liveSessionActive(sessionID string) (active, known bool) {
+	s.mu.Lock()
+	_, tracked := s.sessions[sessionID]
+	pid, alive := s.pid, s.handle != 0 && isCompanionAliveFn(s.handle)
+	s.mu.Unlock()
+	if !tracked || !alive {
+		return false, false // hasLiveSession já cuida de processo morto
+	}
+	resp, err := sendSystemPipeRequestFn(pipeMessage{
+		Type: "live-session-active", RequestID: generateUUID(), SessionID: sessionID,
+	}, liveSessionQueryTimeout, pid)
+	if err != nil || resp.Active == nil {
+		return false, false
+	}
+	return *resp.Active, true
+}
+
+// forgetEnded: o roteador confirmou que o servidor encerrou a sessão. Sai
+// do registro (stop atrasado vira no-op via ended) e o processo é encerrado
+// se ficou sem nenhuma. sessionId é por sessão do dashboard, nunca reusado.
+func (s *systemCompanionState) forgetEnded(sessionID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.sessions[sessionID]; !ok {
+		return
+	}
+	delete(s.sessions, sessionID)
+	if s.ended == nil {
+		s.ended = map[string]struct{}{}
+	}
+	s.ended[sessionID] = struct{}{}
+	if len(s.sessions) == 0 {
+		s.terminateLocked()
+	}
 }
 
 // startLiveSession abre a sessão ao vivo no companion SYSTEM (lança se preciso).

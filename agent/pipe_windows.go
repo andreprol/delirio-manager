@@ -37,6 +37,10 @@ type pipeMessage struct {
 	// (livehandoff_windows.go) -- o companion SYSTEM só aceita com a desktop
 	// Winlogon ativa (saindo/reiniciando/atualizando), nunca a do usuário.
 	RequireWinlogon bool `json:"requireWinlogon,omitempty"`
+	// Active: resposta de "live-session-active" -- o companion ainda tem a
+	// sessão (goroutine rodando, mesmo reconectando)? nil = companion que
+	// não conhece a pergunta (não dá pra concluir nada).
+	Active *bool `json:"active,omitempty"`
 }
 
 // pipeDialRetryInterval é o intervalo entre tentativas de conexão em

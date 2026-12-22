@@ -117,12 +117,14 @@ func startLiveSession(sessionID, mode, companionToken, serverURL string, session
 	}
 	handle := &liveSessionHandle{stopCh: make(chan struct{}), sessionZero: sessionZero}
 	liveSessions[sessionID] = handle
+	delete(liveSessionsEndedByServer, sessionID)
 	liveSessionsMu.Unlock()
 
 	wsURL := buildLiveWebSocketURL(serverURL, sessionID, companionToken)
 
 	safeGo("liveSession-"+sessionID, func() {
 		runLiveSessionWithReconnect(sessionID, wsURL, mode, handle.stopCh, sessionZero)
+		liveSessionLastCloseCode(sessionID) // descarta código que sobrou (desistência/stop)
 		// IMPORTANTE (correção de concorrência): só remove do mapa se a
 		// entrada ainda for ESTE handle específico, não qualquer coisa que
 		// esteja sob esta sessionID no momento. Sem essa checagem de
@@ -150,14 +152,53 @@ func stopLiveSession(sessionID string) {
 	}
 }
 
+// liveSessionsEndedByServer: sessões que acabaram neste companion porque o
+// servidor as encerrou (close 4001/4002/4004) ou porque a reconexão desistiu
+// (o relay já descartou). Fica de fora quem saiu por troca de companion
+// (4003) ou stop local: a sessão segue viva em outro lugar. Lido pela
+// pergunta "live-session-active" do roteador (livehandoff_windows.go). Com
+// liveSessionsMu; entrada mais velha que liveSessionEndedKeep é podada.
+var liveSessionsEndedByServer = map[string]time.Time{}
+
+const liveSessionEndedKeep = time.Hour
+
+// markLiveSessionEndedByServer registra o fim da sessão pelo servidor.
+func markLiveSessionEndedByServer(sessionID string) {
+	liveSessionsMu.Lock()
+	defer liveSessionsMu.Unlock()
+	now := time.Now()
+	for sid, at := range liveSessionsEndedByServer {
+		if now.Sub(at) > liveSessionEndedKeep {
+			delete(liveSessionsEndedByServer, sid)
+		}
+	}
+	liveSessionsEndedByServer[sessionID] = now
+}
+
+// liveSessionStatus: resposta da pergunta "live-session-active". true = a
+// sessão roda aqui (mesmo reconectando); false = o servidor a encerrou;
+// nil = não roda aqui por outro motivo (troca de companion, stop local,
+// nunca esteve) -- nada a concluir.
+func liveSessionStatus(sessionID string) *bool {
+	liveSessionsMu.Lock()
+	defer liveSessionsMu.Unlock()
+	if _, ok := liveSessions[sessionID]; ok {
+		active := true
+		return &active
+	}
+	if _, ok := liveSessionsEndedByServer[sessionID]; ok {
+		active := false
+		return &active
+	}
+	return nil
+}
+
+// liveSessionStatusFn: mockável em teste.
+var liveSessionStatusFn = liveSessionStatus
+
 // isLiveSessionActive reporta se sessionID já tem um streaming em
-// andamento. Consulta pura, sem efeito colateral — hoje sem consumidor de
-// produção (o case "start-live-session" de handleCompanionPipeMessage usou
-// isto como pre-check numa versão anterior, mas isso tinha uma janela real
-// de check-then-act; foi substituído pelo retorno de startLiveSession, que
-// decide sob o mesmo lock sem essa janela). Mantida como utilitário de
-// consulta — útil pra um futuro comando de status, por exemplo — só o
-// teste TestIsLiveSessionActive a exercita por ora.
+// andamento. Consulta pura, sem efeito colateral -- usada pelo guard da
+// sessão SYSTEM (companion.go).
 func isLiveSessionActive(sessionID string) bool {
 	liveSessionsMu.Lock()
 	defer liveSessionsMu.Unlock()
@@ -316,6 +357,11 @@ func runLiveSessionWithReconnect(sessionID, wsURL, mode string, stopCh <-chan st
 	retries := 0
 	for {
 		if terminal := runLiveSessionLoopFn(sessionID, wsURL, mode, stopCh, sessionZero); terminal {
+			// terminal só pelo leitor (close do servidor): 4003 é troca de
+			// companion -- a sessão continua viva no outro.
+			if code := liveSessionLastCloseCode(sessionID); code != liveCloseStale {
+				markLiveSessionEndedByServer(sessionID)
+			}
 			// Servidor disse que a sessão acabou/não existe (4000-4004):
 			// reconectar só criaria sessão zumbi disputando a tela com a
 			// sessão de verdade (visto ao vivo 21/12/2026: 3 capturas
@@ -331,6 +377,7 @@ func runLiveSessionWithReconnect(sessionID, wsURL, mode string, stopCh <-chan st
 		}
 
 		if retries >= liveSessionReconnectMaxAttempts {
+			markLiveSessionEndedByServer(sessionID) // este companion desistiu da sessão
 			logWarn(fmt.Sprintf("companion: sessão %s não reconectou após %d tentativa(s), desistindo", sessionID, retries))
 			return
 		}
@@ -381,6 +428,33 @@ func selectLiveSessionCapturer(sessionZero bool) (capturer screenCapturer, backe
 // outra queda (rede, 1006) continua reconectando.
 func isTerminalLiveSessionCloseCode(code int) bool {
 	return code >= 4001 && code <= 4004
+}
+
+// liveCloseStale: 4003 (STALE_CONNECTION) -- outra conexão (o outro
+// companion, numa troca) assumiu a sessão.
+const liveCloseStale = 4003
+
+// liveSessionCloseCodes: último código de close do servidor por sessão
+// (liveSessionsMu), lido quando o loop termina como terminal.
+var liveSessionCloseCodes = map[string]int{}
+
+func recordLiveSessionCloseCode(sessionID string, code int) {
+	liveSessionsMu.Lock()
+	defer liveSessionsMu.Unlock()
+	if code == 0 {
+		delete(liveSessionCloseCodes, sessionID)
+		return
+	}
+	liveSessionCloseCodes[sessionID] = code
+}
+
+// liveSessionLastCloseCode devolve e esquece o último código da sessão.
+func liveSessionLastCloseCode(sessionID string) int {
+	liveSessionsMu.Lock()
+	defer liveSessionsMu.Unlock()
+	code := liveSessionCloseCodes[sessionID]
+	delete(liveSessionCloseCodes, sessionID)
+	return code
 }
 
 // liveSessionReaderGrace: depois de uma falha de escrita, quanto esperar a
@@ -480,6 +554,7 @@ type liveSessionReader struct {
 // terminal: a leitora saiu por um close terminal do servidor?
 func (r *liveSessionReader) terminal(sessionID string) bool {
 	code := int(r.code.Load())
+	recordLiveSessionCloseCode(sessionID, code)
 	if isTerminalLiveSessionCloseCode(code) {
 		logInfo(fmt.Sprintf("companion: servidor fechou a sessão %s com código %d", sessionID, code))
 		return true

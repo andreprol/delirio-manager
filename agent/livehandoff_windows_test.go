@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -28,6 +29,11 @@ type fakeLiveEnv struct {
 	released  []string // tirada do SYSTEM depois de troca
 	relUser   []string // tirada do companion do usuário depois de troca
 	sysLost   map[string]bool
+	// ended: sessão que o companion dono responde não ter mais.
+	ended     map[string]bool
+	queries   int
+	asked     []liveOwner
+	forgotten []string
 	// onMove roda dentro de toSystem/toUser (antes do resultado) -- simula um
 	// stop chegando no meio da troca.
 	onMove func()
@@ -58,7 +64,13 @@ func (f *fakeLiveEnv) env() liveEnv {
 			f.toUsr = append(f.toUsr, m)
 			return f.userErr
 		},
-		systemHas:     func(sid string) bool { return !f.sysLost[sid] },
+		systemHas: func(sid string) bool { return !f.sysLost[sid] },
+		ownerHas: func(owner liveOwner, sid string) (bool, bool) {
+			f.queries++
+			f.asked = append(f.asked, owner)
+			return !f.ended[sid], true
+		},
+		forgetEnded:   func(_ liveOwner, sid string) { f.forgotten = append(f.forgotten, sid) },
 		stopUser:      func(sid string) { f.stopped = append(f.stopped, sid) },
 		releaseSystem: func(sid string) { f.released = append(f.released, sid) },
 		releaseUser:   func(sid string) { f.relUser = append(f.relUser, sid) },
@@ -907,5 +919,309 @@ func TestHandleStartLiveSessionLockedBeforeUserCompanion(t *testing.T) {
 	}
 	if len(m.sent) != 1 || !m.sent[0].msg.RequireWinlogon {
 		t.Errorf("pedido ao SYSTEM sem RequireWinlogon com usuário logado: %+v", m.sent)
+	}
+}
+
+// Sessão que acabou sozinha no companion (servidor encerrou: janela fechada
+// sem o stop chegar) sai do roteador -- antes ficava e era reaberta a cada
+// bloqueio/reinício, levando 4000 (AUXILIAR-ASS, 21/12/2026).
+func TestLiveRouterDropsRouteEndedInOwner(t *testing.T) {
+	t0 := time.Date(2026, 12, 21, 22, 0, 0, 0, time.UTC)
+	f := newFakeLiveEnv()
+	var h liveHandoffState
+	h.track(handoffMsg("viva"), ownerUser, 1, t0)
+	h.track(handoffMsg("morta"), ownerUser, 1, t0)
+	f.ended = map[string]bool{"morta": true}
+
+	h.tick(f.env(), t0)
+	if ownerOf(&h, "morta") != -1 {
+		t.Fatal("sessão que o companion não tem mais tem que sair do roteador")
+	}
+	if ownerOf(&h, "viva") != ownerUser {
+		t.Fatal("sessão viva não pode sair")
+	}
+
+	f.locked = true
+	h.tick(f.env(), t0.Add(time.Second))
+	if len(f.toSys) != 1 || f.toSys[0].SessionID != "viva" {
+		t.Errorf("bloqueio só pode mover a sessão viva, toSystem = %+v", f.toSys)
+	}
+}
+
+func TestLiveRouterReconcileThrottled(t *testing.T) {
+	t0 := time.Date(2026, 12, 21, 22, 0, 0, 0, time.UTC)
+	f := newFakeLiveEnv()
+	var h liveHandoffState
+	h.track(handoffMsg("s1"), ownerUser, 1, t0)
+	for i := 0; i < 20; i++ { // 10s de ticks de 500ms
+		h.tick(f.env(), t0.Add(time.Duration(i)*liveHandoffTick))
+	}
+	if f.queries != 1 {
+		t.Errorf("perguntas = %d em 10s, want 1 (a cada %s)", f.queries, liveReconcileEvery)
+	}
+	h.tick(f.env(), t0.Add(liveReconcileEvery))
+	if f.queries != 2 {
+		t.Errorf("perguntas = %d, want 2 depois de %s", f.queries, liveReconcileEvery)
+	}
+}
+
+func TestLiveRouterReconcileKeepsRoute(t *testing.T) {
+	t0 := time.Date(2026, 12, 21, 22, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name  string
+		setup func(f *fakeLiveEnv, env *liveEnv)
+	}{
+		{"resposta desconhecida (pipe falhou)", func(_ *fakeLiveEnv, env *liveEnv) {
+			env.ownerHas = func(liveOwner, string) (bool, bool) { return false, false }
+		}},
+		{"companion do usuário relançado durante a pergunta", func(f *fakeLiveEnv, env *liveEnv) {
+			env.ownerHas = func(liveOwner, string) (bool, bool) {
+				f.gen++ // o processo novo é que respondeu "não"
+				return false, true
+			}
+		}},
+		{"companion do usuário morreu durante a pergunta", func(f *fakeLiveEnv, env *liveEnv) {
+			env.ownerHas = func(liveOwner, string) (bool, bool) {
+				f.alive = false
+				return false, true
+			}
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFakeLiveEnv()
+			env := f.env()
+			c.setup(f, &env)
+			var h liveHandoffState
+			h.track(handoffMsg("s1"), ownerUser, 1, t0)
+			h.reconcile(env)
+			if ownerOf(&h, "s1") != ownerUser {
+				t.Errorf("rota não pode sair, owner = %v", ownerOf(&h, "s1"))
+			}
+		})
+	}
+}
+
+// Troca terminada no meio da pergunta (rota mudou de dono): a resposta é
+// sobre o dono antigo, não descarta.
+func TestLiveRouterReconcileRouteMovedDuringQuery(t *testing.T) {
+	t0 := time.Date(2026, 12, 21, 22, 0, 0, 0, time.UTC)
+	f := newFakeLiveEnv()
+	var h liveHandoffState
+	h.track(handoffMsg("s1"), ownerUser, 1, t0)
+	env := f.env()
+	env.ownerHas = func(liveOwner, string) (bool, bool) {
+		h.mu.Lock()
+		h.routes["s1"].owner = ownerSystem
+		h.routes["s1"].settledUntil = t0.Add(liveMoveCooldown)
+		h.mu.Unlock()
+		return false, true
+	}
+	h.reconcile(env)
+	if ownerOf(&h, "s1") != ownerSystem {
+		t.Errorf("rota trocada no meio não pode sair, owner = %v", ownerOf(&h, "s1"))
+	}
+}
+
+func TestLiveRouterReconcileSkipsUnsettled(t *testing.T) {
+	t0 := time.Date(2026, 12, 21, 22, 0, 0, 0, time.UTC)
+	f := newFakeLiveEnv()
+	f.ended = map[string]bool{"sem-dono": true, "trocando": true}
+	var h liveHandoffState
+	h.track(handoffMsg("sem-dono"), ownerNone, 0, t0)
+	h.track(handoffMsg("trocando"), ownerUser, 1, t0)
+	h.routes["trocando"].moving = true
+	h.reconcile(f.env())
+	if f.queries != 0 {
+		t.Errorf("perguntas = %d, want 0 (sem dono ou troca em andamento)", f.queries)
+	}
+}
+
+func TestCompanionPipeLiveSessionActive(t *testing.T) {
+	origStatus := liveSessionStatusFn
+	t.Cleanup(func() { liveSessionStatusFn = origStatus })
+	yes, no := true, false
+	liveSessionStatusFn = func(sid string) *bool {
+		switch sid {
+		case "viva":
+			return &yes
+		case "encerrada":
+			return &no
+		}
+		return nil
+	}
+	for _, system := range []bool{false, true} {
+		setSystemModeForTest(t, system)
+		for sid, want := range map[string]*bool{"viva": &yes, "encerrada": &no, "trocada": nil} {
+			resp := handleCompanionPipeMessage(pipeMessage{Type: "live-session-active", RequestID: "r1", SessionID: sid}, &Config{})
+			if resp.Error != "" || resp.RequestID != "r1" || (resp.Active == nil) != (want == nil) || (want != nil && *resp.Active != *want) {
+				t.Errorf("system=%v sid=%s: resp %+v, want %v", system, sid, resp, want)
+			}
+		}
+	}
+}
+
+func TestUserCompanionHasLiveSession(t *testing.T) {
+	orig := sendPipeRequestFn
+	t.Cleanup(func() { sendPipeRequestFn = orig })
+	yes, no := true, false
+	cases := []struct {
+		name             string
+		resp             pipeMessage
+		err              error
+		wantHas, wantKno bool
+	}{
+		{"tem", pipeMessage{Active: &yes}, nil, true, true},
+		{"não tem", pipeMessage{Active: &no}, nil, false, true},
+		{"companion sem a pergunta", pipeMessage{}, nil, false, false},
+		{"pipe falhou", pipeMessage{}, errors.New("pipe fora"), false, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			sendPipeRequestFn = func(msg pipeMessage, _ time.Duration) (pipeMessage, error) {
+				if msg.Type != "live-session-active" || msg.SessionID != "s1" {
+					t.Errorf("pedido %+v", msg)
+				}
+				return c.resp, c.err
+			}
+			has, known := userCompanionHasLiveSession("s1")
+			if has != c.wantHas || known != c.wantKno {
+				t.Errorf("got (%v,%v), want (%v,%v)", has, known, c.wantHas, c.wantKno)
+			}
+		})
+	}
+}
+
+func TestSystemCompanionLiveSessionActive(t *testing.T) {
+	m := mockSystemCompanion(t)
+	var s systemCompanionState
+	if err := s.handoffLiveSession(handoffMsg("s1"), func() bool { return true }); err != nil {
+		t.Fatal(err)
+	}
+	active := true
+	sendSystemPipeRequestFn = func(msg pipeMessage, _ time.Duration, pid uint32) (pipeMessage, error) {
+		if msg.Type != "live-session-active" || pid != fakeSystemCompanionPID {
+			t.Errorf("pedido %+v pid %d", msg, pid)
+		}
+		a := active
+		return pipeMessage{RequestID: msg.RequestID, Active: &a}, nil
+	}
+	if has, known := s.liveSessionActive("s1"); !has || !known {
+		t.Fatalf("got (%v,%v), want (true,true)", has, known)
+	}
+	if m.kills != 0 {
+		t.Fatal("sessão viva: nada a encerrar")
+	}
+
+	active = false
+	if has, known := s.liveSessionActive("s1"); has || !known {
+		t.Fatalf("got (%v,%v), want (false,true)", has, known)
+	}
+	if m.kills != 0 || !s.hasLiveSessionTracked("s1") {
+		t.Fatal("consulta não pode mexer no registro nem no processo (quem decide é o roteador)")
+	}
+
+	s.forgetEnded("s1")
+	if m.kills != 1 || s.hasLiveSessionTracked("s1") {
+		t.Errorf("kills=%d: encerrada pelo servidor e sem outra sessão, o processo SYSTEM tem que ser encerrado", m.kills)
+	}
+	if !s.owns("s1") {
+		t.Error("sessão esquecida vai pra ended (stop atrasado do servidor vira no-op)")
+	}
+	if _, known := s.liveSessionActive("s1"); known {
+		t.Error("sessão que não está mais no registro: nada a concluir")
+	}
+}
+
+func (s *systemCompanionState) hasLiveSessionTracked(sid string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.sessions[sid]
+	return ok
+}
+
+// Sessão que saiu do companion por troca (4003) ou stop local não é marcada
+// como encerrada pelo servidor -- segue viva em outro lugar.
+func TestLiveSessionStatusEndedByServerOnly(t *testing.T) {
+	origLoop := runLiveSessionLoopFn
+	t.Cleanup(func() {
+		runLiveSessionLoopFn = origLoop
+		liveSessionsMu.Lock()
+		liveSessionsEndedByServer = map[string]time.Time{}
+		liveSessionsMu.Unlock()
+	})
+	cases := []struct {
+		name string
+		code int
+		want *bool
+	}{
+		{"4004 sessão encerrada", 4004, func() *bool { b := false; return &b }()},
+		{"4003 trocada pelo outro companion", liveCloseStale, nil},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			sid := fmt.Sprintf("st-%d", c.code)
+			runLiveSessionLoopFn = func(sessionID, _, _ string, _ <-chan struct{}, _ bool) bool {
+				recordLiveSessionCloseCode(sessionID, c.code)
+				return true
+			}
+			runLiveSessionWithReconnect(sid, "ws://x", "normal", make(chan struct{}), false)
+			got := liveSessionStatus(sid)
+			if (got == nil) != (c.want == nil) || (got != nil && *got != *c.want) {
+				t.Errorf("status = %v, want %v", got, c.want)
+			}
+		})
+	}
+	if got := liveSessionStatus("nunca-existiu"); got != nil {
+		t.Errorf("sessão desconhecida: status %v, want nil", *got)
+	}
+}
+
+func TestLiveRouterReconcileForgetsAndRoutesByOwner(t *testing.T) {
+	t0 := time.Date(2026, 12, 21, 22, 0, 0, 0, time.UTC)
+	f := newFakeLiveEnv()
+	f.ended = map[string]bool{"sys": true}
+	var h liveHandoffState
+	h.track(handoffMsg("sys"), ownerSystem, 0, t0)
+	h.track(handoffMsg("usr"), ownerUser, 1, t0)
+	h.reconcile(f.env())
+	if ownerOf(&h, "sys") != -1 || len(f.forgotten) != 1 || f.forgotten[0] != "sys" {
+		t.Errorf("rota SYSTEM encerrada: owner=%v forgotten=%v", ownerOf(&h, "sys"), f.forgotten)
+	}
+	seen := map[liveOwner]bool{}
+	for _, o := range f.asked {
+		seen[o] = true
+	}
+	if !seen[ownerSystem] || !seen[ownerUser] {
+		t.Errorf("tem que perguntar a cada dono, perguntados %v", f.asked)
+	}
+}
+
+func TestLiveRouterReconcileSkipsDeadUserCompanion(t *testing.T) {
+	t0 := time.Date(2026, 12, 21, 22, 0, 0, 0, time.UTC)
+	f := newFakeLiveEnv()
+	var h liveHandoffState
+	h.track(handoffMsg("s1"), ownerUser, 1, t0)
+	f.alive = false
+	h.reconcile(f.env())
+	f.alive, f.gen = true, 2 // relançado: geração nova
+	h.reconcile(f.env())
+	if f.queries != 0 {
+		t.Errorf("perguntas = %d: companion do usuário morto/relançado não é consultado (pipe esperaria o timeout)", f.queries)
+	}
+}
+
+func TestSystemCompanionLiveSessionActivePipeError(t *testing.T) {
+	m := mockSystemCompanion(t)
+	var s systemCompanionState
+	if err := s.handoffLiveSession(handoffMsg("s1"), func() bool { return true }); err != nil {
+		t.Fatal(err)
+	}
+	m.pipeErr = errors.New("pipe fora")
+	if _, known := s.liveSessionActive("s1"); known {
+		t.Error("pipe falhou: resposta tem que ser desconhecida")
+	}
+	if m.kills != 0 || !s.owns("s1") {
+		t.Error("pipe falhou: não pode tirar a sessão nem encerrar o processo")
 	}
 }

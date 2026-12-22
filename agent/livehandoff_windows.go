@@ -65,6 +65,17 @@ const liveReleaseDelay = 3 * time.Second
 // liveReleaseDelay: a origem já foi liberada quando a volta acontece.
 const liveMoveCooldown = 4 * time.Second
 
+// liveReconcileEvery: de quanto em quanto tempo o roteador pergunta ao
+// companion dono de cada sessão se ela ainda existe lá. A sessão acaba
+// sozinha dentro do companion (servidor encerrou: janela fechada sem o stop
+// chegar, ou reconexão desistiu) sem o serviço saber; sem isso a rota
+// ficava, e a cada bloqueio/reinício o roteador reabria sessão morta -- o
+// companion discava e levava 4000 até desistir (AUXILIAR-ASS, 21/12/2026).
+const liveReconcileEvery = 10 * time.Second
+
+// liveSessionQueryTimeout: teto da pergunta "live-session-active" na pipe.
+const liveSessionQueryTimeout = 3 * time.Second
+
 // errLiveHandoffCancelled: o dashboard encerrou a sessão enquanto a troca
 // esperava a vez -- não abrir no destino.
 var errLiveHandoffCancelled = errors.New("troca cancelada: sessão encerrada pelo dashboard")
@@ -111,6 +122,8 @@ type liveRoute struct {
 type liveHandoffState struct {
 	mu     sync.Mutex
 	routes map[string]*liveRoute
+	// lastReconcile: última conferência com os companions (só o tick mexe).
+	lastReconcile time.Time
 }
 
 // liveEnv: o que o roteador lê e faz a cada tick (injetável nos testes).
@@ -129,6 +142,12 @@ type liveEnv struct {
 	// stopUser encerra a sessão no companion do usuário na hora (stop do
 	// dashboard que chegou no meio de uma troca).
 	stopUser func(sessionID string)
+	// ownerHas pergunta ao companion owner se a sessão ainda roda lá.
+	// known=false: não deu pra perguntar (nada se conclui).
+	ownerHas func(owner liveOwner, sessionID string) (has, known bool)
+	// forgetEnded limpa o companion dono depois do descarte (SYSTEM: tira
+	// do registro e encerra o processo vazio).
+	forgetEnded func(owner liveOwner, sessionID string)
 	// releaseSystem / releaseUser tiram a sessão do companion de origem
 	// depois de uma troca (com atraso, ver liveReleaseDelay).
 	releaseSystem func(sessionID string)
@@ -387,11 +406,81 @@ func liveMoveBackoff(failures int) time.Duration {
 	return d
 }
 
-// tick faz uma rodada: decide as trocas e executa uma a uma.
+// tick faz uma rodada: confere sessões que acabaram sozinhas (a cada
+// liveReconcileEvery), decide as trocas e executa uma a uma.
 func (h *liveHandoffState) tick(env liveEnv, now time.Time) {
+	if now.Sub(h.lastReconcile) >= liveReconcileEvery {
+		h.lastReconcile = now
+		h.reconcile(env)
+	}
 	for _, m := range h.plan(env, now) {
 		h.run(m, env, now)
 	}
+}
+
+// liveCheck: retrato de uma rota assentada, pra conferir sem h.mu.
+type liveCheck struct {
+	route   *liveRoute
+	owner   liveOwner
+	userGen uint64
+	settled time.Time
+}
+
+// reconcile tira do roteador as sessões que o companion dono diz terem sido
+// encerradas pelo servidor. Pergunta sem h.mu (pipe); só descarta se a rota
+// não mudou nesse meio tempo (mesmo dono, sem troca, mesma geração do
+// companion do usuário). Companion do usuário morto ou relançado não é
+// consultado: a pipe esperaria o timeout segurando a troca (plan já trata).
+func (h *liveHandoffState) reconcile(env liveEnv) {
+	for _, c := range h.settledRoutes() {
+		if c.owner == ownerUser {
+			if gen, alive := env.userCompanion(); !alive || gen != c.userGen {
+				continue
+			}
+		}
+		sid := c.route.msg.SessionID
+		has, known := env.ownerHas(c.owner, sid)
+		if !known || has {
+			continue
+		}
+		gen, alive := env.userCompanion()
+		if h.dropEnded(c, gen, alive) {
+			env.forgetEnded(c.owner, sid)
+		}
+	}
+}
+
+// settledRoutes: rotas com dono e sem troca em andamento.
+func (h *liveHandoffState) settledRoutes() []liveCheck {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out []liveCheck
+	for _, r := range h.routes {
+		if r.moving || r.owner == ownerNone {
+			continue
+		}
+		out = append(out, liveCheck{route: r, owner: r.owner, userGen: r.userGen, settled: r.settledUntil})
+	}
+	return out
+}
+
+// dropEnded descarta a rota se ela continua como estava quando o companion
+// respondeu. Companion do usuário relançado no meio (geração nova): a
+// resposta "não" veio do processo novo -- não descarta, o plan reabre.
+func (h *liveHandoffState) dropEnded(c liveCheck, gen uint64, alive bool) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	r := c.route
+	sid := r.msg.SessionID
+	if h.routes[sid] != r || r.moving || r.owner != c.owner || !r.settledUntil.Equal(c.settled) {
+		return false
+	}
+	if c.owner == ownerUser && (!alive || gen != c.userGen || r.userGen != c.userGen) {
+		return false
+	}
+	delete(h.routes, sid)
+	logInfo(fmt.Sprintf("liveHandoff: sessão %s encerrada pelo servidor (companion %s), descartada", sid, c.owner))
+	return true
 }
 
 // liveHandoffLoop roda enquanto o serviço vive. Desligado junto com
@@ -428,7 +517,18 @@ func (a *Agent) liveEnv() liveEnv {
 		toSystem:      a.systemCompanion.handoffLiveSession,
 		toUser:        startOnUserCompanion,
 		systemHas:     a.systemCompanion.hasLiveSession,
-		stopUser:      stopOnUserCompanion,
+		ownerHas: func(owner liveOwner, sid string) (bool, bool) {
+			if owner == ownerSystem {
+				return a.systemCompanion.liveSessionActive(sid)
+			}
+			return userCompanionHasLiveSession(sid)
+		},
+		forgetEnded: func(owner liveOwner, sid string) {
+			if owner == ownerSystem {
+				a.systemCompanion.forgetEnded(sid)
+			}
+		},
+		stopUser: stopOnUserCompanion,
 		releaseSystem: func(sid string) {
 			a.releaseLiveOriginLater(sid, ownerUser, func() { a.systemCompanion.stopLiveSession(sid) })
 		},
@@ -471,6 +571,18 @@ func startOnUserCompanion(msg pipeMessage) error {
 	msg.RequireWinlogon = false
 	_, err := sendPipeRequestFn(msg, pipeHandlerDeadline)
 	return err
+}
+
+// userCompanionHasLiveSession pergunta ao companion do usuário se a sessão
+// ainda roda lá. known=false: pipe falhou ou companion sem a pergunta.
+func userCompanionHasLiveSession(sessionID string) (has, known bool) {
+	resp, err := sendPipeRequestFn(pipeMessage{
+		Type: "live-session-active", RequestID: generateUUID(), SessionID: sessionID,
+	}, liveSessionQueryTimeout)
+	if err != nil || resp.Active == nil {
+		return false, false
+	}
+	return *resp.Active, true
 }
 
 // stopOnUserCompanion encerra a sessão no companion do usuário, se houver
