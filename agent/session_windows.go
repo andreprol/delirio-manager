@@ -274,14 +274,35 @@ func launchCompanion(sessionID uint32) (companionPID uint32, companionHandle win
 	}
 	defer primaryToken.Close() //nolint:errcheck
 
-	return spawnCompanionProcess(primaryToken, "", `winsta0\default`)
+	return spawnCompanionProcess(primaryToken, "", `winsta0\default`, false)
+}
+
+// companionCreateFlags: flags do CreateProcessAsUser do companion.
+//
+// CREATE_SUSPENDED: nasce suspenso pra poder entrar no Job Object ANTES de
+// rodar uma única instrução — sem isso haveria uma janela (por menor que
+// seja) em que o companion já está executando mas ainda não está sob o
+// guarda-chuva de kill-on-close do job.
+//
+// detached (companion SYSTEM): DETACHED_PROCESS, sem console nenhum. Com
+// console (mesmo invisível, CREATE_NO_WINDOW) o Windows manda
+// CTRL_LOGOFF_EVENT/CTRL_SHUTDOWN_EVENT a cada logoff e no desligamento, e o
+// handler padrão encerra o processo -- visto ao vivo 21/12/2026: o companion
+// SYSTEM lançado durante o logoff do reinício morreu antes do 1º quadro do
+// "Reiniciando". Serviços não sofrem isso (o SCM troca o handler deles).
+func companionCreateFlags(detached bool) uint32 {
+	flags := uint32(windows.CREATE_UNICODE_ENVIRONMENT | windows.CREATE_SUSPENDED)
+	if detached {
+		return flags | windows.DETACHED_PROCESS
+	}
+	return flags | windows.CREATE_NO_WINDOW
 }
 
 // spawnCompanionProcess: parte comum a launchCompanion (token do usuário) e
 // launchSystemCompanion (token SYSTEM na sessão do console) -- ambiente do
 // token, cmdline "<exe> --companion<extraArgs>", desktop inicial, Job Object
 // kill-on-close e CREATE_SUSPENDED (ver comentários abaixo).
-func spawnCompanionProcess(primaryToken windows.Token, extraArgs string, desktop string) (companionPID uint32, companionHandle windows.Handle, companionJob windows.Handle, err error) {
+func spawnCompanionProcess(primaryToken windows.Token, extraArgs string, desktop string, detached bool) (companionPID uint32, companionHandle windows.Handle, companionJob windows.Handle, err error) {
 	// Bloco de ambiente do TOKEN recebido (usuário da sessão em launchCompanion;
 	// SYSTEM em launchSystemCompanion) -- não do serviço que lança o
 	// processo — sem isso o companion herdaria %APPDATA%/%USERPROFILE% do
@@ -324,14 +345,9 @@ func spawnCompanionProcess(primaryToken windows.Token, extraArgs string, desktop
 	si.Cb = uint32(unsafe.Sizeof(si))
 	var pi windows.ProcessInformation
 
-	// CREATE_SUSPENDED: nasce suspenso pra poder entrar no Job Object ANTES
-	// de rodar uma única instrução — sem isso haveria uma janela (por menor
-	// que seja) em que o companion já está executando mas ainda não está
-	// sob o guarda-chuva de kill-on-close do job.
-	const createFlags = windows.CREATE_UNICODE_ENVIRONMENT | windows.CREATE_NO_WINDOW | windows.CREATE_SUSPENDED
 	if err := windows.CreateProcessAsUser(
 		primaryToken, nil, cmdLineUTF16, nil, nil, false,
-		createFlags, envBlock, nil, &si, &pi,
+		companionCreateFlags(detached), envBlock, nil, &si, &pi,
 	); err != nil {
 		_ = windows.CloseHandle(job)
 		return 0, 0, 0, fmt.Errorf("CreateProcessAsUser falhou: %w", err)

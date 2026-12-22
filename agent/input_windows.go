@@ -188,9 +188,30 @@ func dispatchFileOperationsInput(msg inputMessage, sessionID string, w frameWrit
 // que o operador está vendo.
 func applyMouseMove(sessionID string, msg inputMessage) {
 	err := withActiveDesktopIfSessionZero(sessionID, func() error { return injectMouseMoveFn(msg.X, msg.Y) })
-	if err != nil {
+	if err != nil && mouseMoveWarnLimiter.allow(time.Now()) {
 		logWarn(fmt.Sprintf("companion: falha ao injetar mousemove: %v", err))
 	}
+}
+
+// mouseMoveWarnLimiter: mousemove chega dezenas de vezes por segundo; um
+// erro persistente (ex.: input barrado no companion SYSTEM) afogava o log e
+// escondia as linhas que importam (visto 21/12/2026). 1 aviso a cada 5s.
+var mouseMoveWarnLimiter = warnLimiter{every: 5 * time.Second}
+
+type warnLimiter struct {
+	mu    sync.Mutex
+	every time.Duration
+	last  time.Time
+}
+
+func (l *warnLimiter) allow(now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.last.IsZero() && now.Sub(l.last) < l.every {
+		return false
+	}
+	l.last = now
+	return true
 }
 
 // applyMouseButton chama injectMouseButtonFn e loga o resultado — mesmo

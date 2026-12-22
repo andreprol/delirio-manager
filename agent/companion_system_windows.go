@@ -99,7 +99,7 @@ func launchSystemCompanion(sessionID uint32) (companionPID uint32, companionHand
 
 	// Winlogon como desktop inicial: é o caso de uso (ninguém logado). Se
 	// houver usuário, withActiveDesktop reanexa à desktop de input a cada frame.
-	pid, handle, job, err := spawnCompanionProcess(primaryToken, " "+systemSessionFlag, `winsta0\Winlogon`)
+	pid, handle, job, err := spawnCompanionProcess(primaryToken, " "+systemSessionFlag, `winsta0\Winlogon`, true)
 	if err != nil {
 		return 0, 0, 0, err
 	}
@@ -277,9 +277,11 @@ func (s *systemCompanionState) owns(sessionID string) bool {
 	return ended
 }
 
-// hasLiveSession: a sessão está no companion SYSTEM e o processo dele está
-// vivo. Processo morto (ex.: logoff sem reinício destrói a sessão do Windows
-// e ele junto) é fechado aqui e as sessões vão pra ended -- o roteador
+// hasLiveSession: a sessão está no companion SYSTEM, o processo dele está
+// vivo e na sessão do Windows que está no console. Processo morto, ou preso
+// numa sessão que saiu do console (logoff sem reinício: sem console próprio
+// ele não morre com a sessão velha, que fica zumbi enquanto ele existir), é
+// fechado aqui e as sessões vão pra ended -- o roteador
 // (livehandoff_windows.go) reabre a sessão onde ela deve ficar.
 func (s *systemCompanionState) hasLiveSession(sessionID string) bool {
 	s.mu.Lock()
@@ -287,7 +289,9 @@ func (s *systemCompanionState) hasLiveSession(sessionID string) bool {
 	if _, ok := s.sessions[sessionID]; !ok {
 		return false
 	}
-	if s.handle == 0 || !isCompanionAliveFn(s.handle) {
+	console, err := consoleSessionIDFn()
+	movedAway := err == nil && console != s.consoleSession
+	if movedAway || s.handle == 0 || !isCompanionAliveFn(s.handle) {
 		s.terminateLocked()
 		return false
 	}

@@ -822,3 +822,66 @@ func TestSystemCompanionHasLiveSessionDetectsDeadProcess(t *testing.T) {
 		t.Error("sessão tem que ir pra ended (stop do dashboard responde OK)")
 	}
 }
+
+func TestLiveRouterReopensDeadOwnerDuringCooldown(t *testing.T) {
+	t0 := time.Now()
+	f := newFakeLiveEnv()
+	f.alive = false // logoff do reinício: companion do usuário morreu
+	f.sysLost = map[string]bool{}
+	var h liveHandoffState
+	h.track(handoffMsg("s1"), ownerUser, 1, t0)
+	h.tick(f.env(), t0)
+	if ownerOf(&h, "s1") != ownerSystem {
+		t.Fatalf("owner = %v, want SYSTEM", ownerOf(&h, "s1"))
+	}
+	f.sysLost["s1"] = true // o SYSTEM recém-lançado morreu logo em seguida
+	h.tick(f.env(), t0.Add(500*time.Millisecond))
+	if len(f.toSys) != 2 {
+		t.Errorf("toSys = %d, want reaberta na hora, sem esperar o liveMoveCooldown", len(f.toSys))
+	}
+}
+
+func TestCompanionCreateFlags(t *testing.T) {
+	sys := companionCreateFlags(true)
+	if sys&windows.DETACHED_PROCESS == 0 || sys&windows.CREATE_NO_WINDOW != 0 {
+		t.Errorf("companion SYSTEM sem console: flags=%#x", sys)
+	}
+	usr := companionCreateFlags(false)
+	if usr&windows.CREATE_NO_WINDOW == 0 || usr&windows.DETACHED_PROCESS != 0 {
+		t.Errorf("companion do usuário mantém CREATE_NO_WINDOW: flags=%#x", usr)
+	}
+	for _, f := range []uint32{sys, usr} {
+		if f&windows.CREATE_SUSPENDED == 0 || f&windows.CREATE_UNICODE_ENVIRONMENT == 0 {
+			t.Errorf("flags=%#x sem CREATE_SUSPENDED/CREATE_UNICODE_ENVIRONMENT", f)
+		}
+	}
+}
+
+func TestWarnLimiter(t *testing.T) {
+	l := warnLimiter{every: 5 * time.Second}
+	t0 := time.Now()
+	if !l.allow(t0) || l.allow(t0.Add(time.Second)) || !l.allow(t0.Add(6*time.Second)) {
+		t.Error("esperado: 1º passa, repetido em 1s barra, depois de 5s passa")
+	}
+}
+
+func TestSystemCompanionHasLiveSessionConsoleMovedAway(t *testing.T) {
+	mockSystemCompanion(t)
+	var s systemCompanionState
+	if err := s.handoffLiveSession(handoffMsg("s1"), func() bool { return true }); err != nil {
+		t.Fatal(err)
+	}
+	orig := consoleSessionIDFn
+	t.Cleanup(func() { consoleSessionIDFn = orig })
+	consoleSessionIDFn = func() (uint32, error) { return 0, errors.New("transição") }
+	if !s.hasLiveSession("s1") {
+		t.Fatal("erro lendo o console não pode derrubar a sessão")
+	}
+	consoleSessionIDFn = func() (uint32, error) { return s.consoleSession + 1, nil } // logoff: sessão nova no console
+	if s.hasLiveSession("s1") {
+		t.Error("processo preso na sessão que saiu do console não pode contar como tendo a sessão")
+	}
+	if !s.owns("s1") {
+		t.Error("sessão tem que ir pra ended")
+	}
+}

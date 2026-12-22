@@ -251,7 +251,9 @@ func planRoute(r *liveRoute, st liveState) (move *liveMove, drop bool) {
 	if want != r.target {
 		r.target, r.failures, r.nextTry = want, 0, time.Time{}
 	}
-	if st.now.Before(r.nextTry) || st.now.Before(r.settledUntil) {
+	// Cooldown só entre duas cópias vivas: sem dono, a cópia velha morreu e
+	// não há com quem disputar o relay -- reabre na hora.
+	if st.now.Before(r.nextTry) || (r.owner != ownerNone && st.now.Before(r.settledUntil)) {
 		return nil, false
 	}
 	r.moving = true

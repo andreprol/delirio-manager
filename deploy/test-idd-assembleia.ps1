@@ -398,7 +398,7 @@ if ($dir) {
     if (Test-Path $sysLog) {
         # "$_" forca string pura: sem isso o ConvertTo-Json serializa as
         # propriedades PS* de cada linha e a saida estoura o limite (visto 21/12).
-        $o.companionSystemLog = @(Get-Content $sysLog -Tail 400 | Where-Object { $_ -notmatch '(?i)BI_BITFIELDS' } | Select-Object -Last 25 | ForEach-Object { "$_" })
+        $o.companionSystemLog = @(Get-Content $sysLog -Tail 400 | Where-Object { $_ -notmatch '(?i)BI_BITFIELDS|falha ao injetar' } | Select-Object -Last 40 | ForEach-Object { "$_" })
     } else { $o.companionSystemLog = "nao existe (companion SYSTEM nunca rodou nesta maquina)" }
     $agLog = Join-Path $dir "agent.log"
     if (Test-Path $agLog) {
