@@ -723,3 +723,155 @@ describe('initLiveRelay — conexão real', () => {
     }, 150);
   });
 });
+
+// Ping do relay no socket do companion (21/12/2026): máquina que desliga
+// sem fechar o TCP deixava o dashboard "Conectado" com o quadro congelado
+// pra sempre. Companion sem pong é derrubado e segue o fluxo de queda
+// inesperada (reconectando -> folga -> COMPANION_LOST).
+// eslint-disable-next-line max-lines-per-function -- describe de teste com conexão real
+describe('initLiveRelay — ping do companion', () => {
+  const http = require('http');
+  const WebSocket = require('ws');
+  const { WebSocketServer } = require('ws');
+  const {
+    registerSession, initLiveRelay, unregisterSession, getSession,
+    setCompanionLostGraceMsForTests, setCompanionHeartbeatMsForTests,
+  } = require('./liveSessionRelay');
+  const { createUpgradeRouter } = require('./upgradeRouter');
+
+  let server;
+  let port;
+  const opened = [];
+
+  beforeAll((done) => {
+    server = http.createServer();
+    const liveWss = initLiveRelay();
+    const otherWss = new WebSocketServer({ noServer: true });
+    server.on('upgrade', createUpgradeRouter({ wsServer: otherWss, liveWss }));
+    server.listen(0, () => { port = server.address().port; done(); });
+  });
+
+  afterAll((done) => { server.close(done); });
+
+  beforeEach(() => {
+    setCompanionHeartbeatMsForTests(120);
+    setCompanionLostGraceMsForTests(20000);
+    registerSession('s-ping', {
+      machineId: 'm1', mode: 'shadow', companionToken: 'tok-ping', dashboardToken: 'dash-ping',
+    });
+  });
+
+  afterEach(() => {
+    setCompanionHeartbeatMsForTests(15000);
+    setCompanionLostGraceMsForTests(40000);
+    for (const ws of opened.splice(0)) {
+      ws.removeAllListeners();
+      ws.on('error', () => {});
+      ws.terminate();
+    }
+    unregisterSession('s-ping');
+  });
+
+  const connect = (role, opts) => {
+    const token = role === 'companion' ? 'tok-ping' : 'dash-ping';
+    const ws = new WebSocket(`ws://localhost:${port}/live?sessionId=s-ping&role=${role}&token=${token}`, opts);
+    ws.on('error', () => {});
+    opened.push(ws);
+    return ws;
+  };
+  const opens = (ws) => new Promise((resolve) => ws.once('open', resolve));
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  it('companion que responde ao ping continua conectado por vários ciclos', async () => {
+    const dashboard = connect('dashboard');
+    const messages = [];
+    dashboard.on('message', (d) => messages.push(d.toString()));
+    await opens(dashboard);
+    const companion = connect('companion');
+    let pings = 0;
+    companion.on('ping', () => { pings += 1; });
+    await opens(companion);
+
+    await sleep(600); // ~5 ciclos de 120ms
+    expect(pings).toBeGreaterThanOrEqual(3);
+    expect(companion.readyState).toBe(WebSocket.OPEN);
+    expect(messages).not.toContain(JSON.stringify({ type: 'companion-reconnecting' }));
+
+    companion.send(JSON.stringify({ type: 'frame-teste' }));
+    await sleep(50);
+    expect(messages).toContain(JSON.stringify({ type: 'frame-teste' }));
+  });
+
+  it('companion sem pong é derrubado e o dashboard recebe "reconectando" (sessão segue na folga)', async () => {
+    const dashboard = connect('dashboard');
+    const messages = [];
+    dashboard.on('message', (d) => messages.push(JSON.parse(d.toString())));
+    await opens(dashboard);
+    const companion = connect('companion', { autoPong: false }); // máquina desligada: ninguém responde
+    const closed = new Promise((resolve) => companion.once('close', (code) => resolve(code)));
+    await opens(companion);
+
+    const code = await closed;
+    expect(code).toBe(1006); // terminate() do servidor, sem handshake de close
+    await sleep(30);
+    expect(messages).toContainEqual({ type: 'companion-reconnecting' });
+    expect(getSession('s-ping')).toBeDefined();
+    expect(getSession('s-ping').companionWs).toBeNull();
+    expect(dashboard.readyState).toBe(WebSocket.OPEN);
+  });
+
+  it('companion sem pong mas mandando quadros continua conectado (pong perdido em link lento)', async () => {
+    const dashboard = connect('dashboard');
+    await opens(dashboard);
+    const companion = connect('companion', { autoPong: false });
+    await opens(companion);
+    const sender = setInterval(() => companion.send(JSON.stringify({ type: 'frame' })), 30);
+    try {
+      await sleep(600);
+      expect(companion.readyState).toBe(WebSocket.OPEN);
+      expect(getSession('s-ping').companionWs).not.toBeNull();
+    } finally {
+      clearInterval(sender);
+    }
+  });
+
+  it('companion derrubado que volta dentro da folga reconecta normal', async () => {
+    const dashboard = connect('dashboard');
+    const messages = [];
+    dashboard.on('message', (d) => messages.push(JSON.parse(d.toString())));
+    await opens(dashboard);
+    const mute = connect('companion', { autoPong: false });
+    const closed = new Promise((resolve) => mute.once('close', resolve));
+    await opens(mute);
+    await closed;
+
+    const back = connect('companion');
+    await opens(back);
+    await sleep(400);
+    expect(messages).toContainEqual({ type: 'companion-reconnecting' });
+    expect(messages).toContainEqual({ type: 'companion-reconnected' });
+    expect(getSession('s-ping').companionWs).not.toBeNull();
+    expect(back.readyState).toBe(WebSocket.OPEN);
+  });
+
+  it('socket substituído (4003) ou encerrado não derruba o companion atual', async () => {
+    const dashboard = connect('dashboard');
+    const messages = [];
+    dashboard.on('message', (d) => messages.push(JSON.parse(d.toString())));
+    await opens(dashboard);
+    const old = connect('companion');
+    await opens(old);
+    const replaced = new Promise((resolve) => old.once('close', (code) => resolve(code)));
+    const current = connect('companion');
+    await opens(current);
+    expect(await replaced).toBe(4003);
+
+    await sleep(500);
+    expect(current.readyState).toBe(WebSocket.OPEN);
+    expect(messages).not.toContainEqual({ type: 'companion-reconnecting' });
+
+    const ended = new Promise((resolve) => current.once('close', (code) => resolve(code)));
+    unregisterSession('s-ping');
+    expect(await ended).toBe(4004);
+  });
+});

@@ -94,6 +94,52 @@ function setCompanionLostGraceMsForTests(ms) {
   companionLostGraceMs = ms;
 }
 
+// companionHeartbeatMs: intervalo do ping WebSocket no socket do companion.
+// Achado ao vivo (21/12/2026, AUXILIAR-ASS): máquina desligando/reiniciando
+// some sem fechar o TCP (socket meio-aberto) -- sem ping o relay nunca via a
+// queda, o dashboard ficava "Conectado" com o último quadro congelado pra
+// sempre e nunca entrava em "aguardando a máquina" (que reconecta sozinho
+// depois do boot). O companion (gorilla/websocket) responde pong sozinho
+// enquanto lê o socket -- e lê desde o 1º commit do Acesso Remoto
+// (readLiveSessionInput, agent/livesession_windows.go, 24/10/2026). Sem pong
+// nem mensagem até o ping seguinte: terminate() e segue o caminho de queda inesperada de
+// sempre (reconectando -> folga companionLostGraceMs -> COMPANION_LOST).
+// Detecção em 1 a 2 intervalos. `let` só pro setter de teste.
+let companionHeartbeatMs = 15000;
+
+function setCompanionHeartbeatMsForTests(ms) {
+  companionHeartbeatMs = ms;
+}
+
+// startCompanionHeartbeat: ping periódico neste socket de companion até ele
+// fechar (qualquer motivo: queda, stop, substituição 4003, terminate daqui).
+function startCompanionHeartbeat(sessionId, ws) {
+  let alive = true;
+  // Pong OU qualquer mensagem (quadro de vídeo) contam como sinal de vida:
+  // num link lento de loja o gorilla pode descartar um pong (mutex de
+  // escrita ocupado por um quadro grande) -- os quadros já provam que o
+  // companion está vivo (achado do code-reviewer).
+  const markAlive = () => { alive = true; };
+  ws.on('pong', markAlive);
+  ws.on('message', markAlive);
+  const timer = setInterval(() => {
+    if (!alive) {
+      logger.warn('[liveSessionRelay] companion sem resposta ao ping, derrubando a conexão', { sessionId });
+      clearInterval(timer);
+      ws.terminate();
+      return;
+    }
+    alive = false;
+    try {
+      ws.ping();
+    } catch {
+      // Socket já fechando: o 'close' abaixo limpa o timer.
+    }
+  }, companionHeartbeatMs);
+  if (typeof timer.unref === 'function') timer.unref();
+  ws.on('close', () => clearInterval(timer));
+}
+
 // cancelPendingUnlock cancela o unlock agendado por scheduleUnlockOnDashboardDisconnect,
 // se houver — chamada quando o dashboard reconecta a tempo (attachDashboardSocket) ou
 // quando a sessão é encerrada de vez (unregisterSession), pra não deixar um
@@ -368,6 +414,7 @@ function authenticateAndAttach(session, sessionId, role, token, ws) {
 // autenticado e anexado — mesma extração de authenticateAndAttach, pelo
 // mesmo motivo (comprimento de função).
 function wireLiveSocket(sessionId, role, ws) {
+  if (role === 'companion') startCompanionHeartbeat(sessionId, ws);
   // isBinary (2º argumento do evento 'message' da lib `ws`) é o único jeito
   // de saber se o frame original era TextMessage ou BinaryMessage — `data`
   // sozinho não diz (ver comentário de routeMessage pro porquê isso importa).
@@ -476,4 +523,5 @@ module.exports = {
   initLiveRelay,
   setDashboardUnlockGraceMsForTests,
   setCompanionLostGraceMsForTests,
+  setCompanionHeartbeatMsForTests,
 };
