@@ -22,15 +22,44 @@ import (
 var (
 	serverURL string
 	linkURL   string
+	agentOnly string // "1" = só o agente, sem atalho nem link
 )
 
 // Marcador passado ao relançar elevado; evita loop se o runas não elevar de fato.
 const elevatedMarker = "--elevado"
 
-const title = "PC do Escritório"
+// texts são as mensagens que mudam conforme o tipo de instalador.
+type texts struct{ title, start, done string }
+
+func textsFor(onlyAgent bool) texts {
+	if onlyAgent {
+		return texts{
+			title: "Delirio Manager",
+			start: "Vou instalar o Delirio Manager neste computador. Pode levar uns minutos.",
+			done:  "Pronto! Este computador já está no Delirio Manager. Avise o André.",
+		}
+	}
+	return texts{
+		title: "PC do Escritório",
+		start: "Vou instalar o acesso ao seu PC do Escritório. Pode levar uns minutos.",
+		done:  "Pronto! Use o atalho PC do Escritório na área de trabalho.",
+	}
+}
+
+func failureText(err error) string {
+	var dup *duplicateNameError
+	if errors.As(err, &dup) {
+		return fmt.Sprintf("Nada foi instalado. Já existe um cadastro com o nome %q no Delirio Manager (outro computador, ou este antes de ser formatado). Chame o André.", dup.Hostname)
+	}
+	step := err.Error()
+	if se, ok := err.(*stepError); ok {
+		step = se.Step
+	}
+	return fmt.Sprintf("Não consegui terminar a instalação (%s). Chame o André.", step)
+}
 
 func box(text string, flags uint32) {
-	t, _ := windows.UTF16PtrFromString(title)
+	t, _ := windows.UTF16PtrFromString(textsFor(agentOnly == "1").title)
 	m, _ := windows.UTF16PtrFromString(text)
 	windows.MessageBox(0, m, t, flags)
 }
@@ -107,7 +136,9 @@ func relaunchAsAdmin() error {
 }
 
 func main() {
-	if err := validateConfig(serverURL, linkURL); err != nil {
+	onlyAgent := agentOnly == "1"
+	msg := textsFor(onlyAgent)
+	if err := validateConfig(serverURL, linkURL, onlyAgent); err != nil {
 		box("Este instalador está incompleto. Chame o André.", windows.MB_OK|windows.MB_ICONERROR)
 		os.Exit(1)
 	}
@@ -123,7 +154,7 @@ func main() {
 		return
 	}
 
-	box("Vou instalar o acesso ao seu PC do Escritório. Pode levar uns minutos.", windows.MB_OK|windows.MB_ICONINFORMATION)
+	box(msg.start, windows.MB_OK|windows.MB_ICONINFORMATION)
 
 	pf, err := windows.KnownFolderPath(windows.FOLDERID_ProgramFiles, 0)
 	if err != nil {
@@ -134,21 +165,25 @@ func main() {
 		box("Não consegui terminar a instalação (achar a área de trabalho). Chame o André.", windows.MB_OK|windows.MB_ICONERROR)
 		os.Exit(1)
 	}
+	// Mesma fonte que o agente usa pra se identificar no servidor.
+	host, err := os.Hostname()
+	if err != nil {
+		box("Não consegui descobrir o nome deste computador. Chame o André.", windows.MB_OK|windows.MB_ICONERROR)
+		os.Exit(1)
+	}
 	cfg := Config{
 		ServerURL:  serverURL,
 		LinkURL:    linkURL,
+		AgentOnly:  onlyAgent,
+		Hostname:   host,
 		InstallDir: filepath.Join(pf, "DelirioAgent"),
 		DesktopDir: desk,
 		TempDir:    os.TempDir(),
 		Sleep:      time.Sleep,
 	}
 	if err := runInstall(realRunner{}, cfg); err != nil {
-		step := err.Error()
-		if se, ok := err.(*stepError); ok {
-			step = se.Step
-		}
-		box(fmt.Sprintf("Não consegui terminar a instalação (%s). Chame o André.", step), windows.MB_OK|windows.MB_ICONERROR)
+		box(failureText(err), windows.MB_OK|windows.MB_ICONERROR)
 		os.Exit(1)
 	}
-	box("Pronto! Use o atalho PC do Escritório na área de trabalho.", windows.MB_OK|windows.MB_ICONINFORMATION)
+	box(msg.done, windows.MB_OK|windows.MB_ICONINFORMATION)
 }

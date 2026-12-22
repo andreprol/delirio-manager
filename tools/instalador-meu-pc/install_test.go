@@ -31,11 +31,23 @@ func TestValidateConfig(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			err := validateConfig(c.server, c.link)
+			err := validateConfig(c.server, c.link, false)
 			if (err != nil) != c.wantErr {
 				t.Fatalf("err=%v wantErr=%v", err, c.wantErr)
 			}
 		})
+	}
+}
+
+func TestValidateConfigAgentOnly(t *testing.T) {
+	if err := validateConfig(srv, "", true); err != nil {
+		t.Fatalf("só agente sem link deveria passar: %v", err)
+	}
+	if err := validateConfig(srv, link, true); err == nil {
+		t.Fatal("só agente com link é build errado, deveria falhar")
+	}
+	if err := validateConfig("http://x.com", "", true); err == nil {
+		t.Fatal("http deveria falhar")
 	}
 }
 
@@ -52,6 +64,8 @@ type fakeRunner struct {
 	stopSeq     []ServiceState // estados devolvidos antes do -install (vazio = Stopped)
 	startSeq    []ServiceState // estados devolvidos depois do -install (vazio = Running)
 	installed   bool
+	registerIn  string // pasta onde o "agente" grava config.json ao instalar (vazio = não cadastra)
+	machines    string // corpo de /api/machines; vazio = lista só com "OUTRO-PC"
 	versionJSON string // corpo de /api/update/version; vazio = sha256 correto de "exe"
 }
 
@@ -62,6 +76,9 @@ func (f *fakeRunner) Run(name string, args ...string) error {
 	f.calls = append(f.calls, c)
 	if strings.HasSuffix(c, " -install") {
 		f.installed = true
+		if f.registerIn != "" {
+			_ = os.WriteFile(filepath.Join(f.registerIn, "config.json"), []byte(`{"machineId":"novo","token":"t"}`), 0o600)
+		}
 	}
 	if f.failOn != "" && strings.HasPrefix(c, f.failOn) {
 		return errors.New("falhou")
@@ -80,6 +97,13 @@ func (f *fakeRunner) Download(url, dest string) error {
 		if body == "" {
 			sum := sha256.Sum256([]byte("exe"))
 			body = `{"version":"1.0.0","sha256":"` + hex.EncodeToString(sum[:]) + `"}`
+		}
+		return os.WriteFile(dest, []byte(body), 0o644)
+	}
+	if strings.HasSuffix(url, "/api/machines") {
+		body := f.machines
+		if body == "" {
+			body = `[{"hostname":"OUTRO-PC"}]`
 		}
 		return os.WriteFile(dest, []byte(body), 0o644)
 	}
@@ -105,6 +129,7 @@ func testCfg(t *testing.T) Config {
 	return Config{
 		ServerURL:  srv,
 		LinkURL:    link,
+		Hostname:   "PC-TESTE",
 		InstallDir: filepath.Join(d, "DelirioAgent"),
 		DesktopDir: filepath.Join(d, "desk"),
 		TempDir:    d,
@@ -124,6 +149,7 @@ func TestRunInstallOrder(t *testing.T) {
 	exe := filepath.Join(cfg.InstallDir, "delirio-agent.exe")
 	want := []string{
 		"download:" + srv + "/health",
+		"download:" + srv + "/api/machines",
 		"download:" + srv + "/downloads/delirio-agent.exe",
 		"download:" + srv + "/api/update/version",
 		"run:" + sysExe("sc.exe") + " stop DelirioAgent",
@@ -283,5 +309,124 @@ func TestRunInstallVersionFetchFailsStops(t *testing.T) {
 		if strings.HasPrefix(c, "run:") {
 			t.Fatalf("nao devia rodar nada: %v", f.calls)
 		}
+	}
+}
+
+// Nome repetido faria o servidor juntar os dois PCs no mesmo cadastro
+// (registerMachine casa por hostname, sem diferenciar maiúsculas).
+func TestRunInstallDuplicateNameStopsBeforeInstalling(t *testing.T) {
+	cfg := testCfg(t)
+	cfg.Hostname = "bruno"
+	f := &fakeRunner{machines: `[{"hostname":"Bruno"},{"hostname":"KIONE-CASA"}]`}
+	err := runInstall(f, cfg)
+	var dup *duplicateNameError
+	if !errors.As(err, &dup) || dup.Hostname != "bruno" {
+		t.Fatalf("esperava duplicateNameError, got %v", err)
+	}
+	for _, c := range f.calls {
+		if strings.HasPrefix(c, "run:") || strings.HasPrefix(c, "svc:") {
+			t.Fatalf("nao devia tocar em nada: %v", f.calls)
+		}
+	}
+	if _, e := os.Stat(cfg.InstallDir); e == nil {
+		t.Fatal("pasta do agente nao devia existir")
+	}
+}
+
+func TestRunInstallSimilarNameIsAllowed(t *testing.T) {
+	cfg := testCfg(t)
+	cfg.Hostname = "Bruno-Casa"
+	if err := runInstall(&fakeRunner{machines: `[{"hostname":"Bruno"}]`}, cfg); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Reinstalar no PC já cadastrado: o nome dele está na lista e tem que passar.
+func TestRunInstallReinstallSkipsNameCheck(t *testing.T) {
+	cfg := testCfg(t)
+	cfg.Hostname = "Bruno-Casa"
+	os.MkdirAll(cfg.InstallDir, 0o755)
+	os.WriteFile(filepath.Join(cfg.InstallDir, "config.json"), []byte(`{"machineId":"abc","token":"t"}`), 0o600)
+	if err := runInstall(&fakeRunner{machines: `[{"id":"abc","hostname":"BRUNO-CASA"}]`}, cfg); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// config.json sem token = nunca se cadastrou; não vale como reinstalação.
+func TestRunInstallUnregisteredConfigStillChecksName(t *testing.T) {
+	cfg := testCfg(t)
+	cfg.Hostname = "Bruno"
+	os.MkdirAll(cfg.InstallDir, 0o755)
+	os.WriteFile(filepath.Join(cfg.InstallDir, "config.json"), []byte(`{"machineId":"abc","token":""}`), 0o600)
+	var dup *duplicateNameError
+	if err := runInstall(&fakeRunner{machines: `[{"hostname":"Bruno"}]`}, cfg); !errors.As(err, &dup) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestRunInstallNameCheckFailsClosed(t *testing.T) {
+	for name, f := range map[string]*fakeRunner{
+		"sem resposta":  {failOn: "download:" + srv + "/api/machines"},
+		"json quebrado": {machines: `{"error":"x"}`},
+		"lista vazia":   {machines: `[]`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := runInstall(f, testCfg(t))
+			if err == nil || !strings.Contains(err.Error(), "nome do computador") {
+				t.Fatalf("got %v", err)
+			}
+		})
+	}
+}
+
+func TestRunInstallAgentOnlyCreatesNoShortcut(t *testing.T) {
+	cfg := testCfg(t)
+	cfg.LinkURL, cfg.AgentOnly = "", true
+	if err := runInstall(&fakeRunner{registerIn: cfg.InstallDir}, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, e := os.Stat(filepath.Join(cfg.InstallDir, agentExeName)); e != nil {
+		t.Fatal("agente devia estar instalado")
+	}
+	if _, e := os.Stat(filepath.Join(cfg.DesktopDir, shortcutName)); e == nil {
+		t.Fatal("so agente nao cria atalho")
+	}
+}
+
+// Serviço rodando não basta: sem o token gravado, o PC não está no painel.
+func TestRunInstallAgentOnlyFailsWhenNotRegistered(t *testing.T) {
+	cfg := testCfg(t)
+	cfg.LinkURL, cfg.AgentOnly = "", true
+	err := runInstall(&fakeRunner{}, cfg)
+	if err == nil || !strings.Contains(err.Error(), "cadastrar no Delirio Manager") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestCheckNameLocalRegistration(t *testing.T) {
+	const list = `[{"id":"abc","hostname":"Bruno"},{"id":"def","hostname":"KIONE-CASA"}]`
+	cases := []struct{ name, host, config, want string }{
+		{"id apagado do servidor e nome em uso", "Bruno", `{"machineId":"sumiu","token":"t"}`, "já existe um cadastro"},
+		{"disco clonado de outro PC", "Bruno-Casa", `{"machineId":"abc","token":"t"}`, `usa o cadastro de "Bruno"`},
+		{"config ilegível", "Bruno-Casa", `{quebrado`, "ilegível"},
+		{"id apagado e nome livre", "Bruno-Casa", `{"machineId":"sumiu","token":"t"}`, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			cfg := testCfg(t)
+			cfg.Hostname = c.host
+			os.MkdirAll(cfg.InstallDir, 0o755)
+			os.WriteFile(filepath.Join(cfg.InstallDir, "config.json"), []byte(c.config), 0o600)
+			err := checkNameIsFree(&fakeRunner{machines: list}, cfg, cfg.TempDir)
+			if c.want == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("got %v want %q", err, c.want)
+			}
+		})
 	}
 }
