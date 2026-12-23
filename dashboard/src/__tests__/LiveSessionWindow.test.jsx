@@ -141,7 +141,7 @@ describe('LiveSessionWindow', () => {
     const avisar = (msg) => act(() => { lastUseLiveSessionArgs.onCaptureStatus(msg) })
 
     it.each([
-      ['remote-desktop', /minimizada/i],
+      ['remote-desktop', /não entregou a imagem/i],
       ['disconnected', /fechou a Área de Trabalho Remota/i],
       ['locked', /bloquead/i],
       ['motivo-que-o-painel-nao-conhece', /sem imagem/i],

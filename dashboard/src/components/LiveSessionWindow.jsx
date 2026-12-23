@@ -10,7 +10,7 @@ const MOUSE_BUTTON = { 0: 'left', 2: 'right' }
 // captureProblemReason). Motivo desconhecido (agent mais novo) usa o padrão.
 const NO_IMAGE_DEFAULT = 'A máquina está sem imagem. O monitor pode estar em economia de energia: mexa o mouse aqui.'
 const NO_IMAGE_TEXT = {
-  'remote-desktop': 'O usuário está por Área de Trabalho Remota. Com a janela dele minimizada, o Windows não gera imagem.',
+  'remote-desktop': 'O usuário está por Área de Trabalho Remota e a máquina não entregou a imagem dele. Se a janela estiver minimizada no computador dele, peça para abrir.',
   disconnected: 'O usuário fechou a Área de Trabalho Remota. Sem ela aberta, o Windows não gera imagem.',
   locked: 'O Windows está bloqueado e a tela de bloqueio está sem imagem.',
   'login-screen': 'A tela de login ou de bloqueio está sem imagem. O monitor pode estar em economia de energia: mexa o mouse aqui.',
