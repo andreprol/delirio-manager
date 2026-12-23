@@ -130,6 +130,40 @@ describe('LiveSessionWindow', () => {
     expect(screen.getByText(/Reconectando à máquina remota/i)).toBeInTheDocument()
   })
 
+  // Tela preta (DANIELA-ESC, 23/12/2026): o agent refaz a captura sozinho; se
+  // continuar sem imagem, o operador vê o motivo em vez de uma tela preta muda.
+  describe('aviso de máquina sem imagem', () => {
+    function abrirConectada() {
+      render(<LiveSessionWindow />)
+      fireLiveSessionInit({ sessionId: 's1', machineId: 'm1', mode: 'normal', dashboardToken: 'tok', serverUrl: 'https://s.example.com' })
+      act(() => { lastUseLiveSessionArgs.onStatusChange('connected') })
+    }
+    const avisar = (msg) => act(() => { lastUseLiveSessionArgs.onCaptureStatus(msg) })
+
+    it.each([
+      ['remote-desktop', /minimizada/i],
+      ['disconnected', /fechou a Área de Trabalho Remota/i],
+      ['locked', /bloquead/i],
+      ['motivo-que-o-painel-nao-conhece', /sem imagem/i],
+    ])('motivo %s aparece em texto', (reason, texto) => {
+      abrirConectada()
+      avisar({ type: 'capture-status', state: 'black', reason })
+      expect(screen.getByRole('status')).toHaveTextContent(texto)
+    })
+
+    it('some quando a imagem volta e quando a conexão cai', () => {
+      abrirConectada()
+      avisar({ type: 'capture-status', state: 'black', reason: 'locked' })
+      avisar({ type: 'capture-status', state: 'ok' })
+      expect(screen.queryByRole('status')).not.toBeInTheDocument()
+
+      avisar({ type: 'capture-status', state: 'failing', reason: 'unknown' })
+      expect(screen.getByRole('status')).toBeInTheDocument()
+      act(() => { lastUseLiveSessionArgs.onStatusChange('reconnecting') })
+      expect(screen.queryByRole('status')).not.toBeInTheDocument()
+    })
+  })
+
   // ── Reconexão persistente através de reboot (status 'waiting-for-machine') ──
   // 17/11/2026, ver project_delirio_acesso_remoto_session_zero na memória --
   // igualar o comportamento da Zamak: a mesma janela acompanha a máquina
@@ -163,6 +197,40 @@ describe('LiveSessionWindow', () => {
     expect(lastUseLiveSessionArgs.sessionId).toBe('s-new')
     expect(lastUseLiveSessionArgs.dashboardToken).toBe('tok-new')
     expect(reconnectMock).toHaveBeenCalled()
+  })
+
+  // Agent que sempre recusa o acesso (usuário no console sem companion vivo):
+  // sem limite, a janela piscava "Conectado" preta e abria sessões sem fim.
+  describe('máquina online que nunca responde', () => {
+    async function reabrir(vezes) {
+      for (let i = 0; i < vezes; i++) {
+        await act(async () => {
+          lastUseLiveSessionArgs.onStatusChange('waiting-for-machine')
+          for (let k = 0; k < 4; k++) await Promise.resolve()
+        })
+      }
+    }
+    beforeEach(() => {
+      api.getMachine.mockResolvedValue({ status: 'online' })
+      render(<LiveSessionWindow />)
+      fireLiveSessionInit({ sessionId: 's1', machineId: 'm1', mode: 'normal', dashboardToken: 'tok', serverUrl: 'https://s.example.com' })
+    })
+    afterEach(() => { api.getMachine.mockResolvedValue({ status: 'offline' }) })
+
+    it('desiste depois de 5 reaberturas e diz o que houve', async () => {
+      await reabrir(8)
+      expect(api.live.start).toHaveBeenCalledTimes(5)
+      expect(screen.getByRole('status')).toHaveTextContent(/não respondeu/i)
+      expect(screen.getByText(/Conexão perdida/i)).toBeInTheDocument()
+    })
+
+    it('resposta da máquina zera a contagem', async () => {
+      await reabrir(4)
+      act(() => { lastUseLiveSessionArgs.onMachineAnswered() })
+      await reabrir(4)
+      expect(api.live.start).toHaveBeenCalledTimes(8)
+      expect(screen.queryByRole('status')).not.toBeInTheDocument()
+    })
   })
 
   it('"waiting-for-machine": ignora falha transitória de rede no poll e tenta de novo', async () => {

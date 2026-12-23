@@ -369,7 +369,7 @@ describe('useLiveSession', () => {
   // diferente do apresentado -- não é o que acontece num reboot (reboot
   // leva a 4000/4005). Tratar como retry abriria uma 2ª sessão enquanto a
   // antiga (token incompatível) continua viva, mascarando um bug real.
-  it.each([4000, 4005])('reporta waiting-for-machine (não error) quando o fechamento é elegível pra retry (código %i)', (code) => {
+  it.each([4005])('reporta waiting-for-machine (não error) quando o fechamento é elegível pra retry (código %i)', (code) => {
     vi.useFakeTimers()
     const canvasRef = makeCanvasRef()
     const onStatusChange = vi.fn()
@@ -385,6 +385,112 @@ describe('useLiveSession', () => {
     expect(onStatusChange).toHaveBeenCalledWith('waiting-for-machine')
     expect(onStatusChange).not.toHaveBeenCalledWith('error')
     expect(onStatusChange).not.toHaveBeenCalledWith('disconnected')
+  })
+
+  // 23/12/2026 (DANIELA-ESC): 4000 também acontece com a sessão VIVA -- o
+  // balanceador HA não tem afinidade e o WebSocket pode cair na VM que não
+  // registrou a sessão. Abrir outra na hora deixava a primeira órfã,
+  // capturando a tela da máquina pra sempre.
+  it('capture-status do companion chega em onCaptureStatus, e conexão nova limpa o aviso', () => {
+    vi.useFakeTimers()
+    const onCaptureStatus = vi.fn()
+    renderHook(() => useLiveSession({
+      serverUrl: 'https://s.example.com', sessionId: 's1', dashboardToken: 'tok', mode: 'normal',
+      canvasRef: makeCanvasRef(), onCaptureStatus,
+    }))
+    const preta = { type: 'capture-status', state: 'black', reason: 'locked' }
+
+    act(() => { FakeWebSocket.instances[0]._open(); FakeWebSocket.instances[0]._message(JSON.stringify(preta)) })
+    expect(onCaptureStatus).toHaveBeenLastCalledWith(preta)
+
+    act(() => { FakeWebSocket.instances[0]._closeFromServer() })
+    act(() => { vi.advanceTimersByTime(10000) })
+    act(() => { FakeWebSocket.instances.at(-1)._open() })
+    expect(onCaptureStatus).toHaveBeenLastCalledWith(null)
+  })
+
+  it('avisa uma vez por conexão que a máquina respondeu', () => {
+    const onMachineAnswered = vi.fn()
+    renderHook(() => useLiveSession({
+      serverUrl: 'https://s.example.com', sessionId: 's1', dashboardToken: 'tok', mode: 'normal',
+      canvasRef: makeCanvasRef(), onMachineAnswered,
+    }))
+    act(() => { FakeWebSocket.instances[0]._open() })
+    expect(onMachineAnswered).not.toHaveBeenCalled()
+    act(() => {
+      FakeWebSocket.instances[0]._message(JSON.stringify({ type: 'capture-status', state: 'ok' }))
+      FakeWebSocket.instances[0]._message(JSON.stringify({ type: 'capture-status', state: 'ok' }))
+    })
+    expect(onMachineAnswered).toHaveBeenCalledTimes(1)
+  })
+
+  describe('4000: servidor errado do par HA', () => {
+    function abrir(onStatusChange = vi.fn()) {
+      vi.useFakeTimers()
+      const view = renderHook(() => useLiveSession({
+        serverUrl: 'https://s.example.com', sessionId: 's1', dashboardToken: 'tok', mode: 'normal',
+        canvasRef: makeCanvasRef(), onStatusChange,
+      }))
+      return { ...view, onStatusChange }
+    }
+    const ultimo = () => FakeWebSocket.instances.at(-1)
+    function recusar() {
+      act(() => { ultimo()._open(); ultimo()._closeFromServer(4000) })
+      act(() => { vi.advanceTimersByTime(250) })
+    }
+
+    it('tenta de novo a MESMA sessão, sem pedir sessão nova', () => {
+      const { onStatusChange } = abrir()
+
+      recusar()
+
+      expect(FakeWebSocket.instances).toHaveLength(2)
+      expect(ultimo().url).toBe(FakeWebSocket.instances[0].url)
+      expect(onStatusChange).not.toHaveBeenCalledWith('waiting-for-machine')
+      expect(onStatusChange).toHaveBeenLastCalledWith('connecting')
+    })
+
+    it('desiste depois de 8 novas tentativas e reporta waiting-for-machine', () => {
+      const { onStatusChange } = abrir()
+
+      for (let i = 0; i < 8; i++) recusar()
+      expect(onStatusChange).not.toHaveBeenCalledWith('waiting-for-machine')
+      recusar()
+
+      expect(onStatusChange).toHaveBeenLastCalledWith('waiting-for-machine')
+      expect(FakeWebSocket.instances).toHaveLength(9)
+    })
+
+    it('receber qualquer mensagem da sessão zera a contagem', () => {
+      const { onStatusChange } = abrir()
+      for (let i = 0; i < 8; i++) recusar()
+
+      act(() => { ultimo()._open(); ultimo()._message(JSON.stringify({ type: 'session-info' })) })
+      recusar()
+
+      expect(onStatusChange).not.toHaveBeenCalledWith('waiting-for-machine')
+    })
+
+    it('reconnect() com sessão nova recomeça a contagem', () => {
+      const { result, onStatusChange } = abrir()
+      for (let i = 0; i < 9; i++) recusar()
+      onStatusChange.mockClear()
+
+      act(() => { result.current.reconnect() })
+      recusar()
+
+      expect(onStatusChange).not.toHaveBeenCalledWith('waiting-for-machine')
+    })
+
+    it('janela fechada durante a espera não reconecta', () => {
+      const { unmount } = abrir()
+      act(() => { ultimo()._open(); ultimo()._closeFromServer(4000) })
+
+      unmount()
+      act(() => { vi.advanceTimersByTime(5000) })
+
+      expect(FakeWebSocket.instances).toHaveLength(1)
+    })
   })
 
   it('reconnect() dispara uma nova conexão usando os parâmetros ATUAIS (mesmo depois de waiting-for-machine)', () => {

@@ -72,6 +72,17 @@ const HARD_TERMINAL_CLOSE_CODES = new Set([4001, 4002, 4003, 4004])
 // política de retry.
 const RETRY_ELIGIBLE_CLOSE_CODES = new Set([4000, 4005])
 
+// 4000 não quer dizer só "a sessão acabou": as sessões ficam na memória de
+// cada VM do par HA e o balanceador não tem afinidade, então o WebSocket pode
+// cair na VM que não registrou esta sessão. Cada conexão nova é sorteada de
+// novo, por isso tentar a MESMA sessão algumas vezes acha a VM certa. Abrir
+// outra na hora (como era até 23/12/2026) deixava a primeira órfã, com a
+// máquina capturando a tela pra sempre. 8 tentativas: chance de errar todas
+// ~0,2%, e ~2s a mais no caso em que a máquina reiniciou de verdade.
+const SESSION_NOT_FOUND_CODE = 4000
+const WRONG_SERVER_MAX_RETRIES = 8
+const WRONG_SERVER_RETRY_DELAY_MS = 250
+
 // useLiveSession conecta no WS /live como role=dashboard, desenha cada frame
 // recebido no canvas apontado por canvasRef, e expõe sendInput pra mandar
 // eventos de mouse/teclado de volta. O componente (LiveSessionWindow) só
@@ -81,9 +92,12 @@ const RETRY_ELIGIBLE_CLOSE_CODES = new Set([4000, 4005])
 // isso sendInput também recusa (defesa em profundidade, mesmo princípio do
 // relay no servidor — liveSessionRelay.routeMessage nunca repassa input em
 // Shadow mesmo que o dashboard mande por engano/bug).
-export function useLiveSession({ serverUrl, sessionId, dashboardToken, mode, canvasRef, onStatusChange, onFileTransferStatus, onSessionInfo, onRemoteDirListing, onClipboardFileResult, onClipboardSequenceResult, onRemoteFolderPickResult }) {
+export function useLiveSession({ serverUrl, sessionId, dashboardToken, mode, canvasRef, onStatusChange, onFileTransferStatus, onSessionInfo, onCaptureStatus, onMachineAnswered, onRemoteDirListing, onClipboardFileResult, onClipboardSequenceResult, onRemoteFolderPickResult }) {
   const wsRef = useRef(null)
   const reconnectAttemptsRef = useRef(0)
+  // Zerado só por mensagem recebida, não no onopen: o servidor errado também
+  // aceita a conexão antes de fechar com 4000.
+  const wrongServerRetriesRef = useRef(0)
   const frameSizeRef = useRef({ width: 0, height: 0 })
   const mountedRef = useRef(true)
   const modeRef = useRef(mode)
@@ -170,12 +184,21 @@ export function useLiveSession({ serverUrl, sessionId, dashboardToken, mode, can
     const url = buildLiveSessionWsUrl(serverUrl, sessionId, dashboardToken)
     const ws = new WebSocket(url)
     wsRef.current = ws
+    let answered = false
 
     ws.onopen = () => {
       reconnectAttemptsRef.current = 0
       notifyStatus('connected')
+      // O agent repete o aviso enquanto houver problema: o de antes da queda
+      // pode já não valer.
+      onCaptureStatus?.(null)
     }
     ws.onmessage = (e) => {
+      wrongServerRetriesRef.current = 0
+      if (!answered) {
+        answered = true
+        onMachineAnswered?.()
+      }
       // Mensagens de texto são status de transferência de arquivo (JSON) —
       // o companion manda file-transfer-progress/-done/-error pelo mesmo WS
       // que já carrega os frames binários (JPEG) de vídeo. Frames de vídeo
@@ -192,6 +215,9 @@ export function useLiveSession({ serverUrl, sessionId, dashboardToken, mode, can
           // sendSessionInfo) -- substitui o fallback literal "Loja" que o
           // destino default de transferência de arquivo usava antes.
           else if (msg.type === 'session-info') onSessionInfo?.(msg)
+          // capture-status: a captura na máquina está sem imagem (toda preta
+          // ou só falhando), com o motivo -- ver agent/livecapture_windows.go.
+          else if (msg.type === 'capture-status') onCaptureStatus?.(msg)
           // companion-reconnecting/-reconnected: o companion caiu de forma
           // inesperada mas o relay dá uma folga antes de matar a sessão de
           // vez (liveSessionRelay.js, companionLostGraceMs) -- o socket
@@ -248,6 +274,12 @@ export function useLiveSession({ serverUrl, sessionId, dashboardToken, mode, can
         notifyStatus('error')
         return
       }
+      if (event.code === SESSION_NOT_FOUND_CODE && wrongServerRetriesRef.current < WRONG_SERVER_MAX_RETRIES) {
+        wrongServerRetriesRef.current += 1
+        notifyStatus('connecting')
+        setTimeout(() => { if (mountedRef.current) connect() }, WRONG_SERVER_RETRY_DELAY_MS)
+        return
+      }
       if (RETRY_ELIGIBLE_CLOSE_CODES.has(event.code)) {
         // Sessão/token genuinamente inválidos ou companion sumiu --
         // plausivelmente a MÁQUINA reiniciou, não um blip de rede. Reabrir
@@ -270,7 +302,7 @@ export function useLiveSession({ serverUrl, sessionId, dashboardToken, mode, can
       setTimeout(() => { if (mountedRef.current) connect() }, delay)
     }
     ws.onerror = () => { ws.close() }
-  }, [serverUrl, sessionId, dashboardToken, drawFrame, notifyStatus, onFileTransferStatus, onSessionInfo, onRemoteDirListing, onClipboardFileResult, onClipboardSequenceResult, onRemoteFolderPickResult])
+  }, [serverUrl, sessionId, dashboardToken, drawFrame, notifyStatus, onFileTransferStatus, onSessionInfo, onCaptureStatus, onMachineAnswered, onRemoteDirListing, onClipboardFileResult, onClipboardSequenceResult, onRemoteFolderPickResult])
 
   useEffect(() => {
     mountedRef.current = true
@@ -310,6 +342,7 @@ export function useLiveSession({ serverUrl, sessionId, dashboardToken, mode, can
   // resetando o backoff (é uma sessão NOVA, não uma continuação da anterior).
   const reconnect = useCallback(() => {
     reconnectAttemptsRef.current = 0
+    wrongServerRetriesRef.current = 0
     connect()
   }, [connect])
 

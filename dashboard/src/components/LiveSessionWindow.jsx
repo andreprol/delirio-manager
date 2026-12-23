@@ -6,6 +6,16 @@ import { FileBrowserModal } from './FileBrowserModal'
 
 const MOUSE_BUTTON = { 0: 'left', 2: 'right' }
 
+// Motivos de "capture-status" (agent/livecapture_windows.go,
+// captureProblemReason). Motivo desconhecido (agent mais novo) usa o padrão.
+const NO_IMAGE_DEFAULT = 'A máquina está sem imagem. O monitor pode estar em economia de energia: mexa o mouse aqui.'
+const NO_IMAGE_TEXT = {
+  'remote-desktop': 'O usuário está por Área de Trabalho Remota. Com a janela dele minimizada, o Windows não gera imagem.',
+  disconnected: 'O usuário fechou a Área de Trabalho Remota. Sem ela aberta, o Windows não gera imagem.',
+  locked: 'O Windows está bloqueado e a tela de bloqueio está sem imagem.',
+  'login-screen': 'A tela de login ou de bloqueio está sem imagem. O monitor pode estar em economia de energia: mexa o mouse aqui.',
+}
+
 const VK_LWIN = 91
 const VK_RWIN = 92
 
@@ -50,6 +60,9 @@ const clipboardFileResultTimeoutMs = 3000
 // verdade e o operador decide).
 const waitingForMachineTimeoutMs = 8 * 60 * 1000
 const waitingForMachinePollMs = 5000
+// Reaberturas seguidas sem nenhuma resposta da máquina até desistir. Cada uma
+// leva 90s (firstCompanionGraceMs no servidor): dá tempo de um boot com login.
+const maxReopensWithoutAnswer = 5
 
 // Lista fixa pro botão de emergência "Liberar teclas travadas" — não
 // depende do rastreamento de heldKeysRef (que só sabe o que ESTA janela
@@ -102,6 +115,13 @@ export function LiveSessionWindow() {
   // abaixo pede confirmação em vez de mentir um caminho provavelmente errado.
   const [remoteUser, setRemoteUser] = useState(null)
   const handleSessionInfo = useCallback((msg) => { setRemoteUser(msg.remoteUser) }, [])
+  const [noImageReason, setNoImageReason] = useState(null)
+  const handleCaptureStatus = useCallback((msg) => {
+    setNoImageReason(!msg || msg.state === 'ok' ? null : (msg.reason || 'unknown'))
+  }, [])
+  const reopensWithoutAnswerRef = useRef(0)
+  const [machineSilent, setMachineSilent] = useState(false)
+  const handleMachineAnswered = useCallback(() => { reopensWithoutAnswerRef.current = 0 }, [])
   const [recordingSecs, setRecordingSecs] = useState(0)
   const canvasRef = useRef(null)
   const mediaRecorderRef = useRef(null)
@@ -521,8 +541,14 @@ export function LiveSessionWindow() {
         const machine = await api.getMachine(sessionRef.current.machineId)
         if (currentWaitingTokenRef.current !== token) return
         if (machine.status === 'online') {
+          if (reopensWithoutAnswerRef.current >= maxReopensWithoutAnswer) {
+            setMachineSilent(true)
+            setStatus('error')
+            return
+          }
           const resp = await api.live.start(sessionRef.current.machineId, sessionRef.current.mode)
           if (currentWaitingTokenRef.current !== token) return
+          reopensWithoutAnswerRef.current += 1
           pendingAutoReconnectRef.current = true
           setSession((s) => ({ ...s, sessionId: resp.sessionId, dashboardToken: resp.dashboardToken, mode: resp.mode }))
           return // achou e já disparou a sessão nova -- não agenda mais poll
@@ -559,6 +585,8 @@ export function LiveSessionWindow() {
     onStatusChange: handleStatusChange,
     onFileTransferStatus: handleFileTransferStatus,
     onSessionInfo: handleSessionInfo,
+    onCaptureStatus: handleCaptureStatus,
+    onMachineAnswered: handleMachineAnswered,
     onRemoteDirListing: handleRemoteDirListing,
     onClipboardFileResult: handleClipboardFileResult,
     onClipboardSequenceResult: handleClipboardSequenceResult,
@@ -1653,6 +1681,16 @@ export function LiveSessionWindow() {
             setFileBrowserOpen(false)
           }}
         />
+      )}
+      {noImageReason && status === 'connected' && (
+        <div role="status" style={{ padding: '8px 16px', color: '#f59e0b', borderBottom: '1px solid #1e1e30' }}>
+          {NO_IMAGE_TEXT[noImageReason] || NO_IMAGE_DEFAULT} Tentando de novo automaticamente.
+        </div>
+      )}
+      {machineSilent && status === 'error' && (
+        <div role="status" style={{ padding: '8px 16px', color: '#ef4444', borderBottom: '1px solid #1e1e30' }}>
+          A máquina está ligada, mas não respondeu ao pedido de acesso em {maxReopensWithoutAnswer} tentativas. Feche esta janela e abra de novo; se repetir, reinicie a máquina.
+        </div>
       )}
       <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', overflow: 'auto' }}>
         <div style={{ position: 'relative', display: 'inline-block' }}>
