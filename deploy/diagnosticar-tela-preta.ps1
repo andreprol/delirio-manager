@@ -78,10 +78,10 @@ function New-LeituraLog([string]$obterArquivo, [string]$filtro, [int]$pagina) {
 
 `$arq = $obterArquivo
 if (-not `$arq) { 'log nao existe'; return }
-`$l = @(Get-Content `$arq.FullName -Encoding UTF8 -Tail 3000 | Where-Object { `$_ -match '$filtro' -and `$_ -notmatch 'falha ao injetar' })
-`$fim = `$l.Count - 1 - $(($pagina - 1) * 60)
+`$l = @(Get-Content `$arq.FullName -Encoding UTF8 -Tail 3000 | Where-Object { `$_ -match '$filtro' -and `$_ -notmatch 'falha ao injetar|BI_BITFIELDS' } | ForEach-Object { `$_ -replace '([0-9a-f]{8})(-[0-9a-f]{4}){3}-[0-9a-f]{12}', '`$1' })
+`$fim = `$l.Count - 1 - $(($pagina - 1) * 40)
 if (`$fim -lt 0) { return }
-`$l[([Math]::Max(0, `$fim - 59))..`$fim] | ForEach-Object { if (`$_.Length -gt 125) { `$_.Substring(0, 125) } else { `$_ } }
+`$l[([Math]::Max(0, `$fim - 39))..`$fim] | ForEach-Object { if (`$_.Length -gt 190) { `$_.Substring(0, 190) } else { `$_ } }
 "@
 }
 
