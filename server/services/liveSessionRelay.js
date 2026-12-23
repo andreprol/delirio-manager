@@ -94,6 +94,33 @@ function setCompanionLostGraceMsForTests(ms) {
   companionLostGraceMs = ms;
 }
 
+// dashboardLostGraceMs: tempo que uma sessão pode ficar sem NENHUM dashboard
+// conectado antes de ser encerrada. Achado ao vivo (23/12/2026, DANIELA-ESC):
+// o POST /start registra a sessão na VM que atendeu, mas o WebSocket do painel
+// pode cair na outra (balanceador sem afinidade), que responde 4000 -- e a
+// sessão ficava viva aqui pra sempre, com o companion capturando a tela 24h e
+// segurando a única captura DXGI do processo (a sessão seguinte caía no GDI,
+// preto na tela de bloqueio). Vale também pra janela fechada sem o /stop
+// chegar. O painel volta com esperas que se somam (3+6+12+24+30s, cada uma
+// x0,5 a 1,5 em useLiveSession.js): com 60s, uma queda de 45s da rede do
+// operador ainda encerrava a sessão em 4 de cada 10 vezes. `let` só pro
+// setter de teste.
+let dashboardLostGraceMs = 120000;
+
+function setDashboardLostGraceMsForTests(ms) {
+  dashboardLostGraceMs = ms;
+}
+
+// firstCompanionGraceMs: prazo pro companion chegar numa sessão nova. O agent
+// pode recusar o start ou desistir, e o erro dele só vai pro resultado do
+// comando: a janela ficava preta e "Conectado" pra sempre. Folga sobre o pior
+// caso normal (poll de 10s + troca de companion na tela bloqueada).
+let firstCompanionGraceMs = 90000;
+
+function setFirstCompanionGraceMsForTests(ms) {
+  firstCompanionGraceMs = ms;
+}
+
 // companionHeartbeatMs: intervalo do ping WebSocket no socket do companion.
 // Achado ao vivo (21/12/2026, AUXILIAR-ASS): máquina desligando/reiniciando
 // some sem fechar o TCP (socket meio-aberto) -- sem ping o relay nunca via a
@@ -193,6 +220,48 @@ function scheduleSessionEndOnCompanionLoss(session, sessionId) {
   }, companionLostGraceMs);
 }
 
+function cancelPendingFirstCompanion(session) {
+  if (session.pendingFirstCompanionTimer) {
+    clearTimeout(session.pendingFirstCompanionTimer);
+    session.pendingFirstCompanionTimer = null;
+  }
+}
+
+// scheduleSessionEndWithoutCompanion: timer separado do de companion perdido,
+// que também decide os avisos "reconectando"/"reconectou" do painel. Com 4005
+// o painel espera a máquina e abre outra sessão sozinho.
+function scheduleSessionEndWithoutCompanion(session, sessionId) {
+  const timer = setTimeout(() => {
+    session.pendingFirstCompanionTimer = null;
+    logger.warn('[liveSessionRelay] companion não chegou, encerrando sessão', { sessionId, machineId: session.machineId });
+    unregisterSession(sessionId, { code: CLOSE_CODES.COMPANION_LOST, reason: 'companion não chegou a tempo' });
+  }, firstCompanionGraceMs);
+  if (typeof timer.unref === 'function') timer.unref();
+  session.pendingFirstCompanionTimer = timer;
+}
+
+function cancelPendingDashboardLoss(session) {
+  if (session.pendingDashboardLossTimer) {
+    clearTimeout(session.pendingDashboardLossTimer);
+    session.pendingDashboardLossTimer = null;
+  }
+}
+
+// scheduleSessionEndWithoutDashboard arma o encerramento da sessão sem
+// espectador: ao registrar (o dashboard pode nunca chegar) e quando o
+// dashboard cai. 4004 é terminal pro companion -- ele para de capturar e não
+// reconecta. Cancelado por attachDashboardSocket e unregisterSession.
+function scheduleSessionEndWithoutDashboard(session, sessionId) {
+  cancelPendingDashboardLoss(session);
+  const timer = setTimeout(() => {
+    session.pendingDashboardLossTimer = null;
+    logger.warn('[liveSessionRelay] sessão sem ninguém assistindo, encerrando', { sessionId, machineId: session.machineId });
+    unregisterSession(sessionId, { reason: 'sessão sem ninguém assistindo' });
+  }, dashboardLostGraceMs);
+  if (typeof timer.unref === 'function') timer.unref();
+  session.pendingDashboardLossTimer = timer;
+}
+
 function registerSession(sessionId, { machineId, mode, companionToken, dashboardToken }) {
   if (sessions.has(sessionId)) {
     throw new Error(
@@ -205,13 +274,18 @@ function registerSession(sessionId, { machineId, mode, companionToken, dashboard
   if (typeof dashboardToken !== 'string' || !dashboardToken) {
     throw new Error('liveSessionRelay: dashboardToken obrigatório e não-vazio');
   }
-  sessions.set(sessionId, {
+  const session = {
     machineId, mode, companionToken, dashboardToken,
     companionWs: null,
     dashboardWs: null,
     pendingUnlockTimer: null,
     pendingCompanionLossTimer: null,
-  });
+    pendingDashboardLossTimer: null,
+    pendingFirstCompanionTimer: null,
+  };
+  sessions.set(sessionId, session);
+  scheduleSessionEndWithoutDashboard(session, sessionId);
+  scheduleSessionEndWithoutCompanion(session, sessionId);
 }
 
 function getSession(sessionId) {
@@ -231,6 +305,8 @@ function unregisterSession(sessionId, { code = CLOSE_CODES.SESSION_ENDED, reason
   if (session) {
     cancelPendingUnlock(session);
     cancelPendingCompanionLoss(session);
+    cancelPendingDashboardLoss(session);
+    cancelPendingFirstCompanion(session);
     safeClose(session.dashboardWs, code, reason);
     safeClose(session.companionWs, code, reason);
   }
@@ -260,6 +336,7 @@ function attachCompanionSocket(sessionId, ws) {
   // (nada pra avisar, pendingCompanionLossTimer nunca existiu).
   const wasReconnecting = !!session.pendingCompanionLossTimer;
   cancelPendingCompanionLoss(session);
+  cancelPendingFirstCompanion(session);
   session.companionWs = ws;
   if (wasReconnecting) {
     logger.info('[liveSessionRelay] companion reconectou a tempo', { sessionId });
@@ -277,6 +354,7 @@ function attachDashboardSocket(sessionId, ws) {
   if (!session) return;
   if (session.dashboardWs && session.dashboardWs !== ws) closeStale(session.dashboardWs);
   cancelPendingUnlock(session);
+  cancelPendingDashboardLoss(session);
   session.dashboardWs = ws;
   // Achado 🔴 CRÍTICO do code-reviewer: 'companion-reconnecting' só era
   // mandado 1x, pro socket dashboard ANTIGO, no momento em que o companion
@@ -294,7 +372,9 @@ function attachDashboardSocket(sessionId, ws) {
 
 function detachDashboardSocket(sessionId) {
   const session = sessions.get(sessionId);
-  if (session) session.dashboardWs = null;
+  if (!session) return;
+  session.dashboardWs = null;
+  scheduleSessionEndWithoutDashboard(session, sessionId);
 }
 
 // Nunca deixa um erro de socket (ex: conexão já fechada) escapar e derrubar o
@@ -524,4 +604,6 @@ module.exports = {
   setDashboardUnlockGraceMsForTests,
   setCompanionLostGraceMsForTests,
   setCompanionHeartbeatMsForTests,
+  setDashboardLostGraceMsForTests,
+  setFirstCompanionGraceMsForTests,
 };

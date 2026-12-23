@@ -875,3 +875,125 @@ describe('initLiveRelay — ping do companion', () => {
     expect(await ended).toBe(4004);
   });
 });
+
+// Sessão sem ninguém assistindo (23/12/2026, DANIELA-ESC): o painel cria a
+// sessão numa VM, o WebSocket dele cai na outra (balanceador sem afinidade)
+// e ele abre uma sessão nova. A primeira ficava viva pra sempre, com o
+// companion capturando a tela e segurando a captura boa (DXGI).
+const {
+  setDashboardLostGraceMsForTests, setFirstCompanionGraceMsForTests, detachDashboardSocket,
+} = require('./liveSessionRelay');
+const GRACE = 60000;
+
+function closableSocket() {
+  return { ...fakeSocket(), close: jest.fn() };
+}
+
+function comSessaoRegistrada() {
+  beforeEach(() => {
+    jest.useFakeTimers();
+    setDashboardLostGraceMsForTests(GRACE);
+    registerSession('sv', { machineId: 'm1', mode: 'shadow', companionToken: 'tok', dashboardToken: 'dash' });
+  });
+  afterEach(() => {
+    unregisterSession('sv');
+    jest.useRealTimers();
+  });
+}
+
+describe('liveSessionRelay — sessão sem espectador é encerrada', () => {
+  comSessaoRegistrada();
+
+  it('encerra com 4004 a sessão em que o dashboard nunca conectou', () => {
+    const companionWs = closableSocket();
+    attachCompanionSocket('sv', companionWs);
+
+    jest.advanceTimersByTime(GRACE - 1);
+    expect(getSession('sv')).toBeDefined();
+    jest.advanceTimersByTime(1);
+
+    expect(getSession('sv')).toBeUndefined();
+    expect(companionWs.close).toHaveBeenCalledWith(4004, expect.any(String));
+  });
+
+  it('encerra depois da folga quando o dashboard cai e não volta', () => {
+    const companionWs = closableSocket();
+    attachCompanionSocket('sv', companionWs);
+    attachDashboardSocket('sv', closableSocket());
+    jest.advanceTimersByTime(GRACE * 2);
+
+    detachDashboardSocket('sv');
+    jest.advanceTimersByTime(GRACE);
+
+    expect(getSession('sv')).toBeUndefined();
+    expect(companionWs.close).toHaveBeenCalledWith(4004, expect.any(String));
+  });
+});
+
+describe('liveSessionRelay — sessão com espectador continua', () => {
+  comSessaoRegistrada();
+
+  it('mantém a sessão enquanto o dashboard está conectado', () => {
+    attachDashboardSocket('sv', closableSocket());
+    attachCompanionSocket('sv', closableSocket());
+
+    jest.advanceTimersByTime(GRACE * 10);
+
+    expect(getSession('sv')).toBeDefined();
+  });
+
+  it('dashboard que volta dentro da folga cancela o encerramento', () => {
+    attachDashboardSocket('sv', closableSocket());
+    attachCompanionSocket('sv', closableSocket());
+    detachDashboardSocket('sv');
+    jest.advanceTimersByTime(GRACE - 1);
+
+    attachDashboardSocket('sv', closableSocket());
+    jest.advanceTimersByTime(GRACE * 2);
+
+    expect(getSession('sv')).toBeDefined();
+  });
+
+  it('sessão encerrada não derruba outra registrada depois com o mesmo id', () => {
+    unregisterSession('sv');
+    jest.advanceTimersByTime(GRACE / 2);
+    registerSession('sv', { machineId: 'm1', mode: 'shadow', companionToken: 'tok2', dashboardToken: 'dash2' });
+
+    jest.advanceTimersByTime(GRACE / 2);
+
+    expect(getSession('sv')).toBeDefined();
+  });
+});
+
+// O agent pode recusar a sessão (ninguém ativo no Windows, companion que não
+// sobe) e o relay não fica sabendo: a janela ficava preta e "Conectado" pra
+// sempre. Com 4005 o painel passa a "aguardando" e abre outra sozinho.
+describe('liveSessionRelay — companion que nunca chega', () => {
+  comSessaoRegistrada();
+  const PRAZO = 1000;
+  beforeEach(() => {
+    unregisterSession('sv');
+    setFirstCompanionGraceMsForTests(PRAZO);
+    registerSession('sv', { machineId: 'm1', mode: 'shadow', companionToken: 'tok', dashboardToken: 'dash' });
+  });
+  afterEach(() => setFirstCompanionGraceMsForTests(90000));
+
+  it('encerra com 4005 a sessão com painel e sem companion', () => {
+    const dashboardWs = closableSocket();
+    attachDashboardSocket('sv', dashboardWs);
+
+    jest.advanceTimersByTime(PRAZO);
+
+    expect(getSession('sv')).toBeUndefined();
+    expect(dashboardWs.close).toHaveBeenCalledWith(4005, expect.any(String));
+  });
+
+  it('companion que chega a tempo cancela o prazo', () => {
+    attachDashboardSocket('sv', closableSocket());
+    attachCompanionSocket('sv', closableSocket());
+
+    jest.advanceTimersByTime(PRAZO * 3);
+
+    expect(getSession('sv')).toBeDefined();
+  });
+});
