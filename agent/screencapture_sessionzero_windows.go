@@ -15,8 +15,7 @@ import (
 // Duplication amarra numa SESSÃO/adapter de GPU específica, comportamento
 // contra tela de login/UAC (secure desktop) não documentado nem testado.
 // Confirmado ao vivo nesse dia (AUXILIAR-ASS, Delirio Manager): GDI
-// capturava sem erro (depois de 2 fixes reais de BI_BITFIELDS, ver
-// screencapture_windows.go) mas devolvia PIXELS PRETOS de verdade na
+// capturava sem erro mas devolvia PIXELS PRETOS de verdade na
 // desktop "Winlogon" — hipótese mais provável: a tela de login moderna
 // (Windows 11) é composta via DWM/hardware, fora do caminho clássico que
 // BitBlt consegue ler. André pediu tentar DXGI mesmo sabendo do risco

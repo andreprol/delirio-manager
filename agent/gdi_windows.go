@@ -45,9 +45,9 @@ var (
 // "primário" de verdade não é necessariamente o que GetSystemMetrics
 // descreve em máquina com GPU dupla/múltiplos adaptadores. GetDeviceCaps
 // chamado no PRÓPRIO hdcScreen garante que a dimensão usada sempre bate com
-// o que aquele HDC especificamente suporta — CreateCompatibleBitmap/
-// GetDIBits (captura) e a normalização 0-65535 do SendInput (clique) usam
-// essa mesma fonte agora, em vez de uma terceira API que pode divergir.
+// o que aquele HDC especificamente suporta — a captura e a
+// normalização 0-65535 do SendInput (clique) usam essa mesma fonte agora, em
+// vez de uma terceira API que pode divergir.
 //
 // Resultado guardado por screenDimTTL — GetDC/GetDeviceCaps são syscalls
 // reais, caros demais pra rodar a cada frame de captura (10/s) ou a cada

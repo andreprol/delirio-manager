@@ -112,7 +112,7 @@ func TestHandleCompanionPipeMessageCaptureError(t *testing.T) {
 	// GDI real quando o backend mockado acima não é "gdi" — sem mockar
 	// também este 2º passo, o teste dependia implicitamente da captura GDI
 	// REAL (da tela de quem roda o teste) falhar sozinha, achado real
-	// 17/11/2026: corrigir o bug de BI_BITFIELDS (screencapture_windows.go)
+	// 17/11/2026: corrigir a leitura de cor (screencapture_windows.go)
 	// fez a captura GDI real funcionar em telas/ambientes que antes
 	// falhavam por esse mesmo motivo, quebrando essa suposição implícita.
 	originalCapture := captureScreenJPEGFn

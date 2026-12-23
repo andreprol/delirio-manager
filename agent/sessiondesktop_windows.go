@@ -30,7 +30,7 @@ import (
 // privilégio SYSTEM) NÃO conseguiria fazer o mesmo -- essa é
 // especificamente a permissão que falta pra um processo "ver" a tela de
 // login sem companion. Com a thread chamadora anexada (SetThreadDesktop),
-// o BitBlt/GetDIBits (GDI, screencapture_windows.go) e o SendInput
+// o BitBlt (GDI, screencapture_windows.go) e o SendInput
 // (input_windows.go) que JÁ EXISTEM funcionam sem nenhuma mudança neles
 // próprios -- só muda QUEM está rodando esse código (o serviço, via
 // withActiveDesktopFn) e QUAL desktop a thread está anexada no momento.
