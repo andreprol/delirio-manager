@@ -71,10 +71,12 @@ param(
     [string]$ServidorURL = "https://dt-manager.brazilsouth.cloudapp.azure.com",
     [string]$StorageAccount = "dtmanagerdr",
     [string]$Container = "deploy",
-    [string]$AdminSecretPath = (Join-Path $PSScriptRoot "..\.secrets\admin-secret.txt")
+    [string]$AdminSecretPath
 )
 
 $ErrorActionPreference = "Stop"
+# Fora do param(): no PS 5.1 com -File, $PSScriptRoot chega vazio la dentro.
+if (-not $AdminSecretPath) { $AdminSecretPath = Join-Path $PSScriptRoot "..\.secrets\admin-secret.txt" }
 
 if (-not (Test-Path $ExePath)) { throw "Exe nao encontrado: $ExePath" }
 if (-not (Test-Path $AdminSecretPath)) { throw "Admin secret nao encontrado em $AdminSecretPath (passe -AdminSecretPath)" }
