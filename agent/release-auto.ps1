@@ -99,6 +99,24 @@ if ($builtVersion -ne $version) {
 }
 Write-Host "Build confirmado: v$builtVersion" -ForegroundColor Green
 
+# Exe recem-criado e recem-executado pode ficar preso por instantes por outro
+# programa (tipico de antivirus varrendo arquivo novo). Visto em 23/12/2026: o
+# -InFile do PS 5.1 abre pra leitura E escrita e falhou com "sendo usado por
+# outro processo". Espera liberar, abrindo do mesmo jeito que ele abre.
+function Wait-FileFree([string]$path, [int]$timeoutSecs = 60) {
+    $deadline = (Get-Date).AddSeconds($timeoutSecs)
+    while ($true) {
+        try {
+            [System.IO.File]::Open($path, 'Open', 'ReadWrite', 'Read').Close()
+            return
+        } catch {
+            if ((Get-Date) -ge $deadline) { throw "$path continua preso por outro programa apos ${timeoutSecs}s. NADA foi publicado. Detalhe: $($_.Exception.Message)" }
+            Start-Sleep -Milliseconds 500
+        }
+    }
+}
+Wait-FileFree $exePath
+
 # 4. Publica no servidor
 Write-Host "Publicando v$version no servidor..." -ForegroundColor Cyan
 $publishResp = Invoke-RestMethod -Uri "$ServerURL/api/update/publish" -Method Post -TimeoutSec 60 `
