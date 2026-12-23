@@ -35,8 +35,8 @@ type Config struct {
 	// session_windows.go) só pra replicar o valor. config.json já é lido
 	// por ambos os processos (serviço via loadConfig, companion via
 	// loadConfigReadOnly) direto do disco, então os dois sempre concordam
-	// sem nenhuma propagação manual. Default false (zero value) — rollout
-	// é opt-in por máquina, igual o comportamento atual.
+	// sem nenhuma propagação manual. Desde a 1.10.12 o serviço liga esta
+	// chave uma vez em toda máquina (remote_access_defaults.go).
 	FeatureLiveAccess bool `json:"featureLiveAccess"`
 
 	// FeatureSessionZeroCapture liga/desliga o modo "session-zero" do Acesso
@@ -48,10 +48,15 @@ type Config struct {
 	// como LocalSystem) anexa a thread chamadora à desktop ATIVA no
 	// momento (Winlogon/Default/Screen-saver, via OpenInputDesktop+
 	// SetThreadDesktop, ver sessiondesktop_windows.go) e assume
-	// captura/injeção direto, sem companion. Mesmo padrão de rollout de
-	// FeatureLiveAccess (opt-in por máquina, default false, testar 1
-	// canário antes de qualquer rollout maior).
+	// captura/injeção direto, sem companion -- desde 21/12/2026 quem faz
+	// isso é o companion SYSTEM (companion_system_windows.go). Também
+	// ligada uma vez pelo serviço desde a 1.10.12.
 	FeatureSessionZeroCapture bool `json:"featureSessionZeroCapture"`
+
+	// RemoteAccessDefaultsApplied marca que as duas chaves acima já foram
+	// ligadas uma vez nesta máquina (remote_access_defaults.go). Com a marca,
+	// o valor das chaves é decisão do operador e o agent não mexe mais.
+	RemoteAccessDefaultsApplied bool `json:"remoteAccessDefaultsApplied"`
 }
 
 // loadConfigReadOnly lê e decodifica config.json sem nenhum efeito colateral

@@ -158,7 +158,11 @@ func safeGo(name string, fn func()) {
 }
 
 func newAgent() *Agent {
-	cfg, err := loadConfig()
+	// Antes do load: os avisos de config (leitura falhou, chaves do Acesso
+	// Remoto não gravadas) precisam chegar no agent.log.
+	initLogger("agent.log")
+
+	cfg, err := loadServiceConfig()
 	if err != nil {
 		// loadConfig já retorna defaultConfig() com UUID estável — NÃO gerar novo UUID.
 		logWarn(fmt.Sprintf("Erro ao carregar config: %v — usando padrao.", err))
@@ -167,8 +171,6 @@ func newAgent() *Agent {
 	// em commands.go.
 	setFeatureLiveAccessEnabled(cfg.FeatureLiveAccess)
 	setFeatureSessionZeroCaptureEnabled(cfg.FeatureSessionZeroCapture)
-
-	initLogger("agent.log")
 
 	// http.DefaultClient (usado por http.Get em dr.go/updater.go/lhm.go,
 	// nenhum deles com transport próprio) ganha o mesmo fallback de DNS.

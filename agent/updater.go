@@ -216,6 +216,12 @@ func parseSemver(v string) ([3]int, bool) {
 // -version do binário). NUNCA republicar o exe antigo como está: ele reporta
 // a Version velha, ainda compara com != e não tem backoff — baixaria e
 // reiniciaria a cada heartbeat.
+//
+// Rollback pra antes da 1.10.12 precisa manter o campo
+// Config.RemoteAccessDefaultsApplied: sem ele a marca some do config.json e a
+// próxima versão nova religa o Acesso Remoto que o operador tenha desligado.
+// E voltar só o binário não desliga as chaves (ficam true no disco) — pra
+// isso, rollout-feature-flag.ps1 -Value false.
 func isNewerVersion(candidate, current string) bool {
 	c, ok1 := parseSemver(candidate)
 	cur, ok2 := parseSemver(current)
