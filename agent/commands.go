@@ -505,7 +505,7 @@ func (a *Agent) startLiveSessionWithoutUserCompanion(msg pipeMessage) (string, e
 // a sessão abre direto no companion SYSTEM (com a trava RequireWinlogon). Se
 // o SYSTEM recusar, segue pelo companion do usuário (como era antes).
 func (a *Agent) startLiveSessionWhileLocked(msg pipeMessage) (string, bool) {
-	if !featureSessionZeroCaptureEnabled() || !consoleLocked() {
+	if !featureSessionZeroCaptureEnabled() || !a.screenLocked() {
 		return "", false
 	}
 	if err := a.systemCompanion.handoffLiveSession(msg, func() bool { return true }); err != nil {

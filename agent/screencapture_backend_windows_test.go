@@ -196,28 +196,20 @@ func TestCaptureOneScreenshotJPEG_FallsBackToGDIWhenDXGIExhausted(t *testing.T) 
 	}
 }
 
-// TestCaptureOneScreenshotJPEG_NoRedundantGDIFallbackWhenAlreadyGDI
-// confirma que, quando o capturer escolhido JÁ era o GDI (newScreenCapturer
-// já tinha caído pro fallback antes de chegar aqui), uma falha não tenta
-// "cair pro GDI" de novo — seria o mesmo caminho repetido, sem sentido.
-func TestCaptureOneScreenshotJPEG_NoRedundantGDIFallbackWhenAlreadyGDI(t *testing.T) {
+// TestCaptureOneScreenshotJPEG_ErrorWhenGDIAlsoFails: sem nenhuma captura
+// funcionando, o comando devolve erro, nunca um print vazio como sucesso.
+func TestCaptureOneScreenshotJPEG_ErrorWhenGDIAlsoFails(t *testing.T) {
 	originalFn := newScreenCapturerFn
 	newScreenCapturerFn = func() (screenCapturer, string) { return gdiScreenCapturer{}, "gdi" }
 	t.Cleanup(func() { newScreenCapturerFn = originalFn })
 
 	originalGDI := captureScreenJPEGFn
-	gdiCalls := 0
 	captureScreenJPEGFn = func(quality int) ([]byte, error) {
-		gdiCalls++
 		return nil, errors.New("falha simulada de captura GDI")
 	}
 	t.Cleanup(func() { captureScreenJPEGFn = originalGDI })
 
-	_, err := captureOneScreenshotJPEG(70)
-	if err == nil {
-		t.Fatal("esperava erro (GDI falhou e já era o backend escolhido, sem fallback possível)")
-	}
-	if gdiCalls != captureOneScreenshotRetries {
-		t.Errorf("gdiCalls = %d, want %d (só os retries, sem tentativa extra de fallback)", gdiCalls, captureOneScreenshotRetries)
+	if data, err := captureOneScreenshotJPEG(70); err == nil || data != nil {
+		t.Fatalf("data=%v err=%v, want só erro", data, err)
 	}
 }

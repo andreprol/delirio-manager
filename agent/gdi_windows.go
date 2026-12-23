@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"runtime"
 	"sync"
+	"time"
 )
 
 // gdi_windows.go concentra o GDI compartilhado entre captura de tela
@@ -25,11 +26,14 @@ const (
 	vertRes = 10 // GetDeviceCaps: altura em pixels do HDC
 )
 
+// screenDimTTL: por quanto tempo a medida guardada vale.
+const screenDimTTL = 2 * time.Second
+
 var (
-	screenDimMu     sync.Mutex
-	screenDimCached bool
-	screenDimW      uintptr
-	screenDimH      uintptr
+	screenDimMu sync.Mutex
+	screenDimAt time.Time // quando foi medida (zero = nunca)
+	screenDimW  uintptr
+	screenDimH  uintptr
 )
 
 // screenDimensions devolve o tamanho (largura, altura) da tela primária,
@@ -45,20 +49,35 @@ var (
 // GetDIBits (captura) e a normalização 0-65535 do SendInput (clique) usam
 // essa mesma fonte agora, em vez de uma terceira API que pode divergir.
 //
-// Resultado cacheado (1x por processo) — GetDC/GetDeviceCaps são syscalls
+// Resultado guardado por screenDimTTL — GetDC/GetDeviceCaps são syscalls
 // reais, caros demais pra rodar a cada frame de captura (10/s) ou a cada
 // evento de mousemove relayed pelo dashboard (pode ser dezenas/s num
-// arrasto contínuo). Resolução de tela mudar DURANTE uma sessão ativa de
-// Acesso Remoto é raríssimo; se acontecer, só reflete depois de um restart
-// do serviço — mesma limitação já aceita no projeto pra featureLiveAccess/
-// pollSecs (mudança de config só pega efeito após Restart-Service).
+// arrasto contínuo). Até 23/12/2026 valia pro processo inteiro, mas o
+// companion do usuário acompanha a sessão dele, que alterna entre Área de
+// Trabalho Remota e monitor físico com tamanhos diferentes: a medida velha
+// recusava o DXGI e desalinhava o clique (DANIELA-ESC).
 func screenDimensions() (width, height uintptr, err error) {
 	screenDimMu.Lock()
 	defer screenDimMu.Unlock()
-	if screenDimCached {
+	measured := !screenDimAt.IsZero()
+	if measured && time.Since(screenDimAt) < screenDimTTL {
 		return screenDimW, screenDimH, nil
 	}
+	w, h, err := queryScreenDimensionsFn()
+	if err != nil {
+		if measured {
+			return screenDimW, screenDimH, nil // melhor a última boa que perder o quadro
+		}
+		return 0, 0, err
+	}
+	screenDimW, screenDimH, screenDimAt = w, h, time.Now()
+	return w, h, nil
+}
 
+// queryScreenDimensionsFn: indireção testável de queryScreenDimensions.
+var queryScreenDimensionsFn = queryScreenDimensions
+
+func queryScreenDimensions() (width, height uintptr, err error) {
 	// GetLastError/SetLastError são estado por THREAD do SO, não por
 	// goroutine — mesmo cuidado de captureScreenJPEG (ver clearLastError em
 	// screencapture_windows.go): sem fixar a goroutine na M atual, o erro
@@ -79,6 +98,5 @@ func screenDimensions() (width, height uintptr, err error) {
 		return 0, 0, fmt.Errorf("GetDeviceCaps retornou tela com dimensão zero")
 	}
 
-	screenDimW, screenDimH, screenDimCached = w, h, true
 	return w, h, nil
 }

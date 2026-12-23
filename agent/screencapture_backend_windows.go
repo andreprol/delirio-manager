@@ -151,54 +151,65 @@ func newScreenCapturerWithGDIBounds(gdiBounds func() (int, int)) (capturer scree
 // startLiveSessionFn) pra ser mockável em teste.
 var newScreenCapturerFn = newScreenCapturer
 
-// captureOneScreenshotRetries/captureOneScreenshotRetryDelay: achado da
-// revisão de código desta migração (passada 2) — um capturer DXGI recém-
-// criado pode não ter nenhum frame pronto dentro do timeout curto
-// (dxgiCaptureTimeoutMs, tunado pro ticker de 100ms da sessão viva, não pro
-// comando avulso de 1 chamada só), e CaptureJPEG recusa de propósito
-// devolver o buffer preto do construtor enquanto isso (ver gotFirstFrame em
-// screencapture_dxgi_windows.go). Sem retry, um comando que SEMPRE
-// funcionou sincronamente com GDI passaria a falhar de vez em quando com
-// DXGI num desktop estático — regressão real pro operador que pede
-// "capturar tela agora".
-const captureOneScreenshotRetries = 5
-const captureOneScreenshotRetryDelay = 20 * time.Millisecond
+// captureOneScreenshotRetries: um capturer DXGI recém-criado pode não ter
+// nenhum frame pronto dentro do timeout curto (dxgiCaptureTimeoutMs, tunado
+// pro ticker da sessão viva), e CaptureJPEG recusa de propósito devolver o
+// buffer preto do construtor enquanto isso (ver gotFirstFrame em
+// screencapture_dxgi_windows.go). Sem repetir, um comando que SEMPRE
+// funcionou com GDI falharia de vez em quando com DXGI num desktop estático.
+const (
+	captureOneScreenshotRetries    = 5
+	captureOneScreenshotRetryDelay = 20 * time.Millisecond
+	captureOneScreenshotCloseWait  = time.Second
+)
+
+// captureOneScreenshotMaxWait: menor que pipeHandlerDeadline, pra ainda dar
+// tempo de responder com o GDI quando o driver prende a captura (var só pros
+// testes encurtarem).
+var captureOneScreenshotMaxWait = 6 * time.Second
 
 // captureOneScreenshotJPEG tira 1 screenshot avulso (comando
-// "capture-screenshot", sem sessão ao vivo associada) — cria um capturer
-// efêmero, usa 1x, fecha. Separado de runLiveSessionLoop (que cria 1
-// capturer persistente por sessão inteira, ver livesession_windows.go)
-// porque screenshot avulso não tem o conceito de "sessão": é uma única
-// captura disparada por comando, sem estado a reaproveitar entre chamadas.
+// "capture-screenshot") entrando na captura compartilhada do processo
+// (livecapture_windows.go): com sessão ao vivo aberta usa o quadro dela, sem
+// sessão a captura nasce e morre aqui. Uma captura própria tomaria o único
+// DXGI do processo e deixaria a sessão ao vivo no GDI, preto na tela de
+// bloqueio -- e o monitoramento pede um print a cada 4s.
 //
-// Repete algumas vezes antes de desistir (ver constantes acima) e, se ainda
-// assim o DXGI falhar, cai pro GDI direto só pra esta chamada — garante que
-// este comando específico nunca regride vs. o comportamento 100% GDI de
-// antes desta migração, mesmo que o DXGI esteja instável numa máquina.
+// Se a captura compartilhada falhar captureOneScreenshotRetries vezes, usa o
+// GDI direto: o comando nunca regride vs. o comportamento 100% GDI de antes.
 func captureOneScreenshotJPEG(quality int) ([]byte, error) {
-	capturer, backend := newScreenCapturerFn()
-	defer capturer.Close()
+	capture := joinSharedCapture(false)
+	data, err := waitSharedFrame(capture)
+	closed := make(chan struct{})
+	safeGo("screenshotClose", func() { defer close(closed); capture.Close() })
+	select {
+	case <-closed:
+	case <-time.After(captureOneScreenshotCloseWait):
+		// Presa no driver: esperar mais estouraria o prazo da resposta.
+	}
+	if err == nil {
+		return data, nil
+	}
+	logWarn(fmt.Sprintf("captura avulsa: falhou (%v) — tentando GDI direto", err))
+	return gdiScreenCapturer{}.CaptureJPEG(quality)
+}
 
-	var lastErr error
-	for i := 0; i < captureOneScreenshotRetries; i++ {
-		jpegBytes, err := capturer.CaptureJPEG(quality)
-		if err == nil {
-			return jpegBytes, nil
+// waitSharedFrame espera um quadro bom por captureOneScreenshotRetries
+// tentativas da captura ou por captureOneScreenshotMaxWait.
+func waitSharedFrame(capture *sharedCaptureClient) ([]byte, error) {
+	lastErr := errCaptureStarting
+	var seen time.Time
+	deadline := time.Now().Add(captureOneScreenshotMaxWait)
+	for failures := 0; failures < captureOneScreenshotRetries && time.Now().Before(deadline); {
+		r := capture.latest()
+		if r.ready && r.err == nil {
+			return r.data, nil
 		}
-		lastErr = err
-		if i < captureOneScreenshotRetries-1 {
-			time.Sleep(captureOneScreenshotRetryDelay)
+		if r.ready && !r.at.Equal(seen) {
+			seen, lastErr = r.at, r.err
+			failures++
 		}
+		time.Sleep(captureOneScreenshotRetryDelay)
 	}
-
-	if backend == "gdi" {
-		// já era o fallback — recapturar de novo não ajudaria.
-		return nil, lastErr
-	}
-	logWarn(fmt.Sprintf("captura avulsa: DXGI falhou %d vezes (%v) — tentando GDI direto", captureOneScreenshotRetries, lastErr))
-	jpegBytes, err := (gdiScreenCapturer{}).CaptureJPEG(quality)
-	if err != nil {
-		return nil, err
-	}
-	return jpegBytes, nil
+	return nil, lastErr
 }

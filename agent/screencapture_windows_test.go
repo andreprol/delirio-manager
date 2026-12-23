@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestClampJPEGQuality(t *testing.T) {
 	if q := clampJPEGQuality(0); q != 1 {
@@ -65,10 +68,10 @@ func TestBGR24ToRGBA(t *testing.T) {
 
 func TestBitFieldShiftAndWidth(t *testing.T) {
 	cases := []struct {
-		name        string
-		mask        uint32
-		wantShift   uint32
-		wantWidth   uint32
+		name      string
+		mask      uint32
+		wantShift uint32
+		wantWidth uint32
 	}{
 		{"zero", 0, 0, 0},
 		{"vermelho padrão 32bpp (bits 16-23)", 0x00FF0000, 16, 8},
@@ -225,5 +228,23 @@ func TestBGR24ToRGBAMultiRowRespectsStride(t *testing.T) {
 		if img.Pix[i] != w {
 			t.Errorf("img.Pix[%d] = %d, want %d", i, img.Pix[i], w)
 		}
+	}
+}
+
+// O aviso saía a cada quadro (20 a 30 por segundo) e apagava do log as linhas
+// que explicam a tela preta (DANIELA-ESC, 23/12/2026).
+func TestWarnBitfieldsFallbackOncePerHour(t *testing.T) {
+	orig := bitfieldsWarnLimiter.last
+	t.Cleanup(func() { bitfieldsWarnLimiter.last = orig })
+	bitfieldsWarnLimiter.last = time.Time{}
+	t0 := time.Date(2026, 12, 23, 18, 0, 0, 0, time.UTC)
+	if !warnBitfieldsFallback(t0, 0, 0, 0) {
+		t.Error("o 1o aviso tem que sair")
+	}
+	if warnBitfieldsFallback(t0.Add(59*time.Minute), 0, 0, 0) {
+		t.Error("aviso repetido dentro de 1h")
+	}
+	if !warnBitfieldsFallback(t0.Add(time.Hour), 0, 0, 0) {
+		t.Error("depois de 1h pode avisar de novo")
 	}
 }

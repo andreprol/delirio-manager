@@ -8,6 +8,7 @@ import (
 	"image/jpeg"
 	"runtime"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -350,7 +351,7 @@ func readBitmapAsImage(hdcMem, hBitmap, width, height uintptr) (*image.RGBA, err
 		// fica indistinguível de "capturando ok no formato nativo" no
 		// agent.log, justo no cenário (tela de login) que motivou toda
 		// essa investigação.
-		logWarn(fmt.Sprintf("captura: BI_BITFIELDS com máscaras de cor inválidas (r=%#x g=%#x b=%#x) -- forçando conversão pra BI_RGB 32bpp", bitfieldsRMask, bitfieldsGMask, bitfieldsBMask))
+		warnBitfieldsFallback(time.Now(), bitfieldsRMask, bitfieldsGMask, bitfieldsBMask)
 		bmi.header.Compression = biRGB
 		effectiveCompression = biRGB
 	}
@@ -368,6 +369,20 @@ func readBitmapAsImage(hdcMem, hBitmap, width, height uintptr) (*image.RGBA, err
 	}
 
 	return decodeCapturedBitmap(buf, int(width), int(height), stride, bitCount, effectiveCompression, bitfieldsRMask, bitfieldsGMask, bitfieldsBMask), nil
+}
+
+// bitfieldsWarnLimiter: a máquina que cai nesse caminho cai em TODO quadro
+// (20 a 30 avisos por segundo na DANIELA-ESC, 23/12/2026), e o log girava
+// tão rápido que perdia as linhas que explicavam a tela preta.
+var bitfieldsWarnLimiter = warnLimiter{every: time.Hour}
+
+// warnBitfieldsFallback devolve se o aviso saiu.
+func warnBitfieldsFallback(now time.Time, r, g, b uint32) bool {
+	if !bitfieldsWarnLimiter.allow(now) {
+		return false
+	}
+	logWarn(fmt.Sprintf("captura: BI_BITFIELDS com máscaras de cor inválidas (r=%#x g=%#x b=%#x) -- forçando conversão pra BI_RGB 32bpp", r, g, b))
+	return true
 }
 
 // decodeCapturedBitmap escolhe o decoder certo pro buffer já preenchido

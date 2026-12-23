@@ -92,14 +92,16 @@ func TestNewSessionZeroDXGIScreenCapturerRecordsAttachedDesktopName(t *testing.T
 }
 
 type desktopBoundFake struct {
-	changed bool
-	closed  bool
+	changed  bool // pede captura nova (falhas seguidas)
+	switched bool // a desktop ativa é outra
+	closed   bool
 }
 
 func (f *desktopBoundFake) CaptureJPEG(int) ([]byte, error) { return []byte{1}, nil }
 func (f *desktopBoundFake) Bounds() (int, int)              { return 1, 1 }
 func (f *desktopBoundFake) Close()                          { f.closed = true }
-func (f *desktopBoundFake) NeedsRecreate() bool             { return f.changed }
+func (f *desktopBoundFake) NeedsRecreate() bool             { return f.changed || f.switched }
+func (f *desktopBoundFake) DesktopSwitched() bool           { return f.switched }
 
 func TestEnsureLiveSessionCapturer(t *testing.T) {
 	orig := selectLiveSessionCapturerFn
@@ -113,28 +115,34 @@ func TestEnsureLiveSessionCapturer(t *testing.T) {
 
 	t.Run("nil cria", func(t *testing.T) {
 		created = 0
-		if got := ensureLiveSessionCapturer(nil, "s1", true, &capturerRecreateBackoff{}); got != fresh || created != 1 {
+		if got := ensureLiveSessionCapturer(nil, true, false, &capturerRecreateBackoff{}); got != fresh || created != 1 {
 			t.Errorf("got=%v created=%d, want fresh e 1 criacao", got, created)
 		}
 	})
 	t.Run("capturer sem desktop fixa e mantido", func(t *testing.T) {
 		created = 0
 		var c screenCapturer = countingCapturer{}
-		if got := ensureLiveSessionCapturer(c, "s1", false, &capturerRecreateBackoff{}); got != c || created != 0 {
+		if got := ensureLiveSessionCapturer(c, false, false, &capturerRecreateBackoff{}); got != c || created != 0 {
 			t.Errorf("got=%v created=%d, want o mesmo sem criar", got, created)
 		}
 	})
 	t.Run("desktop igual mantem", func(t *testing.T) {
 		created = 0
 		old := &desktopBoundFake{}
-		if got := ensureLiveSessionCapturer(old, "s1", true, &capturerRecreateBackoff{}); got != old || created != 0 || old.closed {
+		if got := ensureLiveSessionCapturer(old, true, false, &capturerRecreateBackoff{}); got != old || created != 0 || old.closed {
 			t.Errorf("got=%v created=%d closed=%v, want o mesmo, sem criar nem fechar", got, created, old.closed)
+		}
+	})
+	t.Run("imagem que não presta recria até capturer sem desktop fixa", func(t *testing.T) {
+		created = 0
+		if got := ensureLiveSessionCapturer(countingCapturer{}, false, true, &capturerRecreateBackoff{}); got != fresh || created != 1 {
+			t.Errorf("got=%v created=%d, want novo e 1 criacao", got, created)
 		}
 	})
 	t.Run("desktop mudou fecha e recria", func(t *testing.T) {
 		created = 0
 		old := &desktopBoundFake{changed: true}
-		if got := ensureLiveSessionCapturer(old, "s1", true, &capturerRecreateBackoff{}); got != fresh || created != 1 || !old.closed {
+		if got := ensureLiveSessionCapturer(old, true, false, &capturerRecreateBackoff{}); got != fresh || created != 1 || !old.closed {
 			t.Errorf("got=%v created=%d closed=%v, want novo, 1 criacao e antigo fechado", got, created, old.closed)
 		}
 	})
@@ -151,16 +159,16 @@ func TestEnsureLiveSessionCapturerBackoff(t *testing.T) {
 	var b capturerRecreateBackoff
 	var c screenCapturer = &desktopBoundFake{changed: true}
 
-	c = ensureLiveSessionCapturer(c, "s1", true, &b)
+	c = ensureLiveSessionCapturer(c, true, false, &b)
 	if created != 1 {
 		t.Fatalf("1a recriacao deveria ser imediata, created=%d", created)
 	}
-	c = ensureLiveSessionCapturer(c, "s1", true, &b)
+	c = ensureLiveSessionCapturer(c, true, false, &b)
 	if created != 1 {
 		t.Fatalf("2a recriacao seguida deveria esperar o backoff, created=%d", created)
 	}
 	b.next = b.next.Add(-capturerRecreateBaseDelay)
-	_ = ensureLiveSessionCapturer(c, "s1", true, &b)
+	_ = ensureLiveSessionCapturer(c, true, false, &b)
 	if created != 2 {
 		t.Fatalf("depois do backoff deveria recriar, created=%d", created)
 	}
@@ -170,14 +178,56 @@ func TestEnsureLiveSessionCapturerBackoff(t *testing.T) {
 	}
 }
 
-func TestCapturerRecreateBackoffCapsAt60s(t *testing.T) {
-	var b capturerRecreateBackoff
-	now := time.Now()
-	for i := 0; i < 20; i++ {
-		b.recreated(now)
+// Tela preta por um tempo e então alguém entra no Windows: a imagem nova não
+// pode esperar a folga acumulada.
+func TestDesktopSwitchIgnoresBackoff(t *testing.T) {
+	orig := selectLiveSessionCapturerFn
+	t.Cleanup(func() { selectLiveSessionCapturerFn = orig })
+	created := 0
+	selectLiveSessionCapturerFn = func(bool) (screenCapturer, string) {
+		created++
+		return &desktopBoundFake{switched: true}, "fake"
 	}
-	if got := b.next.Sub(now); got != capturerRecreateMaxDelay {
-		t.Errorf("delay = %s, want teto %s", got, capturerRecreateMaxDelay)
+	b := capturerRecreateBackoff{streak: 5, next: time.Now().Add(time.Minute)}
+	c := ensureLiveSessionCapturer(&desktopBoundFake{switched: true}, true, false, &b)
+	if created != 1 {
+		t.Fatalf("troca de desktop esperou a folga, created=%d", created)
+	}
+	_ = ensureLiveSessionCapturer(c, true, false, &b)
+	if created != 1 {
+		t.Errorf("trocas seguidas sem intervalo, created=%d", created)
+	}
+}
+
+func TestCapturerRecreateBackoffCap(t *testing.T) {
+	for sessionZero, want := range map[bool]time.Duration{
+		false: capturerRecreateMaxDelay,
+		true:  capturerRecreateMaxDelaySessionZero,
+	} {
+		var b capturerRecreateBackoff
+		now := time.Now()
+		for i := 0; i < 20; i++ {
+			b.recreated(now, sessionZero)
+		}
+		if got := b.next.Sub(now); got != want {
+			t.Errorf("sessionZero=%v: delay = %s, want teto %s", sessionZero, got, want)
+		}
+	}
+}
+
+func TestBackendLogger(t *testing.T) {
+	l := backendLogger{limiter: warnLimiter{every: time.Minute}}
+	t0 := time.Date(2026, 12, 23, 19, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		after   time.Duration
+		backend string
+		want    bool
+	}{
+		{0, "dxgi", true}, {4 * time.Second, "dxgi", false}, {5 * time.Second, "gdi", true}, {2 * time.Minute, "gdi", true},
+	} {
+		if got := l.log(t0.Add(c.after), c.backend); got != c.want {
+			t.Errorf("%s em %s: registrou=%v, want %v", c.backend, c.after, got, c.want)
+		}
 	}
 }
 

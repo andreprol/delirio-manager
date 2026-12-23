@@ -1225,3 +1225,85 @@ func TestSystemCompanionLiveSessionActivePipeError(t *testing.T) {
 		t.Error("pipe falhou: não pode tirar a sessão nem encerrar o processo")
 	}
 }
+
+// remoteUserAgent: usuário trabalhando por RDP na sessão 1 (companion dele
+// vivo lá) e o console na sessão 2, parado na tela de login -- DANIELA-ESC,
+// 23/12/2026.
+func remoteUserAgent(t *testing.T, state wtsSessionState, locked map[uint32]bool) *Agent {
+	t.Helper()
+	m := mockSystemCompanion(t)
+	m.console = 2
+	isCompanionAliveFn = func(windows.Handle) bool { return true }
+	origEnum, origLock := enumerateSessionsFn, sessionLockStateFn
+	t.Cleanup(func() { enumerateSessionsFn, sessionLockStateFn = origEnum, origLock })
+	enumerateSessionsFn = func() ([]sessionInfo, error) {
+		return []sessionInfo{{ID: 1, State: state, WinStationName: "RDP-Tcp#54"}, {ID: 2, State: wtsStateConnected, WinStationName: "Console"}}, nil
+	}
+	sessionLockStateFn = func(sid uint32) (bool, bool) { return locked[sid], true }
+	a := newTestAgent("https://exemplo.test")
+	a.companionSession.Store(1)
+	return a
+}
+
+func TestScreenLockStateFollowsUserSession(t *testing.T) {
+	consoleLockedOnly := map[uint32]bool{2: true}
+	t.Run("usuário ativo por RDP: vale a sessão dele, não o console", func(t *testing.T) {
+		a := remoteUserAgent(t, wtsStateActive, consoleLockedOnly)
+		if locked, known := a.screenLockState(); locked || !known {
+			t.Errorf("locked=%v known=%v, want desbloqueada", locked, known)
+		}
+	})
+	t.Run("sessão RDP bloqueada conta como bloqueada", func(t *testing.T) {
+		a := remoteUserAgent(t, wtsStateActive, map[uint32]bool{1: true, 2: true})
+		if locked, _ := a.screenLockState(); !locked {
+			t.Error("want bloqueada")
+		}
+	})
+	t.Run("RDP desconectado: vale o console", func(t *testing.T) {
+		a := remoteUserAgent(t, wtsStateDisconnected, consoleLockedOnly)
+		if locked, _ := a.screenLockState(); !locked {
+			t.Error("want o estado do console (bloqueado)")
+		}
+	})
+	t.Run("companion do usuário morto: vale o console", func(t *testing.T) {
+		a := remoteUserAgent(t, wtsStateActive, consoleLockedOnly)
+		isCompanionAliveFn = func(windows.Handle) bool { return false }
+		if locked, _ := a.screenLockState(); !locked {
+			t.Error("want o estado do console (bloqueado)")
+		}
+	})
+	t.Run("erro ao listar sessões: vale o console", func(t *testing.T) {
+		a := remoteUserAgent(t, wtsStateActive, consoleLockedOnly)
+		enumerateSessionsFn = func() ([]sessionInfo, error) { return nil, errors.New("WTS fora") }
+		if locked, _ := a.screenLockState(); !locked {
+			t.Error("want o estado do console (bloqueado)")
+		}
+	})
+}
+
+func TestHandleStartLiveSessionRemoteDesktopUser(t *testing.T) {
+	setFeatureLiveAccessEnabled(true)
+	t.Cleanup(func() { setFeatureLiveAccessEnabled(false) })
+	setFeatureSessionZeroCaptureEnabled(true)
+	t.Cleanup(func() { setFeatureSessionZeroCaptureEnabled(false) })
+	a := remoteUserAgent(t, wtsStateActive, map[uint32]bool{2: true})
+	orig := sendPipeRequestFn
+	t.Cleanup(func() { sendPipeRequestFn = orig })
+	userStarts := 0
+	sendPipeRequestFn = func(msg pipeMessage, _ time.Duration) (pipeMessage, error) {
+		userStarts++
+		return pipeMessage{RequestID: msg.RequestID}, nil
+	}
+
+	out, err := a.handleStartLiveSession(startCmd("s1"))
+	if err != nil || strings.Contains(out, "SYSTEM") || userStarts != 1 {
+		t.Fatalf("out=%q err=%v userStarts=%d, want companion do usuário", out, err, userStarts)
+	}
+	if r := a.liveHandoff.routes["s1"]; r == nil || r.owner != ownerUser {
+		t.Fatalf("registro = %+v, want dono usuário", r)
+	}
+	a.liveHandoff.tick(a.liveEnv(), time.Now())
+	if r := a.liveHandoff.routes["s1"]; r == nil || r.owner != ownerUser {
+		t.Errorf("roteador moveu pro console: %+v", r)
+	}
+}

@@ -363,9 +363,8 @@ func TestSendSessionInfo(t *testing.T) {
 	})
 }
 
-// fakeScreenCapturer implementa screenCapturer sem GDI/DXGI real — permite
-// testar sendLiveSessionFrame/runLiveSessionLoop isoladamente, mesmo padrão
-// de fakeFrameWriter/fakeMessageReader neste arquivo.
+// fakeScreenCapturer implementa screenCapturer sem GDI/DXGI real, mesmo
+// padrão de fakeFrameWriter/fakeMessageReader neste arquivo.
 type fakeScreenCapturer struct {
 	captureFn func(quality int) ([]byte, error)
 	closed    bool
@@ -377,10 +376,9 @@ func (f *fakeScreenCapturer) Close()                                  { f.closed
 
 func TestSendLiveSessionFrame(t *testing.T) {
 	t.Run("sucesso simples", func(t *testing.T) {
-		cap := &fakeScreenCapturer{captureFn: func(q int) ([]byte, error) { return []byte("frame"), nil }}
 		w := &fakeFrameWriter{}
 		failures := 0
-		if !sendLiveSessionFrame(w, "s1", cap, &failures) {
+		if !sendLiveSessionFrame(w, "s1", []byte("frame"), nil, &failures) {
 			t.Fatal("esperava true no caminho de sucesso")
 		}
 		if w.writes != 1 {
@@ -392,10 +390,9 @@ func TestSendLiveSessionFrame(t *testing.T) {
 	})
 
 	t.Run("falha de captura não derruba a sessão", func(t *testing.T) {
-		cap := &fakeScreenCapturer{captureFn: func(q int) ([]byte, error) { return nil, fmt.Errorf("falha de captura") }}
 		w := &fakeFrameWriter{}
 		failures := 0
-		if !sendLiveSessionFrame(w, "s1", cap, &failures) {
+		if !sendLiveSessionFrame(w, "s1", nil, fmt.Errorf("falha de captura"), &failures) {
 			t.Fatal("falha de captura não deveria encerrar a sessão")
 		}
 		if failures != 1 {
@@ -407,22 +404,15 @@ func TestSendLiveSessionFrame(t *testing.T) {
 	})
 
 	t.Run("recupera após falhas consecutivas", func(t *testing.T) {
-		callCount := 0
-		cap := &fakeScreenCapturer{captureFn: func(q int) ([]byte, error) {
-			callCount++
-			if callCount <= 2 {
-				return nil, fmt.Errorf("falha transitória")
-			}
-			return []byte("frame"), nil
-		}}
+		transient := fmt.Errorf("falha transitória")
 		w := &fakeFrameWriter{}
 		failures := 0
-		sendLiveSessionFrame(w, "s1", cap, &failures)
-		sendLiveSessionFrame(w, "s1", cap, &failures)
+		sendLiveSessionFrame(w, "s1", nil, transient, &failures)
+		sendLiveSessionFrame(w, "s1", nil, transient, &failures)
 		if failures != 2 {
 			t.Fatalf("failures = %d, want 2 antes da recuperação", failures)
 		}
-		if !sendLiveSessionFrame(w, "s1", cap, &failures) {
+		if !sendLiveSessionFrame(w, "s1", []byte("frame"), nil, &failures) {
 			t.Fatal("esperava true na recuperação")
 		}
 		if failures != 0 {
@@ -431,10 +421,9 @@ func TestSendLiveSessionFrame(t *testing.T) {
 	})
 
 	t.Run("falha de escrita encerra a sessão", func(t *testing.T) {
-		cap := &fakeScreenCapturer{captureFn: func(q int) ([]byte, error) { return []byte("frame"), nil }}
 		w := &fakeFrameWriter{writeErr: fmt.Errorf("conexão morta")}
 		failures := 0
-		if sendLiveSessionFrame(w, "s1", cap, &failures) {
+		if sendLiveSessionFrame(w, "s1", []byte("frame"), nil, &failures) {
 			t.Fatal("falha de escrita deveria encerrar a sessão (false)")
 		}
 	})
@@ -555,6 +544,53 @@ func TestRunLiveSessionFrames(t *testing.T) {
 		}
 		if time.Since(start) < liveSessionReaderGrace {
 			t.Error("deveria esperar o grace pela leitora")
+		}
+	})
+}
+
+// 4000 com a sessão viva: o balanceador mandou o WebSocket pra VM que não
+// registrou a sessão. Tenta de novo rápido, sem gastar as tentativas de queda
+// de rede (o operador via tela preta "Conectado" por até 31s).
+func TestRunLiveSessionWithReconnectWrongServer(t *testing.T) {
+	origFn := runLiveSessionLoopFn
+	origInitial, origAttempts, origWrong := liveSessionReconnectInitialDelay, liveSessionReconnectMaxAttempts, liveSessionWrongServerDelay
+	t.Cleanup(func() {
+		runLiveSessionLoopFn = origFn
+		liveSessionReconnectInitialDelay, liveSessionReconnectMaxAttempts, liveSessionWrongServerDelay = origInitial, origAttempts, origWrong
+	})
+	liveSessionReconnectInitialDelay = time.Hour // se cair no backoff comum, o teste trava
+	liveSessionWrongServerDelay = time.Millisecond
+
+	t.Run("4000 repete rápido até achar o servidor certo", func(t *testing.T) {
+		calls := 0
+		stopCh := make(chan struct{})
+		runLiveSessionLoopFn = func(sid, _, _ string, _ <-chan struct{}, _ bool) bool {
+			calls++
+			if calls == liveSessionWrongServerMaxRetries+1 {
+				close(stopCh)
+				return false
+			}
+			recordLiveSessionCloseCode(sid, 4000)
+			return false
+		}
+		runLiveSessionWithReconnect("s1", "ws://x", "normal", stopCh, false)
+		if calls != liveSessionWrongServerMaxRetries+1 {
+			t.Errorf("calls = %d, want %d", calls, liveSessionWrongServerMaxRetries+1)
+		}
+	})
+
+	t.Run("4000 sem fim acaba desistindo", func(t *testing.T) {
+		liveSessionReconnectInitialDelay = time.Millisecond
+		liveSessionReconnectMaxAttempts = 2
+		calls := 0
+		runLiveSessionLoopFn = func(sid, _, _ string, _ <-chan struct{}, _ bool) bool {
+			calls++
+			recordLiveSessionCloseCode(sid, 4000)
+			return false
+		}
+		runLiveSessionWithReconnect("s2", "ws://x", "normal", make(chan struct{}), false)
+		if want := 1 + liveSessionWrongServerMaxRetries + 2; calls != want {
+			t.Errorf("calls = %d, want %d", calls, want)
 		}
 	})
 }

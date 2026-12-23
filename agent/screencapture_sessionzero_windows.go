@@ -43,10 +43,12 @@ func newSessionZeroGDICapturer() sessionZeroScreenCapturer {
 	return sessionZeroScreenCapturer{desktopName: name, createdAt: time.Now()}
 }
 
+func (c sessionZeroScreenCapturer) DesktopSwitched() bool { return desktopSwitchedFrom(c.desktopName) }
+
 // NeedsRecreate: a desktop ativa mudou desde a criação, ou passou
 // gdiRetryDXGIAfter na Winlogon (ou sem nome conhecido).
 func (c sessionZeroScreenCapturer) NeedsRecreate() bool {
-	if desktopSwitchedFrom(c.desktopName) {
+	if c.DesktopSwitched() {
 		return true
 	}
 	if c.createdAt.IsZero() || time.Since(c.createdAt) < gdiRetryDXGIAfter {
@@ -132,7 +134,11 @@ var activeDesktopNameFn = activeDesktopName
 // congelado no "Bem-vindo" -- AUXILIAR-ASS 21/12/2026), ou a captura falhou
 // sessionZeroRecreateAfterFailures vezes seguidas.
 func (c *sessionZeroDXGIScreenCapturer) NeedsRecreate() bool {
-	return c.failures >= sessionZeroRecreateAfterFailures || desktopSwitchedFrom(c.att.name)
+	return c.failures >= sessionZeroRecreateAfterFailures || c.DesktopSwitched()
+}
+
+func (c *sessionZeroDXGIScreenCapturer) DesktopSwitched() bool {
+	return desktopSwitchedFrom(c.att.name)
 }
 
 // newSessionZeroDXGIScreenCapturerFn: indireção testável, mesmo padrão de

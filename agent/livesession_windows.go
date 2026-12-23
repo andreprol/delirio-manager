@@ -330,6 +330,17 @@ var (
 	liveSessionReconnectMaxAttempts  = 6
 )
 
+// liveSessionWrongServerDelay/MaxRetries: 4000 com a sessão viva é o
+// balanceador do par HA mandando a conexão pra VM que não registrou a sessão
+// (ver isTerminalLiveSessionCloseCode). Cada conexão é sorteada de novo, então
+// repetir rápido acha a certa; pelo backoff comum o operador olhava uma tela
+// vazia por até 31s, e 1 em 128 aberturas desistia. O painel faz o mesmo
+// (useLiveSession.js).
+var (
+	liveSessionWrongServerDelay      = 250 * time.Millisecond
+	liveSessionWrongServerMaxRetries = 8
+)
+
 // runLiveSessionLoopFn é a indireção testável de runLiveSessionLoop —
 // permite testar o loop de reconexão (runLiveSessionWithReconnect) sem
 // discar um WebSocket de verdade, mesmo padrão de injectMouseMoveFn
@@ -354,12 +365,14 @@ var runLiveSessionLoopFn = runLiveSessionLoop // bool: true = encerrada pelo ser
 // disparar mais uma tentativa inútil.
 func runLiveSessionWithReconnect(sessionID, wsURL, mode string, stopCh <-chan struct{}, sessionZero bool) {
 	delay := liveSessionReconnectInitialDelay
-	retries := 0
+	retries, wrongServer := 0, 0
 	for {
-		if terminal := runLiveSessionLoopFn(sessionID, wsURL, mode, stopCh, sessionZero); terminal {
+		terminal := runLiveSessionLoopFn(sessionID, wsURL, mode, stopCh, sessionZero)
+		code := liveSessionLastCloseCode(sessionID)
+		if terminal {
 			// terminal só pelo leitor (close do servidor): 4003 é troca de
 			// companion -- a sessão continua viva no outro.
-			if code := liveSessionLastCloseCode(sessionID); code != liveCloseStale {
+			if code != liveCloseStale {
 				markLiveSessionEndedByServer(sessionID)
 			}
 			// Servidor disse que a sessão acabou/não existe (4000-4004):
@@ -370,10 +383,18 @@ func runLiveSessionWithReconnect(sessionID, wsURL, mode string, stopCh <-chan st
 			return
 		}
 
-		select {
-		case <-stopCh:
+		if code != liveCloseNotFound {
+			wrongServer = 0
+		} else if wrongServer < liveSessionWrongServerMaxRetries {
+			wrongServer++
+			if !waitOrStop(stopCh, liveSessionWrongServerDelay) {
+				return
+			}
+			continue
+		}
+
+		if stopRequested(stopCh) {
 			return // stop explícito -- nunca tenta de novo
-		default:
 		}
 
 		if retries >= liveSessionReconnectMaxAttempts {
@@ -385,13 +406,30 @@ func runLiveSessionWithReconnect(sessionID, wsURL, mode string, stopCh <-chan st
 
 		logWarn(fmt.Sprintf("companion: sessão %s caiu inesperadamente, tentando reconectar em %s (tentativa %d/%d)", sessionID, delay, retries, liveSessionReconnectMaxAttempts))
 
-		select {
-		case <-stopCh:
+		if !waitOrStop(stopCh, delay) {
 			return
-		case <-time.After(delay):
 		}
 
 		delay = min(delay*2, liveSessionReconnectMaxDelay)
+	}
+}
+
+func stopRequested(stopCh <-chan struct{}) bool {
+	select {
+	case <-stopCh:
+		return true
+	default:
+		return false
+	}
+}
+
+// waitOrStop espera d; false se o stop chegou antes.
+func waitOrStop(stopCh <-chan struct{}, d time.Duration) bool {
+	select {
+	case <-stopCh:
+		return false
+	case <-time.After(d):
+		return true
 	}
 }
 
@@ -433,6 +471,9 @@ func isTerminalLiveSessionCloseCode(code int) bool {
 // liveCloseStale: 4003 (STALE_CONNECTION) -- outra conexão (o outro
 // companion, numa troca) assumiu a sessão.
 const liveCloseStale = 4003
+
+// liveCloseNotFound: 4000 (SESSION_NOT_FOUND).
+const liveCloseNotFound = 4000
 
 // liveSessionCloseCodes: último código de close do servidor por sessão
 // (liveSessionsMu), lido quando o loop termina como terminal.
@@ -576,25 +617,17 @@ func (r *liveSessionReader) terminalAfterWriteFailure(sessionID string) bool {
 	}
 }
 
-// runLiveSessionFrames: loop de frames da sessão. 1 capturer por sessão
-// inteira (não por frame) — DXGI mantém device/duplication vivos entre
-// frames. Criado só no 1o tick (não logo após o Dial): o relay aceita o
-// upgrade e só DEPOIS fecha com 4000 quando a sessão não existe -- nesse
-// intervalo a leitora já recebeu o close e nenhum capturer (que disputaria
-// o IDD/DXGI com a sessão de verdade) chega a nascer.
+// runLiveSessionFrames: loop de frames da sessão. A captura é uma só pro
+// processo inteiro (livecapture_windows.go); a sessão entra nela no 1o tick,
+// não logo após o Dial: o relay aceita o upgrade e só DEPOIS fecha com 4000
+// quando a sessão não existe -- nesse intervalo a leitora já recebeu o close
+// e nenhuma captura chega a nascer.
 func runLiveSessionFrames(sessionID string, writer frameWriter, stopCh <-chan struct{}, reader *liveSessionReader, sessionZero bool) bool {
-	var capturer screenCapturer
-	defer func() {
-		if capturer != nil {
-			capturer.Close()
-		}
-	}()
+	var view liveSessionView
+	defer view.close()
 
 	ticker := time.NewTicker(time.Duration(liveSessionFrameIntervalMs()) * time.Millisecond)
 	defer ticker.Stop()
-
-	captureFailures := 0
-	var recreate capturerRecreateBackoff
 	for {
 		select {
 		case <-stopCh:
@@ -602,20 +635,14 @@ func runLiveSessionFrames(sessionID string, writer frameWriter, stopCh <-chan st
 		case <-reader.exit:
 			return reader.terminal(sessionID)
 		case <-ticker.C:
-			if capturer == nil {
-				// select escolhe ao acaso quando exit e ticker ficam prontos
-				// juntos: confere de novo antes de criar o capturer.
-				select {
-				case <-reader.exit:
-					return reader.terminal(sessionID)
-				default:
-				}
+			// select escolhe ao acaso quando exit e ticker ficam prontos
+			// juntos: confere de novo antes de entrar na captura.
+			if stopRequested(reader.exit) {
+				return reader.terminal(sessionID)
 			}
-			capturer = ensureLiveSessionCapturer(capturer, sessionID, sessionZero, &recreate)
-			if !sendLiveSessionFrame(writer, sessionID, capturer, &captureFailures) {
+			if !view.sendNext(writer, sessionID, sessionZero) {
 				return reader.terminalAfterWriteFailure(sessionID)
 			}
-			recreate.observe(captureFailures)
 		}
 	}
 }
@@ -626,62 +653,96 @@ func runLiveSessionFrames(sessionID string, writer frameWriter, stopCh <-chan st
 // o dashboard congelava no último frame.
 type recreatableCapturer interface {
 	NeedsRecreate() bool
+	// DesktopSwitched: o motivo é a troca de desktop, que não é falha e por
+	// isso não espera o backoff.
+	DesktopSwitched() bool
 }
 
 // capturerRecreateBackoff limita recriações seguidas sem nenhum frame bom
 // entre elas (ex.: DXGI cria mas nunca entrega frame): a 1ª é imediata, as
-// seguintes esperam 2s, 4s... até 60s, e só a 1ª de cada sequência vai pro
-// log. Um frame bom zera (reset).
+// seguintes esperam 2s, 4s... até o teto, e só a 1ª de cada sequência vai pro
+// log. Um quadro bom zera (reset).
 type capturerRecreateBackoff struct {
-	streak int
-	next   time.Time
+	streak     int
+	last, next time.Time
 }
 
 const (
 	capturerRecreateBaseDelay = 2 * time.Second
 	capturerRecreateMaxDelay  = 60 * time.Second
+	// Session-zero: na tela de login só o DXGI enxerga, então insistir vale
+	// mais. Na sessão do usuário o GDI volta sozinho, e recriar o monitor
+	// virtual (IDD) mexe na tela dele: fica no teto maior.
+	capturerRecreateMaxDelaySessionZero = 10 * time.Second
 )
 
 func (b *capturerRecreateBackoff) ready(now time.Time) bool { return !now.Before(b.next) }
 
-func (b *capturerRecreateBackoff) recreated(now time.Time) {
+func (b *capturerRecreateBackoff) recreated(now time.Time, sessionZero bool) {
+	limit := capturerRecreateMaxDelay
+	if sessionZero {
+		limit = capturerRecreateMaxDelaySessionZero
+	}
 	b.streak++
 	delay := capturerRecreateBaseDelay << (b.streak - 1)
-	if b.streak > 6 || delay > capturerRecreateMaxDelay {
-		delay = capturerRecreateMaxDelay
+	if b.streak > 6 || delay > limit {
+		delay = limit
 	}
-	b.next = now.Add(delay)
+	b.last, b.next = now, now.Add(delay)
+}
+
+// allows diz se c deve ser recriado agora.
+func (b *capturerRecreateBackoff) allows(now time.Time, c screenCapturer, unhealthy bool) bool {
+	r, ok := c.(recreatableCapturer)
+	if ok && now.Sub(b.last) >= capturerRecreateBaseDelay && r.DesktopSwitched() {
+		return true
+	}
+	return b.ready(now) && (unhealthy || (ok && r.NeedsRecreate()))
 }
 
 func (b *capturerRecreateBackoff) reset() { *b = capturerRecreateBackoff{} }
 
-// observe zera o backoff depois de um frame bom (captureFailures == 0).
-func (b *capturerRecreateBackoff) observe(captureFailures int) {
-	if captureFailures == 0 {
-		b.reset()
-	}
-}
-
 // ensureLiveSessionCapturer cria o capturer na primeira chamada (c == nil) e
-// o recria quando ele pede (recreatableCapturer), respeitando o backoff.
-// Fora disso devolve c sem mudança.
-func ensureLiveSessionCapturer(c screenCapturer, sessionID string, sessionZero bool, b *capturerRecreateBackoff) screenCapturer {
+// o recria quando ele pede (recreatableCapturer) ou quando a imagem não presta
+// (unhealthy, ver captureHealth), respeitando o backoff. Fora disso devolve c
+// sem mudança.
+func ensureLiveSessionCapturer(c screenCapturer, sessionZero, unhealthy bool, b *capturerRecreateBackoff) screenCapturer {
 	if c != nil {
-		r, ok := c.(recreatableCapturer)
-		if !ok || !b.ready(time.Now()) || !r.NeedsRecreate() {
+		if !b.allows(time.Now(), c, unhealthy) {
 			return c
 		}
 		if b.streak == 0 {
-			logInfo(fmt.Sprintf("companion: sessão %s: desktop ativa mudou ou captura falhando seguidamente -- recriando captura", sessionID))
+			logInfo(fmt.Sprintf("companion: desktop ativa mudou, imagem preta ou captura falhando (sem imagem=%v) -- recriando captura", unhealthy))
 		}
-		b.recreated(time.Now())
+		b.recreated(time.Now(), sessionZero)
 		c.Close()
 	}
 	c, backend := selectLiveSessionCapturerFn(sessionZero)
 	if b.streak <= 1 {
-		logInfo(fmt.Sprintf("companion: sessão %s usando backend de captura %s", sessionID, backend))
+		captureBackendLog.log(time.Now(), backend)
 	}
 	return c
+}
+
+// captureBackendLog: o print avulso cria uma captura a cada 4s; sem limite,
+// esta linha giraria o log. Troca de backend sai sempre.
+var captureBackendLog = backendLogger{limiter: warnLimiter{every: time.Minute}}
+
+type backendLogger struct {
+	mu      sync.Mutex
+	last    string
+	limiter warnLimiter
+}
+
+func (l *backendLogger) log(now time.Time, backend string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if allowed := l.limiter.allow(now); !allowed && backend == l.last {
+		return false
+	}
+	l.last = backend
+	logInfo(fmt.Sprintf("companion: usando backend de captura %s", backend))
+	return true
 }
 
 // messageReader é o subconjunto de *websocket.Conn que readLiveSessionInput
@@ -736,15 +797,14 @@ type frameWriter interface {
 	WriteMessageWithDeadline(messageType int, data []byte, deadline time.Time) error
 }
 
-// sendLiveSessionFrame captura e envia um frame. Retorna false quando o
+// sendLiveSessionFrame envia um frame já capturado. Retorna false quando o
 // loop de runLiveSessionLoop deve encerrar a sessão (falha de escrita —
 // conexão provavelmente morta); falha de captura é só pulada (true), já
 // que é tipicamente transitória — inclusive cobre DXGI recriando o
 // duplicator depois de resolução mudar (ver recreateDuplicator em
 // screencapture_dxgi_windows.go): essa falha passa por aqui igual qualquer
 // outra, sem precisar de tratamento especial nesta função.
-func sendLiveSessionFrame(conn frameWriter, sessionID string, capturer screenCapturer, captureFailures *int) bool {
-	frame, err := capturer.CaptureJPEG(defaultJPEGQuality)
+func sendLiveSessionFrame(conn frameWriter, sessionID string, frame []byte, err error, captureFailures *int) bool {
 	if err != nil {
 		*captureFailures++
 		// Loga só a 1ª falha consecutiva — evita inundar companion.log a

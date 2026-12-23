@@ -513,7 +513,7 @@ func (a *Agent) liveHandoffTickOnce(env liveEnv) {
 func (a *Agent) liveEnv() liveEnv {
 	return liveEnv{
 		userCompanion: func() (uint64, bool) { return a.companionGen.Load(), a.hasLiveCompanion() },
-		consoleLock:   consoleLockState,
+		consoleLock:   a.screenLockState,
 		toSystem:      a.systemCompanion.handoffLiveSession,
 		toUser:        startOnUserCompanion,
 		systemHas:     a.systemCompanion.hasLiveSession,
@@ -559,9 +559,43 @@ func consoleLockState() (locked, known bool) {
 	return sessionLockStateFn(console)
 }
 
-// consoleLocked: bloqueio confirmado (erro de leitura conta como não).
-func consoleLocked() bool {
-	locked, known := consoleLockState()
+// screenLockState: a tela que o operador deve ver está bloqueada? Quem
+// trabalha por Área de Trabalho Remota está noutra sessão, e o console fica
+// parado na tela de login: olhar só o console mandava o Acesso Remoto pra
+// essa tela vazia, com o usuário trabalhando (DANIELA-ESC, 23/12/2026).
+func (a *Agent) screenLockState() (locked, known bool) {
+	if sid, ok := a.remoteUserSession(); ok {
+		return sessionLockStateFn(sid)
+	}
+	return consoleLockState()
+}
+
+// remoteUserSession: sessão do companion do usuário quando ela está em uso
+// (Active) fora do console. RDP desconectado não conta: ninguém está vendo.
+func (a *Agent) remoteUserSession() (uint32, bool) {
+	if !a.hasLiveCompanion() {
+		return 0, false
+	}
+	userSession := a.companionSession.Load()
+	console, err := consoleSessionIDFn()
+	if err != nil || userSession == console {
+		return 0, false
+	}
+	sessions, err := enumerateSessionsFn()
+	if err != nil {
+		return 0, false
+	}
+	for _, s := range sessions {
+		if s.ID == userSession {
+			return userSession, s.State == wtsStateActive
+		}
+	}
+	return 0, false
+}
+
+// screenLocked: bloqueio confirmado (erro de leitura conta como não).
+func (a *Agent) screenLocked() bool {
+	locked, known := a.screenLockState()
 	return known && locked
 }
 
