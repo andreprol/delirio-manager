@@ -270,6 +270,36 @@ describe('useLiveSession', () => {
     expect(ws.sent).toHaveLength(0)
   })
 
+  it('sendWebcamKillHolder manda webcam-kill-holder no mode normal', () => {
+    const canvasRef = makeCanvasRef()
+    const { result } = renderHook(() => useLiveSession({
+      serverUrl: 'https://s.example.com', sessionId: 's1', dashboardToken: 'tok', mode: 'normal', canvasRef,
+    }))
+    const ws = FakeWebSocket.instances[0]
+    act(() => { ws._open() })
+
+    act(() => { result.current.sendWebcamKillHolder() })
+
+    expect(ws.sent).toHaveLength(1)
+    expect(JSON.parse(ws.sent[0])).toEqual({ type: 'webcam-kill-holder' })
+  })
+
+  // Encerrar o programa que segura a câmera é ação de controle: em Shadow o hook
+  // não manda nada (mesma trava do sendInput), ao contrário de sendWebcamControl
+  // (observação, liberada nos dois modos).
+  it('mode shadow: sendWebcamKillHolder não manda nada', () => {
+    const canvasRef = makeCanvasRef()
+    const { result } = renderHook(() => useLiveSession({
+      serverUrl: 'https://s.example.com', sessionId: 's1', dashboardToken: 'tok', mode: 'shadow', canvasRef,
+    }))
+    const ws = FakeWebSocket.instances[0]
+    act(() => { ws._open() })
+
+    act(() => { result.current.sendWebcamKillHolder() })
+
+    expect(ws.sent).toHaveLength(0)
+  })
+
   it('sendInput não manda nada se o WS ainda não abriu', () => {
     const canvasRef = makeCanvasRef()
     const { result } = renderHook(() => useLiveSession({

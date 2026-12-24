@@ -13,6 +13,8 @@ const sendBrowseRemoteFolderMock = vi.fn()
 const abandonBrowseRemoteFolderMock = vi.fn()
 const sendClipboardGetFileMock = vi.fn()
 const sendClipboardGetSequenceMock = vi.fn()
+const sendWebcamControlMock = vi.fn()
+const sendWebcamKillHolderMock = vi.fn()
 const reconnectMock = vi.fn()
 let lastUseLiveSessionArgs = null
 
@@ -31,6 +33,8 @@ vi.mock('../hooks/useLiveSession', () => ({
       abandonBrowseRemoteFolder: abandonBrowseRemoteFolderMock,
       sendClipboardGetFile: sendClipboardGetFileMock,
       sendClipboardGetSequence: sendClipboardGetSequenceMock,
+      sendWebcamControl: sendWebcamControlMock,
+      sendWebcamKillHolder: sendWebcamKillHolderMock,
       reconnect: reconnectMock,
     }
   },
@@ -2263,5 +2267,51 @@ describe('LiveSessionWindow', () => {
     await act(async () => { await cleanupCb() })
 
     expect(window.electronAPI.reportCleanupProgress).toHaveBeenCalled()
+  })
+})
+
+describe('webcam — encerrar o programa que segura a câmera', () => {
+  function mostrarWebcam(mode = 'normal') {
+    render(<LiveSessionWindow />)
+    fireLiveSessionInit({ sessionId: 's1', machineId: 'm1', machineName: 'PC-CAIXA-02', mode, dashboardToken: 'tok', serverUrl: 'https://s.example.com' })
+    act(() => { lastUseLiveSessionArgs.onStatusChange('connected') })
+    fireEvent.click(screen.getByText('📷 Ver webcam'))
+  }
+  function fireWebcamStatus(msg) {
+    act(() => { lastUseLiveSessionArgs.onWebcamStatus(msg) })
+  }
+
+  it('mostra o holder e encerra pelo botão (com confirmação)', () => {
+    mostrarWebcam()
+    fireWebcamStatus({ type: 'webcam-status', state: 'in-use', holder: 'Zoom.exe', holderPid: '4321' })
+    expect(screen.getByText(/sendo usada por: Zoom\.exe/)).toBeInTheDocument()
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    fireEvent.click(screen.getByRole('button', { name: /Encerrar Zoom\.exe e tentar de novo/ }))
+    expect(confirmSpy).toHaveBeenCalled()
+    expect(sendWebcamKillHolderMock).toHaveBeenCalledTimes(1)
+    confirmSpy.mockRestore()
+  })
+
+  it('cancelar na confirmação não encerra nada', () => {
+    mostrarWebcam()
+    fireWebcamStatus({ type: 'webcam-status', state: 'in-use', holder: 'Zoom.exe', holderPid: '4321' })
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    fireEvent.click(screen.getByRole('button', { name: /Encerrar Zoom\.exe/ }))
+    expect(sendWebcamKillHolderMock).not.toHaveBeenCalled()
+    confirmSpy.mockRestore()
+  })
+
+  it('sem holderPid (processo não rastreável): mostra o aviso sem botão de encerrar', () => {
+    mostrarWebcam()
+    fireWebcamStatus({ type: 'webcam-status', state: 'in-use', holder: 'Microsoft.WindowsCamera', holderPid: null })
+    expect(screen.getByText(/sendo usada por: Microsoft\.WindowsCamera/)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Encerrar/ })).toBeNull()
+  })
+
+  it('em Shadow não oferece encerrar (só observação)', () => {
+    mostrarWebcam('shadow')
+    fireWebcamStatus({ type: 'webcam-status', state: 'in-use', holder: 'Zoom.exe', holderPid: '4321' })
+    expect(screen.getByText(/sendo usada por: Zoom\.exe/)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Encerrar/ })).toBeNull()
   })
 })

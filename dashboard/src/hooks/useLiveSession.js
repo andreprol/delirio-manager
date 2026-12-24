@@ -400,6 +400,19 @@ export function useLiveSession({ serverUrl, sessionId, dashboardToken, mode, can
     }
   }, [])
 
+  // sendWebcamKillHolder pede ao agent que encerre o programa que está segurando
+  // a câmera e reabra a captura. COM a trava de Normal (diferente de
+  // sendWebcamControl): encerrar um processo é ação de controle, não observação
+  // -- em Shadow nem é enviado (o relay e o companion também só aceitam em
+  // Normal). O agent re-detecta o holder e mata só ele; o painel não manda PID.
+  const sendWebcamKillHolder = useCallback(() => {
+    if (modeRef.current !== 'normal') return
+    const ws = wsRef.current
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'webcam-kill-holder' }))
+    }
+  }, [])
+
   const sendMouseEvent = useCallback((type, clientX, clientY, button) => {
     const canvas = canvasRef.current
     if (!canvas) return
@@ -509,5 +522,5 @@ export function useLiveSession({ serverUrl, sessionId, dashboardToken, mode, can
     sendInput({ type: 'clipboard-get-sequence', requestId: clipboardSequenceRequestIdRef.current })
   }, [sendInput])
 
-  return { sendInput, sendWebcamControl, sendMouseEvent, sendMouseWheel, sendKeyEvent, sendClipboardPaste, sendFileTransfer, sendFileDownload, sendListRemoteDir, sendBrowseRemoteFolder, abandonBrowseRemoteFolder, sendClipboardGetFile, sendClipboardGetSequence, reconnect }
+  return { sendInput, sendWebcamControl, sendWebcamKillHolder, sendMouseEvent, sendMouseWheel, sendKeyEvent, sendClipboardPaste, sendFileTransfer, sendFileDownload, sendListRemoteDir, sendBrowseRemoteFolder, abandonBrowseRemoteFolder, sendClipboardGetFile, sendClipboardGetSequence, reconnect }
 }

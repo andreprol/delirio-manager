@@ -129,7 +129,15 @@ export function LiveSessionWindow() {
   const webcamCanvasRef = useRef(null)
   const [webcamRequested, setWebcamRequested] = useState(false)
   const [webcamState, setWebcamState] = useState(null)
-  const handleWebcamStatus = useCallback((msg) => { setWebcamState(msg?.state || null) }, [])
+  // Quando a câmera está "in-use", o agent diz QUAL programa a segura (holder) e,
+  // se for um processo encerrável, o holderPid -- aí o painel oferece encerrá-lo.
+  const [webcamHolder, setWebcamHolder] = useState(null)
+  const [webcamHolderPid, setWebcamHolderPid] = useState(null)
+  const handleWebcamStatus = useCallback((msg) => {
+    setWebcamState(msg?.state || null)
+    setWebcamHolder(msg?.holder || null)
+    setWebcamHolderPid(msg?.holderPid || null)
+  }, [])
   const mediaRecorderRef = useRef(null)
   const recordingTimerRef = useRef(null)
   const startedAtRef = useRef(null)
@@ -582,7 +590,7 @@ export function LiveSessionWindow() {
     return () => { currentWaitingTokenRef.current = null }
   }, [])
 
-  const { sendInput, sendWebcamControl, sendMouseEvent, sendMouseWheel, sendKeyEvent, sendClipboardPaste, sendFileTransfer, sendFileDownload, sendListRemoteDir, sendBrowseRemoteFolder, abandonBrowseRemoteFolder, sendClipboardGetFile, sendClipboardGetSequence, reconnect } = useLiveSession({
+  const { sendInput, sendWebcamControl, sendWebcamKillHolder, sendMouseEvent, sendMouseWheel, sendKeyEvent, sendClipboardPaste, sendFileTransfer, sendFileDownload, sendListRemoteDir, sendBrowseRemoteFolder, abandonBrowseRemoteFolder, sendClipboardGetFile, sendClipboardGetSequence, reconnect } = useLiveSession({
     serverUrl: session?.serverUrl,
     sessionId: session?.sessionId,
     dashboardToken: session?.dashboardToken,
@@ -1718,12 +1726,31 @@ export function LiveSessionWindow() {
         </div>
       )}
       {webcamRequested && (webcamState === 'in-use' || webcamState === 'no-camera' || webcamState === 'error') && (
-        <div role="status" style={{ padding: '8px 16px', color: '#f59e0b', borderBottom: '1px solid #1e1e30' }}>
-          {webcamState === 'in-use'
-            ? 'A webcam dessa máquina já está sendo usada por outro programa.'
-            : webcamState === 'no-camera'
-              ? 'Nenhuma webcam encontrada nessa máquina.'
-              : 'Não foi possível abrir a webcam dessa máquina.'}
+        <div role="status" style={{ padding: '8px 16px', color: '#f59e0b', borderBottom: '1px solid #1e1e30', display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+          <span>
+            {webcamState === 'in-use'
+              ? (webcamHolder
+                  ? `A webcam dessa máquina está sendo usada por: ${webcamHolder}.`
+                  : 'A webcam dessa máquina já está sendo usada por outro programa.')
+              : webcamState === 'no-camera'
+                ? 'Nenhuma webcam encontrada nessa máquina.'
+                : 'Não foi possível abrir a webcam dessa máquina.'}
+          </span>
+          {webcamState === 'in-use' && webcamHolderPid && session?.mode === 'normal' && (
+            <button
+              type="button"
+              onClick={() => {
+                const alvo = webcamHolder || 'o programa'
+                const maquina = session?.machineName || session?.machineId || 'esta máquina'
+                if (window.confirm(`Encerrar ${alvo} em ${maquina} e tentar abrir a webcam de novo?\n\nIsso fecha esse programa na máquina do usuário.`)) {
+                  sendWebcamKillHolder()
+                }
+              }}
+              style={{ padding: '4px 10px', background: '#b91c1c', color: '#fff', border: 'none', borderRadius: 4, cursor: 'pointer', fontSize: 13, whiteSpace: 'nowrap' }}
+            >
+              Encerrar {webcamHolder || 'programa'} e tentar de novo
+            </button>
+          )}
         </div>
       )}
       <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', overflow: 'auto' }}>
