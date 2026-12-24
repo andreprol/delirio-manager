@@ -31,6 +31,11 @@ const webcamStopTimeout = 3 * time.Second
 // 10fps), desiste e avisa, em vez de retransmitir "on" congelado.
 const webcamMaxConsecutiveFailures = 30
 
+// webcamKillReleaseDelay: espera entre encerrar o holder e reabrir a câmera — o
+// SO não libera o dispositivo no mesmo instante do TerminateProcess. Var pra
+// zerar em teste.
+var webcamKillReleaseDelay = 600 * time.Millisecond
+
 // webcamGenMu garante no máximo UM capturer vivo por vez: cada geração do laço
 // (runGuarded) segura este mutex do antes-de-abrir até o depois-de-fechar, então
 // uma nova geração só começa a abrir a câmera depois que a anterior a fechou de
@@ -57,6 +62,33 @@ func applyWebcamControl(msgType, sessionID string, w frameWriter) {
 	case "webcam-stop":
 		stopWebcamForSession(sessionID)
 	}
+}
+
+// applyWebcamKillHolder encerra o programa que está segurando a câmera e reabre
+// a captura pra ESTA sessão. Chamado pelo comando "webcam-kill-holder" (só em
+// Normal, ver dispatchSessionControlInput) a pedido do operador. Segurança: o
+// agent RE-DETECTA o holder atual e mata só ele -- nunca um PID vindo do painel,
+// então o comando nunca vira "matar qualquer processo".
+func applyWebcamKillHolder(sessionID string, w frameWriter) {
+	name, pid, exePath := cameraHolderFn()
+	if pid == 0 {
+		logWarn("companion: webcam-kill-holder sem processo identificável pra encerrar")
+		writeWebcamStatusHolder(w, webcamStateInUse, "não identifiquei o programa que segura a câmera", name, 0)
+		return
+	}
+	logInfo(fmt.Sprintf("companion: webcam-kill-holder encerrando %q (pid %d) a pedido do operador", name, pid))
+	if err := killProcessFn(pid, exePath); err != nil {
+		logWarn(fmt.Sprintf("companion: não consegui encerrar %q (pid %d): %v", name, pid, err))
+		writeWebcamStatusHolder(w, webcamStateInUse, "não consegui encerrar "+name, name, pid)
+		return
+	}
+	// Reabre a câmera pra esta sessão após um tempinho pro SO liberar o
+	// dispositivo, sem bloquear o laço de input (o SO não libera no mesmo
+	// instante do TerminateProcess).
+	go func() {
+		time.Sleep(webcamKillReleaseDelay)
+		applyWebcamControl("webcam-start", sessionID, w)
+	}()
 }
 
 func startWebcam(sessionID string, w frameWriter) {
@@ -130,7 +162,7 @@ func (h *webcamHub) runGuarded() {
 	defer func() {
 		if r := recover(); r != nil {
 			logWarn(fmt.Sprintf("companion: panic na webcam recuperado, geração encerrada: %v", r))
-			h.failEnd(webcamStateError, "falha interna na captura")
+			h.failEnd(webcamStateError, "falha interna na captura", "", 0)
 		}
 	}()
 	h.run()
@@ -143,7 +175,9 @@ func (h *webcamHub) run() {
 	capturer, err := newWebcamCapturerFn()
 	if err != nil {
 		logWarn(fmt.Sprintf("companion: webcam não abriu: %v", err))
-		h.failEnd(webcamStateForError(err), errDetail(err))
+		state := webcamStateForError(err)
+		holder, pid := holderForState(state)
+		h.failEnd(state, errDetail(err), holder, pid)
 		return
 	}
 	logInfo("companion: webcam aberta")
@@ -172,7 +206,9 @@ func (h *webcamHub) run() {
 			if failures >= webcamMaxConsecutiveFailures {
 				logWarn(fmt.Sprintf("companion: webcam falhou %d vezes seguidas, encerrando: %v", failures, err))
 				capturer.Close()
-				h.failEnd(webcamStateForError(err), errDetail(err))
+				state := webcamStateForError(err)
+				holder, pid := holderForState(state)
+				h.failEnd(state, errDetail(err), holder, pid)
 				return
 			}
 			continue
@@ -249,7 +285,7 @@ func (h *webcamHub) endGeneration() {
 // failEnd encerra uma geração que FALHOU (não abriu, ou falhou em sequência).
 // Avisa os writers, limpa tudo e NÃO reabre — um webcam-start futuro reabre do
 // zero. A câmera já foi fechada (ou nunca abriu) antes de chamar.
-func (h *webcamHub) failEnd(state, detail string) {
+func (h *webcamHub) failEnd(state, detail, holder string, holderPid uint32) {
 	// Snapshot e limpeza no MESMO lock (antes era broadcast -> solta -> re-trava
 	// pra limpar): fecha a corrida de writer perdido em que um startWebcam entrava
 	// na janela, lia running==true, registrava o writer e era zerado sem status.
@@ -264,13 +300,27 @@ func (h *webcamHub) failEnd(state, detail string) {
 	h.mu.Unlock()
 	close(done)
 	for _, w := range writers {
-		writeWebcamStatus(w, state, detail)
+		writeWebcamStatusHolder(w, state, detail, holder, holderPid)
 	}
 }
 
+// holderForState busca quem segura a câmera, mas só quando o estado é "em uso"
+// (nos demais não há holder a reportar nem detecção a pagar).
+func holderForState(state string) (holder string, holderPid uint32) {
+	if state == webcamStateInUse {
+		h, p, _ := cameraHolderFn()
+		return h, p
+	}
+	return "", 0
+}
+
 func writeWebcamStatus(w frameWriter, state, detail string) {
+	writeWebcamStatusHolder(w, state, detail, "", 0)
+}
+
+func writeWebcamStatusHolder(w frameWriter, state, detail, holder string, holderPid uint32) {
 	deadline := time.Now().Add(liveSessionWriteTimeout)
-	_ = w.WriteMessageWithDeadline(websocket.TextMessage, webcamStatusMessage(state, detail), deadline)
+	_ = w.WriteMessageWithDeadline(websocket.TextMessage, webcamStatusMessageHolder(state, detail, holder, holderPid), deadline)
 }
 
 // errDetail devolve o texto do erro só para os estados "error"/genéricos — os

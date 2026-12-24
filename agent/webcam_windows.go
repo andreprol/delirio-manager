@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"strconv"
 )
 
 // Webcam no Acesso Remoto: o operador pede "ver webcam" e o companion captura
@@ -56,9 +57,22 @@ func webcamStateForError(err error) string {
 // webcamStatusMessage monta a mensagem de controle (texto JSON) enviada ao
 // painel. detail é opcional (texto livre de diagnóstico, nunca segredo).
 func webcamStatusMessage(state, detail string) []byte {
+	return webcamStatusMessageHolder(state, detail, "", 0)
+}
+
+// webcamStatusMessageHolder é webcamStatusMessage com o programa que segura a
+// câmera: holder (nome mostrado ao operador) e holderPid (0 = sem processo
+// rastreável, o painel não oferece encerrar). Usado só no estado "in-use".
+func webcamStatusMessageHolder(state, detail, holder string, holderPid uint32) []byte {
 	m := map[string]string{"type": "webcam-status", "state": state}
 	if detail != "" {
 		m["detail"] = detail
+	}
+	if holder != "" {
+		m["holder"] = holder
+	}
+	if holderPid != 0 {
+		m["holderPid"] = strconv.FormatUint(uint64(holderPid), 10)
 	}
 	raw, _ := json.Marshal(m)
 	return raw

@@ -16,7 +16,7 @@ const (
 	ServiceName        = "DelirioAgent"
 	ServiceDisplayName = "Delirio Manager Agent"
 	ServiceDescription = "Agente de monitoramento Delirio Tropical. Coleta metricas do sistema e executa comandos remotos autorizados pelo servidor central."
-	Version            = "1.10.20" // Acesso Remoto: controle de janela elevada (adminControl) -- detecção de integridade no serviço SYSTEM + gate com reconfirmação atômica da desktop Default (anti-TOCTOU de UAC) + webcam hub com recover no panic de captura
+	Version            = "1.10.21" // Acesso Remoto: identifica o programa que segura a webcam (ConsentStore) e deixa o operador encerrá-lo (webcam-kill-holder, Normal-only, re-detecta e mata só o holder atual)
 )
 
 func main() {

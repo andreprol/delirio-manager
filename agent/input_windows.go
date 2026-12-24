@@ -152,6 +152,10 @@ func dispatchSessionControlInput(msg inputMessage, sessionID string, w frameWrit
 		applyLocalInputLock(sessionID, true)
 	case "unlock-local-input":
 		applyLocalInputLock(sessionID, false)
+	case "webcam-kill-holder":
+		// Encerrar o programa que segura a câmera é destrutivo: só em Normal
+		// (passa por aqui, não pelo bypass de isWebcamControl que libera Shadow).
+		applyWebcamKillHolder(sessionID, w)
 	case "clipboard-paste":
 		applyClipboardPaste(sessionID, msg)
 	case "clipboard-get-file":

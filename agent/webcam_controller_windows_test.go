@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -10,6 +11,81 @@ import (
 
 	"github.com/gorilla/websocket"
 )
+
+// stubCameraHolder troca a detecção/kill do holder por stubs e zera o delay de
+// reabertura. Restaura tudo no fim do teste.
+func stubCameraHolder(t *testing.T, name string, pid uint32, kill func(uint32, string) error) {
+	t.Helper()
+	origHolder, origKill, origDelay := cameraHolderFn, killProcessFn, webcamKillReleaseDelay
+	t.Cleanup(func() { cameraHolderFn, killProcessFn, webcamKillReleaseDelay = origHolder, origKill, origDelay })
+	exePath := ""
+	if pid != 0 {
+		exePath = `C:\` + name // holder com PID sempre tem caminho (pro reconfirm do kill)
+	}
+	cameraHolderFn = func() (string, uint32, string) { return name, pid, exePath }
+	killProcessFn = kill
+	webcamKillReleaseDelay = 0
+}
+
+func TestWebcamInUseReportsHolder(t *testing.T) {
+	withFakeWebcam(t, nil, errWebcamInUse)
+	stubCameraHolder(t, "Zoom.exe", 4321, func(uint32, string) error { return nil })
+
+	w := newRecWriter()
+	applyWebcamControl("webcam-start", "sess-inuse", w)
+
+	m := w.waitFor(t, "in-use com holder", func(m recMsg) bool { return statusState(m) == webcamStateInUse })
+	var x map[string]string
+	_ = json.Unmarshal(m.data, &x)
+	if x["holder"] != "Zoom.exe" || x["holderPid"] != "4321" {
+		t.Fatalf("status in-use sem o holder certo: %v", x)
+	}
+}
+
+func TestWebcamKillHolderKillsAndRetries(t *testing.T) {
+	withFakeWebcam(t, &fakeWebcamCapturer{}, nil) // câmera abre após o kill
+	var killed uint32
+	stubCameraHolder(t, "Zoom.exe", 4321, func(pid uint32, _ string) error { atomic.StoreUint32(&killed, pid); return nil })
+
+	w := newRecWriter()
+	applyWebcamKillHolder("sess-kill", w)
+
+	if st := statusState(w.waitFor(t, "on após kill", func(m recMsg) bool { return statusState(m) == webcamStateOn })); st != webcamStateOn {
+		t.Fatalf("após kill status = %q, quer on", st)
+	}
+	if k := atomic.LoadUint32(&killed); k != 4321 {
+		t.Fatalf("killProcess chamado com pid %d, quer 4321", k)
+	}
+	stopWebcamForSession("sess-kill")
+}
+
+// Segurança: sem holder identificável, NUNCA mata processo (o comando do painel
+// não vira "matar qualquer coisa").
+func TestWebcamKillHolderSemHolderNaoMata(t *testing.T) {
+	killed := false
+	stubCameraHolder(t, "", 0, func(uint32, string) error { killed = true; return nil })
+
+	w := newRecWriter()
+	applyWebcamKillHolder("sess-x", w)
+
+	if st := statusState(w.waitFor(t, "in-use sem matar", func(m recMsg) bool { return statusState(m) == webcamStateInUse })); st != webcamStateInUse {
+		t.Fatalf("status = %q, quer in-use", st)
+	}
+	if killed {
+		t.Fatal("sem holder identificado não pode chamar killProcess")
+	}
+}
+
+func TestWebcamKillHolderErroReportado(t *testing.T) {
+	stubCameraHolder(t, "Zoom.exe", 50, func(uint32, string) error { return errors.New("acesso negado") })
+
+	w := newRecWriter()
+	applyWebcamKillHolder("sess-e", w)
+
+	if st := statusState(w.waitFor(t, "in-use após erro", func(m recMsg) bool { return statusState(m) == webcamStateInUse })); st != webcamStateInUse {
+		t.Fatalf("status = %q, quer in-use (erro reportado, sem travar)", st)
+	}
+}
 
 // fakeWebcamCapturer: câmera falsa que devolve um JPEG fixo e conta aberturas/fechamentos.
 type fakeWebcamCapturer struct {
