@@ -71,10 +71,16 @@ kill é Normal-only por design.
 confirm); nada muda no comportamento existente sem isso. Afeta só o caminho de
 "webcam em uso" do Acesso Remoto.
 
-## Deploy — ADIADO
+## Deploy
 
-Encerrar processo em máquina de loja é destrutivo e **não dá pra validar
-ponta a ponta sem André operando o Acesso Remoto** numa máquina com câmera real
-em uso. Agent 1.10.21 commitado e buildado, dashboard commitado; **não** foi
-feito release fleet-wide. Validação real + deploy (canário numa BOH antes de
-frota) ficam com André.
+- **Dashboard v1.0.149 — LIBERADO** (`release:auto`, installer + latest.yml nas
+  2 VMs HA). Seguro mesmo com a frota em agent antigo: sem `holderPid` no
+  `webcam-status`, o botão de encerrar nunca aparece e a UI fica igual à de
+  antes (degradação graciosa). Clientes instalados auto-atualizam na próxima
+  abertura.
+- **Agent 1.10.21 — NÃO deployado.** Encerrar processo em máquina de loja é
+  destrutivo e **não dá pra validar ponta a ponta sem André operando o Acesso
+  Remoto** numa máquina com câmera real em uso. O botão só vira funcional depois
+  que uma máquina roda 1.10.21. Validação real + deploy (canário numa BOH antes
+  da frota) ficam com André. Commitado e buildado, fora do feed de auto-update.
+- Nada foi enviado ao GitHub (`git push`): 5 commits da sessão aguardam o André.
