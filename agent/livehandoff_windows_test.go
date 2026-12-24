@@ -29,6 +29,10 @@ type fakeLiveEnv struct {
 	released  []string // tirada do SYSTEM depois de troca
 	relUser   []string // tirada do companion do usuário depois de troca
 	sysLost   map[string]bool
+	// fgElevated/fgKnown: resposta de foregroundElevated (janela elevada em
+	// foco). Default fgKnown=false pra não afetar os testes antigos.
+	fgElevated bool
+	fgKnown    bool
 	// ended: sessão que o companion dono responde não ter mais.
 	ended     map[string]bool
 	queries   int
@@ -64,7 +68,8 @@ func (f *fakeLiveEnv) env() liveEnv {
 			f.toUsr = append(f.toUsr, m)
 			return f.userErr
 		},
-		systemHas: func(sid string) bool { return !f.sysLost[sid] },
+		systemHas:          func(sid string) bool { return !f.sysLost[sid] },
+		foregroundElevated: func() (bool, bool) { return f.fgElevated, f.fgKnown },
 		ownerHas: func(owner liveOwner, sid string) (bool, bool) {
 			f.queries++
 			f.asked = append(f.asked, owner)
@@ -88,22 +93,209 @@ func ownerOf(h *liveHandoffState, sid string) liveOwner {
 
 func TestDesiredOwner(t *testing.T) {
 	cases := []struct {
-		name                 string
-		alive, locked, known bool
-		current, want        liveOwner
+		name                           string
+		alive, locked, known, elevated bool
+		current, want                  liveOwner
 	}{
-		{"companion do usuário morto vai pro SYSTEM", false, false, true, ownerUser, ownerSystem},
-		{"bloqueada vai pro SYSTEM", true, true, true, ownerUser, ownerSystem},
-		{"desbloqueada volta pro usuário", true, false, true, ownerSystem, ownerUser},
-		{"bloqueio desconhecido não move", true, false, false, ownerSystem, ownerSystem},
-		{"bloqueio desconhecido sem dono vai pro usuário", true, false, false, ownerNone, ownerUser},
+		{"companion do usuário morto vai pro SYSTEM", false, false, true, false, ownerUser, ownerSystem},
+		{"bloqueada vai pro SYSTEM", true, true, true, false, ownerUser, ownerSystem},
+		{"desbloqueada volta pro usuário", true, false, true, false, ownerSystem, ownerUser},
+		{"bloqueio desconhecido não move", true, false, false, false, ownerSystem, ownerSystem},
+		{"bloqueio desconhecido sem dono vai pro usuário", true, false, false, false, ownerNone, ownerUser},
+		{"janela elevada em foco vai pro SYSTEM (adminControl)", true, false, true, true, ownerUser, ownerSystem},
+		{"janela elevada mas bloqueada é winlogon, não adminControl", true, true, true, true, ownerUser, ownerSystem},
+		{"janela média volta pro usuário", true, false, true, false, ownerSystem, ownerUser},
+		{"elevada com bloqueio desconhecido não move dono atual", true, false, false, true, ownerUser, ownerUser},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if got := desiredOwner(c.alive, c.locked, c.known, c.current); got != c.want {
+			if got := desiredOwner(c.alive, c.locked, c.known, c.elevated, c.current); got != c.want {
 				t.Errorf("got %v, want %v", got, c.want)
 			}
 		})
+	}
+}
+
+func TestRouteWantsSystemForElevation(t *testing.T) {
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	normal := func() *liveRoute { return &liveRoute{msg: handoffMsg("s1")} } // Mode "normal"
+	shadow := func() *liveRoute {
+		r := &liveRoute{msg: handoffMsg("s1")}
+		r.msg.Mode = "shadow"
+		return r
+	}
+
+	// Elevada + Normal + leitura conhecida: quer SYSTEM e arma a carência.
+	r := normal()
+	if !routeWantsSystemForElevation(r, liveState{now: now, fgElevated: true, fgKnown: true}) {
+		t.Fatal("elevada+Normal deveria querer SYSTEM")
+	}
+	if !r.elevatedUntil.After(now) {
+		t.Fatal("deveria armar carência no futuro")
+	}
+
+	// Logo depois, foco virou média mas dentro da carência: mantém SYSTEM.
+	if !routeWantsSystemForElevation(r, liveState{now: now.Add(2 * time.Second), fgElevated: false, fgKnown: true}) {
+		t.Fatal("dentro da carência deveria manter SYSTEM")
+	}
+	// Passada a carência, foco média: solta pro usuário.
+	if routeWantsSystemForElevation(r, liveState{now: now.Add(adminControlGrace + time.Second), fgElevated: false, fgKnown: true}) {
+		t.Fatal("passada a carência, foco médio deveria soltar")
+	}
+
+	// Shadow nunca injeta input: nunca vai pro SYSTEM por elevação.
+	if routeWantsSystemForElevation(shadow(), liveState{now: now, fgElevated: true, fgKnown: true}) {
+		t.Fatal("Shadow não pode ir pro SYSTEM por elevação")
+	}
+	// Leitura incerta (fgKnown=false) sem carência prévia: não liga.
+	if routeWantsSystemForElevation(normal(), liveState{now: now, fgElevated: true, fgKnown: false}) {
+		t.Fatal("leitura incerta não deve ligar a elevação")
+	}
+}
+
+func TestLiveRouterElevatedForegroundHandoff(t *testing.T) {
+	t0 := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	f := newFakeLiveEnv() // alive, desbloqueado, lockKnown
+	var h liveHandoffState
+	h.track(handoffMsg("s1"), ownerUser, 1, t0)
+
+	// Janela elevada em foco: passa pro SYSTEM em adminControl.
+	f.fgElevated, f.fgKnown = true, true
+	h.tick(f.env(), t0)
+	if len(f.toSys) != 1 {
+		t.Fatalf("elevada deveria mandar 1 pro SYSTEM, veio %d", len(f.toSys))
+	}
+	if !f.toSys[0].AdminControl || f.toSys[0].RequireWinlogon {
+		t.Errorf("troca por elevação = %+v, want AdminControl sem RequireWinlogon", f.toSys[0])
+	}
+	if ownerOf(&h, "s1") != ownerSystem {
+		t.Fatal("dono deveria ser SYSTEM depois da troca")
+	}
+
+	// Foco voltou a ser janela média: dentro da carência, não volta ainda.
+	f.fgElevated = false
+	h.tick(f.env(), t0.Add(1*time.Second))
+	if len(f.toUsr) != 0 {
+		t.Fatalf("dentro da carência não deveria voltar pro usuário, veio %d", len(f.toUsr))
+	}
+
+	// Passada carência (e cooldown): volta pro companion do usuário.
+	h.tick(f.env(), t0.Add(adminControlGrace+liveMoveCooldown+time.Second))
+	if len(f.toUsr) != 1 || ownerOf(&h, "s1") != ownerUser {
+		t.Fatalf("passada a carência deveria voltar pro usuário: toUsr=%d owner=%v", len(f.toUsr), ownerOf(&h, "s1"))
+	}
+}
+
+func TestUserForegroundWindowElevatedReadsIntegrityInService(t *testing.T) {
+	origSend, origPID := sendPipeRequestFn, pidIntegrityElevatedFn
+	defer func() { sendPipeRequestFn, pidIntegrityElevatedFn = origSend, origPID }()
+
+	// Companion do usuário devolve só o PID; o serviço lê a integridade dele.
+	var gotPID uint32
+	sendPipeRequestFn = func(msg pipeMessage, _ time.Duration) (pipeMessage, error) {
+		if msg.Type != "foreground-elevated" {
+			t.Fatalf("tipo de pipe inesperado: %q", msg.Type)
+		}
+		return pipeMessage{RequestID: msg.RequestID, ForegroundPID: 4321}, nil
+	}
+	pidIntegrityElevatedFn = func(pid uint32) (bool, bool) {
+		gotPID = pid
+		return true, true
+	}
+	if elevated, known := userForegroundWindowElevated(); !elevated || !known {
+		t.Fatalf("esperava (true,true), veio (%v,%v)", elevated, known)
+	}
+	if gotPID != 4321 {
+		t.Fatalf("serviço devia ler a integridade do PID 4321, leu %d", gotPID)
+	}
+
+	// Pipe falhou: não lê integridade, não troca de dono.
+	pidIntegrityElevatedFn = func(uint32) (bool, bool) {
+		t.Fatal("não deve ler integridade quando a pipe falha")
+		return false, false
+	}
+	sendPipeRequestFn = func(pipeMessage, time.Duration) (pipeMessage, error) {
+		return pipeMessage{}, errors.New("pipe caiu")
+	}
+	if elevated, known := userForegroundWindowElevated(); elevated || known {
+		t.Fatalf("pipe falhou devia dar (false,false), veio (%v,%v)", elevated, known)
+	}
+}
+
+func TestCompanionQueryForegroundElevatedReturnsPID(t *testing.T) {
+	orig := foregroundWindowPIDFn
+	defer func() { foregroundWindowPIDFn = orig }()
+	foregroundWindowPIDFn = func() uint32 { return 777 }
+
+	resp, ok := companionQueryPipeMessage(pipeMessage{Type: "foreground-elevated", RequestID: "r1"})
+	if !ok {
+		t.Fatal("foreground-elevated devia ser tratado")
+	}
+	if resp.ForegroundPID != 777 {
+		t.Fatalf("devia devolver o PID 777, veio %d", resp.ForegroundPID)
+	}
+}
+
+func TestLiveRouterWinlogonUnlockWithElevatedGoesViaUser(t *testing.T) {
+	t0 := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	f := newFakeLiveEnv()
+	var h liveHandoffState
+	h.track(handoffMsg("s1"), ownerUser, 1, t0)
+
+	// Bloqueia: vai pro SYSTEM em winlogon (sem adminControl).
+	f.locked = true
+	h.tick(f.env(), t0)
+	if len(f.toSys) != 1 || f.toSys[0].AdminControl {
+		t.Fatalf("bloqueio deveria ir pro SYSTEM winlogon: toSys=%+v", f.toSys)
+	}
+	if ownerOf(&h, "s1") != ownerSystem {
+		t.Fatal("dono deveria ser SYSTEM (winlogon)")
+	}
+
+	// Desbloqueia COM janela elevada em foco: NÃO pode ficar presa no SYSTEM
+	// winlogon (gate winlogon bloquearia, winlogonGuard mataria) -- volta pro
+	// companion do usuário primeiro.
+	f.locked = false
+	f.fgElevated, f.fgKnown = true, true
+	t1 := t0.Add(liveMoveCooldown + time.Second)
+	h.tick(f.env(), t1)
+	if len(f.toUsr) != 1 || ownerOf(&h, "s1") != ownerUser {
+		t.Fatalf("desbloqueio com elevada deveria voltar pro usuário: toUsr=%d owner=%v", len(f.toUsr), ownerOf(&h, "s1"))
+	}
+
+	// Janela elevada persistindo: tick seguinte re-handoffa User->System em
+	// adminControl (troca de dono limpa, sem transição de sabor no mesmo dono).
+	t2 := t1.Add(liveMoveCooldown + time.Second)
+	h.tick(f.env(), t2)
+	if len(f.toSys) != 2 || !f.toSys[1].AdminControl {
+		t.Fatalf("elevada persistindo deveria re-handoffar pro SYSTEM adminControl: toSys=%+v", f.toSys)
+	}
+}
+
+func TestSystemCompanionHandoffAdminControl(t *testing.T) {
+	m := mockSystemCompanion(t)
+	m.userOn = true // desbloqueada, logada: controle de janela elevada
+	var s systemCompanionState
+	s.sessions = map[string]struct{}{}
+
+	msg := handoffMsg("s1")
+	msg.AdminControl = true
+	if err := s.handoffLiveSession(msg, func() bool { return true }); err != nil {
+		t.Fatalf("troca adminControl falhou: %v", err)
+	}
+	if got := m.sent[0].msg; !got.AdminControl || got.RequireWinlogon {
+		t.Errorf("adminControl = %+v, want AdminControl sem RequireWinlogon", got)
+	}
+	if !s.owns("s1") {
+		t.Error("SYSTEM deveria ser dono da sessão adminControl")
+	}
+
+	// AdminControl sem usuário logado não faz sentido: recusado.
+	m.userOn = false
+	msg2 := handoffMsg("s2")
+	msg2.AdminControl = true
+	if err := s.handoffLiveSession(msg2, func() bool { return true }); err == nil {
+		t.Error("adminControl sem usuário logado deveria ser recusado")
 	}
 }
 
@@ -419,6 +611,33 @@ func TestSystemInputAllowed(t *testing.T) {
 	}
 }
 
+func TestSystemAdminInputAllowed(t *testing.T) {
+	p := mockSystemPredicate(t)
+	cases := []struct {
+		name    string
+		desktop string
+		hasUser bool
+		ok      bool
+	}{
+		{"janela elevada na área de trabalho", "Default", true, true},
+		{"secure desktop (UAC/Ctrl+Alt+Del) fica de fora", "Winlogon", true, false},
+		{"Default sem usuário logado", "Default", false, false},
+		{"protetor de tela fica de fora", "Screen-saver", true, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			p.desktop, p.hasUser = c.desktop, c.hasUser
+			if err := systemAdminInputAllowed(); (err == nil) != c.ok {
+				t.Errorf("err = %v, want ok=%v", err, c.ok)
+			}
+		})
+	}
+	p.desktop, p.desktopErr = "", errors.New("acesso negado")
+	if systemAdminInputAllowed() == nil {
+		t.Error("erro lendo a desktop tem que barrar")
+	}
+}
+
 func TestCompanionStartLiveSessionRequireWinlogon(t *testing.T) {
 	setSystemModeForTest(t, true)
 	origStart, origMark, origActive := startLiveSessionFn, markLiveSessionWinlogonOnlyFn, isLiveSessionActiveFn
@@ -467,6 +686,34 @@ func TestCompanionStartLiveSessionRequireWinlogon(t *testing.T) {
 	startLiveSessionFn = func(string, string, string, string, bool) bool { return false }
 	if resp := handleCompanionPipeMessage(msg, cfg); !isLiveSessionAlreadyActive(errors.New(resp.Error)) {
 		t.Errorf("resp = %+v, want erro de sessão já ativa", resp)
+	}
+}
+
+func TestCompanionStartLiveSessionAdminControl(t *testing.T) {
+	setSystemModeForTest(t, true)
+	origStart, origWin, origAdmin, origActive := startLiveSessionFn, markLiveSessionWinlogonOnlyFn, markLiveSessionAdminControlFn, isLiveSessionActiveFn
+	t.Cleanup(func() {
+		startLiveSessionFn, markLiveSessionWinlogonOnlyFn, markLiveSessionAdminControlFn, isLiveSessionActiveFn = origStart, origWin, origAdmin, origActive
+	})
+	startLiveSessionFn = func(string, string, string, string, bool) bool { return true }
+	var winMarked, adminMarked []string
+	markLiveSessionWinlogonOnlyFn = func(sid string) { winMarked = append(winMarked, sid) }
+	markLiveSessionAdminControlFn = func(sid string) { adminMarked = append(adminMarked, sid) }
+	isLiveSessionActiveFn = func(string) bool { return false }
+
+	cfg := &Config{ServerURL: "https://real.test"}
+	// adminControl NÃO passa por RequireWinlogon: não consulta a desktop, não
+	// liga o winlogonGuard, só marca a sessão adminControl.
+	msg := pipeMessage{Type: "start-live-session", RequestID: "r1", SessionID: "s1", Mode: "normal", AdminControl: true}
+	resp := handleCompanionPipeMessage(msg, cfg)
+	if resp.Error != "" {
+		t.Fatalf("adminControl recusado: %+v", resp)
+	}
+	if len(adminMarked) != 1 || adminMarked[0] != "s1" {
+		t.Errorf("adminControl marcado = %v, want [s1]", adminMarked)
+	}
+	if len(winMarked) != 0 {
+		t.Errorf("adminControl não pode ser marcado winlogonOnly: %v", winMarked)
 	}
 }
 

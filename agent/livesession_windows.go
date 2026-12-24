@@ -42,6 +42,13 @@ type liveSessionHandle struct {
 	// logoff/reinício (livehandoff_windows.go). Input só com a desktop
 	// Winlogon ativa -- ver withActiveDesktopIfSessionZero.
 	winlogonOnly bool
+	// adminControl: sessão passada do companion do usuário pro SYSTEM porque
+	// há janela ELEVADA em foco na área de trabalho do usuário logado
+	// (livehandoff_windows.go). Diferente de winlogonOnly: a máquina está
+	// desbloqueada e logada, e o input SYSTEM é liberado na desktop Default/
+	// Winlogon -- ver systemAdminInputAllowed / withActiveDesktopIfSessionZero.
+	// Só no modo Normal.
+	adminControl bool
 }
 
 // markLiveSessionWinlogonOnlyFn: indireção testável.
@@ -64,6 +71,30 @@ func isWinlogonOnlySession(sessionID string) bool {
 	defer liveSessionsMu.Unlock()
 	h, ok := liveSessions[sessionID]
 	return ok && h.winlogonOnly
+}
+
+// markLiveSessionAdminControlFn: indireção testável.
+var markLiveSessionAdminControlFn = markLiveSessionAdminControl
+
+// markLiveSessionAdminControl marca a sessão como trocada pro SYSTEM por
+// janela elevada em foco (controle de janela elevada na área de trabalho do
+// usuário logado).
+func markLiveSessionAdminControl(sessionID string) {
+	liveSessionsMu.Lock()
+	defer liveSessionsMu.Unlock()
+	if h, ok := liveSessions[sessionID]; ok {
+		h.adminControl = true
+	}
+}
+
+// isAdminControlSessionFn: indireção testável de isAdminControlSession.
+var isAdminControlSessionFn = isAdminControlSession
+
+func isAdminControlSession(sessionID string) bool {
+	liveSessionsMu.Lock()
+	defer liveSessionsMu.Unlock()
+	h, ok := liveSessions[sessionID]
+	return ok && h.adminControl
 }
 
 // isLiveSessionActiveFn: indireção testável de isLiveSessionActive.

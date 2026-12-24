@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -251,6 +252,35 @@ func withActiveDesktop(fn func() error) error {
 	return fn()
 }
 
+// withActiveDesktopNamedFn: indireção testável de withActiveDesktopNamed.
+var withActiveDesktopNamedFn = withActiveDesktopNamed
+
+// withActiveDesktopNamed é como withActiveDesktop, mas confirma que a desktop
+// EFETIVAMENTE anexada se chama wantName e recusa fn() caso contrário -- o nome
+// é lido do MESMO handle anexado (readName=true), ATÔMICO com o anexo (a thread
+// está presa em LockOSThread). Fecha a TOCTOU do caminho adminControl: o gate
+// (systemAdminInputAllowed) lê o nome numa abertura separada e com cache de
+// 250ms, então por até ~250ms ele ainda diria "Default" se um UAC/secure
+// desktop surgisse no meio -- e o SendInput cairia no secure desktop (um clique
+// no "Sim" do UAC = elevação silenciosa). Aqui o nome é reconferido imediata e
+// atomicamente antes do SendInput, nunca confiando só no pré-check cacheado.
+func withActiveDesktopNamed(wantName string, fn func() error) error {
+	if err := ensureInteractiveWindowStationFn(); err != nil {
+		return err
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	att, err := attachThreadToInputDesktop(true)
+	if err != nil {
+		return err
+	}
+	defer att.detach()
+	if !strings.EqualFold(att.name, wantName) {
+		return fmt.Errorf("sessiondesktop: desktop anexada é %q, não %q -- input recusado", att.name, wantName)
+	}
+	return fn()
+}
+
 // restoreDesktopWarned: throttle do aviso de detach (1x por processo).
 var restoreDesktopWarned atomic.Bool
 
@@ -328,9 +358,23 @@ func withActiveDesktopIfSessionZero(sessionID string, fn func() error) error {
 		// Companion SYSTEM: input só na tela do Windows (bloqueio, login,
 		// saindo/reiniciando), nunca na área de trabalho do usuário nem no
 		// UAC/Ctrl+Alt+Del com a máquina desbloqueada -- ver
-		// systemInputAllowed (companion.go).
-		if err := systemInputAllowedCachedFn(); err != nil {
+		// systemInputAllowed (companion.go). EXCEÇÃO: sessão adminControl
+		// (janela elevada em foco, modo Normal) libera input na desktop
+		// Default via systemAdminInputAllowed (secure desktop/UAC segue fora).
+		admin := isAdminControlSessionFn(sessionID)
+		gate := systemInputAllowedCachedFn
+		if admin {
+			gate = systemAdminInputAllowedCachedFn
+		}
+		if err := gate(); err != nil {
 			return fmt.Errorf("input bloqueado no companion SYSTEM: %w", err)
+		}
+		if admin {
+			// TOCTOU: o gate confere o nome da desktop com cache de 250ms;
+			// aqui reconfirma, ATÔMICO com o anexo, que a desktop é a Default
+			// antes do SendInput -- se um UAC/secure desktop surgiu no meio,
+			// recusa em vez de injetar nele (secure desktop fica de fora).
+			return withActiveDesktopNamedFn("Default", fn)
 		}
 	}
 	return withActiveDesktopFn(fn)

@@ -37,10 +37,22 @@ type pipeMessage struct {
 	// (livehandoff_windows.go) -- o companion SYSTEM só aceita com a desktop
 	// Winlogon ativa (saindo/reiniciando/atualizando), nunca a do usuário.
 	RequireWinlogon bool `json:"requireWinlogon,omitempty"`
+	// AdminControl: troca do companion do usuário pro SYSTEM porque há janela
+	// ELEVADA (alta integridade) em foco na área de trabalho do usuário logado
+	// -- o companion do usuário (integridade média) não injeta nela (UIPI).
+	// Diferente de RequireWinlogon (tela de login/bloqueio): aqui a máquina
+	// está desbloqueada e logada, e o input SYSTEM é liberado só na desktop
+	// Default (ver systemAdminInputAllowed). Só no modo Normal.
+	AdminControl bool `json:"adminControl,omitempty"`
 	// Active: resposta de "live-session-active" -- o companion ainda tem a
 	// sessão (goroutine rodando, mesmo reconectando)? nil = companion que
 	// não conhece a pergunta (não dá pra concluir nada).
 	Active *bool `json:"active,omitempty"`
+	// ForegroundPID: resposta de "foreground-elevated" -- o PID da janela em
+	// foco na sessão do companion do usuário. O serviço (SYSTEM) lê a
+	// integridade desse PID; o companion médio não lê token de processo
+	// elevado. 0 = sem foreground.
+	ForegroundPID uint32 `json:"foregroundPid,omitempty"`
 }
 
 // pipeDialRetryInterval é o intervalo entre tentativas de conexão em

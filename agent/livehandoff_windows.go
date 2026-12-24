@@ -116,6 +116,18 @@ type liveRoute struct {
 	noneSince time.Time
 	// settledUntil: fim do liveMoveCooldown da última troca.
 	settledUntil time.Time
+	// elevatedUntil: carência do adminControl. Depois da última leitura de
+	// janela elevada em foco, a sessão fica no SYSTEM até aqui -- evita piscar
+	// quando o foco passa rápido por uma janela média (menu, alt-tab) entre
+	// duas elevadas. Ver routeWantsSystemForElevation.
+	elevatedUntil time.Time
+	// systemAdmin: quando owner == ownerSystem, qual sabor -- adminControl
+	// (janela elevada, input liberado) ou winlogon (tela de login/bloqueio).
+	// Usado por planSystemFlavor pra NÃO tentar elevar uma sessão que está no
+	// SYSTEM por bloqueio no mesmo dono (o winlogonGuard mataria e o gate
+	// winlogon bloquearia) -- ela volta pro usuário primeiro e re-eleva como
+	// troca de dono limpa.
+	systemAdmin bool
 }
 
 // liveHandoffState: rotas das sessões ao vivo abertas pelo serviço.
@@ -139,6 +151,10 @@ type liveEnv struct {
 	toUser func(msg pipeMessage) error
 	// systemHas: o companion SYSTEM ainda tem a sessão (processo vivo)?
 	systemHas func(sessionID string) bool
+	// foregroundElevated: a janela em foco na sessão do companion do usuário é
+	// elevada (alta integridade)? known=false não troca de dono. Consultado
+	// sem h.mu (pipe pro companion do usuário) -- ver plan.
+	foregroundElevated func() (elevated, known bool)
 	// stopUser encerra a sessão no companion do usuário na hora (stop do
 	// dashboard que chegou no meio de uma troca).
 	stopUser func(sessionID string)
@@ -180,7 +196,7 @@ func (h *liveHandoffState) isCurrent(r *liveRoute) bool {
 
 // desiredOwner: quem deve atender agora. Estado de bloqueio desconhecido
 // (erro ao ler) não move nada que já está atendido.
-func desiredOwner(userAlive, locked, lockKnown bool, current liveOwner) liveOwner {
+func desiredOwner(userAlive, locked, lockKnown, elevated bool, current liveOwner) liveOwner {
 	switch {
 	case !userAlive:
 		return ownerSystem
@@ -188,9 +204,33 @@ func desiredOwner(userAlive, locked, lockKnown bool, current liveOwner) liveOwne
 		return current
 	case lockKnown && locked:
 		return ownerSystem
+	case elevated:
+		// Desbloqueada e logada, mas janela ELEVADA em foco: só o companion
+		// SYSTEM injeta nela (acima do UIPI). adminControl.
+		return ownerSystem
 	default:
 		return ownerUser
 	}
+}
+
+// adminControlGrace: depois da última leitura de janela elevada em foco, a
+// sessão fica no companion SYSTEM por este tempo -- evita piscar quando o foco
+// passa rápido por uma janela média (menu, alt-tab) entre duas elevadas.
+const adminControlGrace = 8 * time.Second
+
+// routeWantsSystemForElevation: a rota quer o companion SYSTEM por janela
+// elevada em foco? Só no modo Normal. Atualiza a carência (elevatedUntil) com
+// h.mu (planRoute). Leitura incerta (fgKnown=false) não liga nem desliga,
+// só deixa a carência vigente decair.
+func routeWantsSystemForElevation(r *liveRoute, st liveState) bool {
+	if r.msg.Mode != liveSessionNormalMode || !st.fgKnown {
+		return !r.elevatedUntil.IsZero() && st.now.Before(r.elevatedUntil)
+	}
+	if st.fgElevated {
+		r.elevatedUntil = st.now.Add(adminControlGrace)
+		return true
+	}
+	return st.now.Before(r.elevatedUntil)
 }
 
 type liveMove struct {
@@ -198,6 +238,9 @@ type liveMove struct {
 	from    liveOwner
 	to      liveOwner
 	userGen uint64
+	// adminControl: a troca pro SYSTEM é por janela elevada (não tela de
+	// login/bloqueio) -- vira msg.AdminControl (ver run).
+	adminControl bool
 }
 
 // plan decide as trocas deste tick, com h.mu (o estado dos companions é
@@ -209,12 +252,19 @@ func (h *liveHandoffState) plan(env liveEnv, now time.Time) []liveMove {
 	for _, sid := range h.systemOwned() {
 		systemHas[sid] = env.systemHas(sid)
 	}
+	// foregroundElevated é pipe pro companion do usuário -- consultado SEM
+	// h.mu (como systemHas) e só com sessão aberta (senão seria uma ida à
+	// pipe a cada tick com a frota ociosa).
+	var fgElevated, fgKnown bool
+	if h.hasRoutes() {
+		fgElevated, fgKnown = env.foregroundElevated()
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if len(h.routes) == 0 {
 		return nil
 	}
-	st := liveState{now: now, systemHas: systemHas}
+	st := liveState{now: now, systemHas: systemHas, fgElevated: fgElevated, fgKnown: fgKnown}
 	st.gen, st.alive = env.userCompanion()
 	st.locked, st.lockKnown = env.consoleLock()
 	var moves []liveMove
@@ -236,6 +286,9 @@ type liveState struct {
 	alive             bool
 	locked, lockKnown bool
 	systemHas         map[string]bool
+	// fgElevated/fgKnown: janela elevada em foco na sessão do companion do
+	// usuário (adminControl). fgKnown=false = leitura falhou, não troca dono.
+	fgElevated, fgKnown bool
 }
 
 // lostByOwner: o companion dono da rota não tem mais a sessão -- o SYSTEM
@@ -263,7 +316,7 @@ func planRoute(r *liveRoute, st liveState) (move *liveMove, drop bool) {
 	if dropLiveRoute(r, st.now) {
 		return nil, true
 	}
-	want := desiredOwner(st.alive, st.locked, st.lockKnown, r.owner)
+	want, adminControl := planSystemFlavor(r, st)
 	if want == r.owner {
 		return nil, false
 	}
@@ -276,7 +329,45 @@ func planRoute(r *liveRoute, st liveState) (move *liveMove, drop bool) {
 		return nil, false
 	}
 	r.moving = true
-	return &liveMove{route: r, from: r.owner, to: want, userGen: st.gen}, false
+	return buildLiveMove(r, st, want, adminControl), false
+}
+
+// planSystemFlavor: dono desejado da rota e, indo pro SYSTEM, se é adminControl
+// (janela elevada, input liberado) ou winlogon. Extraído de planRoute pro
+// limite de complexidade ciclomática (cyclop, max 10).
+//
+// Numa sessão que JÁ está no SYSTEM por BLOQUEIO (winlogon, owner==System e
+// !systemAdmin), a elevação é ignorada de propósito: deixa a sessão voltar pro
+// companion do usuário no desbloqueio e, se a janela elevada persistir, o tick
+// seguinte re-handoffa User->System-admin (troca de DONO limpa). Sem isso,
+// winlogon->admin seria uma troca de sabor no MESMO dono, que planRoute não
+// emite (want==owner), deixando a sessão presa no gate winlogon (bloqueia
+// input desbloqueado) e no winlogonGuard (encerraria a sessão em ~20s).
+func planSystemFlavor(r *liveRoute, st liveState) (liveOwner, bool) {
+	elevated := routeWantsSystemForElevation(r, st)
+	if r.owner == ownerSystem && !r.systemAdmin {
+		elevated = false
+	}
+	want := desiredOwner(st.alive, st.locked, st.lockKnown, elevated, r.owner)
+	// adminControl só quando a razão de ir pro SYSTEM é elevação (desbloqueada
+	// + logada); travada/sem-usuário é tela de login/bloqueio (winlogon).
+	adminControl := want == ownerSystem && elevated && st.alive && !(st.lockKnown && st.locked)
+	return want, adminControl
+}
+
+// buildLiveMove monta a troca -- recebe o adminControl já decidido por
+// planSystemFlavor (não re-deriva a razão).
+func buildLiveMove(r *liveRoute, st liveState, want liveOwner, adminControl bool) *liveMove {
+	return &liveMove{route: r, from: r.owner, to: want, userGen: st.gen, adminControl: adminControl}
+}
+
+// hasRoutes: há alguma sessão ao vivo registrada? Checagem rápida pra decidir
+// se vale a ida à pipe de foregroundElevated (sem sessão aberta, não vale).
+// Corrida com um track logo depois é inofensiva: o próximo tick (500ms) pega.
+func (h *liveHandoffState) hasRoutes() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.routes) > 0
 }
 
 // systemOwned: sessões que o roteador acha que estão no companion SYSTEM.
@@ -326,7 +417,9 @@ func (h *liveHandoffState) ownerIfSettled(sessionID string) (liveOwner, bool) {
 func (h *liveHandoffState) run(m liveMove, env liveEnv, now time.Time) {
 	var err error
 	if m.to == ownerSystem {
-		err = env.toSystem(m.route.msg, func() bool { return h.isCurrent(m.route) })
+		msg := m.route.msg
+		msg.AdminControl = m.adminControl
+		err = env.toSystem(msg, func() bool { return h.isCurrent(m.route) })
 	} else {
 		err = env.toUser(m.route.msg)
 	}
@@ -347,7 +440,7 @@ func (h *liveHandoffState) finish(m liveMove, err error, env liveEnv, now time.T
 			env.stopUser(sid)
 		}
 	case err == nil:
-		logInfo(fmt.Sprintf("liveHandoff: sessão %s passou do companion %s pro companion %s", sid, m.from, m.to))
+		logInfo(fmt.Sprintf("liveHandoff: sessão %s passou do companion %s pro companion %s (adminControl %v)", sid, m.from, m.to, m.adminControl))
 		releaseLiveOrigin(m, env)
 	case errors.Is(err, errLiveHandoffCancelled):
 	case failures == 1 || failures%liveMoveFailureLogEvery == 0:
@@ -368,6 +461,7 @@ func (h *liveHandoffState) record(m liveMove, err error, now time.Time) (current
 	case err == nil:
 		r.owner, r.failures, r.nextTry = m.to, 0, time.Time{}
 		r.settledUntil = now.Add(liveMoveCooldown)
+		r.systemAdmin = m.to == ownerSystem && m.adminControl
 		if m.to == ownerUser {
 			r.userGen = m.userGen
 		}
@@ -517,6 +611,14 @@ func (a *Agent) liveEnv() liveEnv {
 		toSystem:      a.systemCompanion.handoffLiveSession,
 		toUser:        startOnUserCompanion,
 		systemHas:     a.systemCompanion.hasLiveSession,
+		foregroundElevated: func() (bool, bool) {
+			// Só o companion do usuário (na sessão interativa) sabe responder;
+			// sem ele vivo, não há janela do usuário a inspecionar.
+			if !a.hasLiveCompanion() {
+				return false, false
+			}
+			return userForegroundWindowElevated()
+		},
 		ownerHas: func(owner liveOwner, sid string) (bool, bool) {
 			if owner == ownerSystem {
 				return a.systemCompanion.liveSessionActive(sid)
@@ -617,6 +719,20 @@ func userCompanionHasLiveSession(sessionID string) (has, known bool) {
 		return false, false
 	}
 	return *resp.Active, true
+}
+
+// userForegroundWindowElevated: o companion do usuário dá o PID da janela em
+// foco (média integridade não lê o token de processo elevado); o SERVIÇO
+// (SYSTEM) lê a integridade desse PID. known=false: pipe falhou, sem PID, ou a
+// leitura de integridade falhou -- o roteador não troca de dono.
+func userForegroundWindowElevated() (elevated, known bool) {
+	resp, err := sendPipeRequestFn(pipeMessage{
+		Type: "foreground-elevated", RequestID: generateUUID(),
+	}, liveSessionQueryTimeout)
+	if err != nil {
+		return false, false
+	}
+	return pidIntegrityElevatedFn(resp.ForegroundPID)
 }
 
 // stopOnUserCompanion encerra a sessão no companion do usuário, se houver

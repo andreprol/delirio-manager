@@ -425,7 +425,18 @@ func (s *systemCompanionState) handoffLiveSession(msg pipeMessage, stillPending 
 		return fmt.Errorf("não deu pra confirmar se há usuário logado no console: %w", err)
 	}
 	msg.RequestID = generateUUID()
-	msg.RequireWinlogon = logged
+	if msg.AdminControl {
+		// Controle de janela elevada na área de trabalho do usuário logado:
+		// não é tela de login/bloqueio, então SEM RequireWinlogon (o gate é o
+		// systemAdminInputAllowed, que libera Default/Winlogon). Só faz sentido
+		// com usuário logado no console.
+		if !logged {
+			return errors.New("adminControl sem usuário logado no console -- ignorado")
+		}
+		msg.RequireWinlogon = false
+	} else {
+		msg.RequireWinlogon = logged
+	}
 	return s.startLocked(console, msg, true)
 }
 

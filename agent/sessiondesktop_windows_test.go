@@ -262,6 +262,69 @@ func TestWithActiveDesktopIfSessionZeroDoesNotCollideBetweenSessions(t *testing.
 	}
 }
 
+func TestWithActiveDesktopIfSessionZeroAdminControlUsesAdminGate(t *testing.T) {
+	origZero, origOnly, origAdmin, origWith := isSessionZeroFn, isWinlogonOnlySessionFn, isAdminControlSessionFn, withActiveDesktopFn
+	origWin, origAdminGate, origNamed := systemInputAllowedCachedFn, systemAdminInputAllowedCachedFn, withActiveDesktopNamedFn
+	t.Cleanup(func() {
+		isSessionZeroFn, isWinlogonOnlySessionFn, isAdminControlSessionFn, withActiveDesktopFn = origZero, origOnly, origAdmin, origWith
+		systemInputAllowedCachedFn, systemAdminInputAllowedCachedFn, withActiveDesktopNamedFn = origWin, origAdminGate, origNamed
+	})
+	isSessionZeroFn = func(string) bool { return true }
+	isWinlogonOnlySessionFn = func(string) bool { return true }
+	withActiveDesktopFn = func(fn func() error) error { return fn() }
+	namedWant := ""
+	withActiveDesktopNamedFn = func(name string, fn func() error) error { namedWant = name; return fn() }
+	winCalled, adminCalled := 0, 0
+	systemInputAllowedCachedFn = func() error { winCalled++; return nil }
+	systemAdminInputAllowedCachedFn = func() error { adminCalled++; return nil }
+
+	// Sessão comum trocada pro SYSTEM (não adminControl): gate winlogon, anexo comum.
+	isAdminControlSessionFn = func(string) bool { return false }
+	if err := withActiveDesktopIfSessionZero("s1", func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if winCalled != 1 || adminCalled != 0 || namedWant != "" {
+		t.Fatalf("sessão comum: winlogon=%d admin=%d named=%q, want 1/0/\"\"", winCalled, adminCalled, namedWant)
+	}
+
+	// Sessão adminControl: gate adminControl + anexo com check de nome "Default".
+	isAdminControlSessionFn = func(string) bool { return true }
+	if err := withActiveDesktopIfSessionZero("s1", func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if winCalled != 1 || adminCalled != 1 || namedWant != "Default" {
+		t.Fatalf("adminControl: winlogon=%d admin=%d named=%q, want 1/1/Default", winCalled, adminCalled, namedWant)
+	}
+
+	// Gate adminControl negando bloqueia antes do anexo.
+	systemAdminInputAllowedCachedFn = func() error { return errors.New("bloqueado") }
+	injected := 0
+	withActiveDesktopNamedFn = func(_ string, fn func() error) error { return fn() }
+	if err := withActiveDesktopIfSessionZero("s1", func() error { injected++; return nil }); err == nil || injected != 0 {
+		t.Fatalf("gate adminControl negando: err=%v injected=%d, want bloqueio", err, injected)
+	}
+}
+
+func TestWithActiveDesktopNamedRejectsWrongDesktop(t *testing.T) {
+	withSessionDesktopMocks(t,
+		func() error { return nil },
+		func() (uintptr, error) { return 0x1234, nil },
+		func(uintptr) error { return nil },
+		func(uintptr) {},
+	)
+	// Secure desktop (Winlogon) surgiu no meio: recusa sem rodar fn.
+	desktopNameOfFn = func(uintptr) (string, error) { return "Winlogon", nil }
+	ran := 0
+	if err := withActiveDesktopNamed("Default", func() error { ran++; return nil }); err == nil || ran != 0 {
+		t.Fatalf("Winlogon anexada: esperava recusa sem rodar fn, err=%v ran=%d", err, ran)
+	}
+	// Desktop Default: roda fn.
+	desktopNameOfFn = func(uintptr) (string, error) { return "Default", nil }
+	if err := withActiveDesktopNamed("Default", func() error { ran++; return nil }); err != nil || ran != 1 {
+		t.Fatalf("Default anexada: esperava rodar fn, err=%v ran=%d", err, ran)
+	}
+}
+
 func TestActiveDesktopNamePropagatesEnsureWindowStationError(t *testing.T) {
 	wantErr := errors.New("sem permissao")
 	withSessionDesktopMocks(t,

@@ -242,11 +242,30 @@ func handleCompanionPipeMessage(msg pipeMessage, cfg *Config) pipeMessage {
 		logInfo(fmt.Sprintf("companion: stop-live-session recebido (sessão %s)", msg.SessionID))
 		stopLiveSessionFn(msg.SessionID)
 		return pipeMessage{RequestID: msg.RequestID}
-	case "live-session-active":
-		return pipeMessage{RequestID: msg.RequestID, Active: liveSessionStatusFn(msg.SessionID)}
 	default:
+		if resp, ok := companionQueryPipeMessage(msg); ok {
+			return resp
+		}
 		return pipeMessage{RequestID: msg.RequestID, Error: fmt.Sprintf("tipo de mensagem desconhecido: %s", msg.Type)}
 	}
+}
+
+// companionQueryPipeMessage responde as mensagens de SÓ-CONSULTA (não mudam
+// estado) -- extraído de handleCompanionPipeMessage pro limite de complexidade
+// ciclomática (cyclop, max 10). ok=false: tipo não é de consulta.
+func companionQueryPipeMessage(msg pipeMessage) (pipeMessage, bool) {
+	switch msg.Type {
+	case "live-session-active":
+		return pipeMessage{RequestID: msg.RequestID, Active: liveSessionStatusFn(msg.SessionID)}, true
+	case "foreground-elevated":
+		// Só o companion do usuário responde (vive na sessão interativa): ele
+		// devolve só o PID da janela em foco -- média integridade não lê o
+		// token de um processo elevado. O serviço (SYSTEM) lê a integridade
+		// desse PID pra decidir o roteamento adminControl (livehandoff_windows
+		// .go / foreground_integrity_windows.go).
+		return pipeMessage{RequestID: msg.RequestID, ForegroundPID: foregroundWindowPIDFn()}, true
+	}
+	return pipeMessage{}, false
 }
 
 // companionStartLiveSession trata start-live-session na pipe (extraído de
@@ -260,7 +279,7 @@ func companionStartLiveSession(msg pipeMessage, cfg *Config) pipeMessage {
 		// do serviço (handleStartLiveSession/handleStopLiveSession).
 		return pipeMessage{RequestID: msg.RequestID, Error: "start-live-session: sessionId obrigatório e ausente"}
 	}
-	logInfo(fmt.Sprintf("companion: start-live-session recebido (sessão %s, mode %s, requireWinlogon %v)", msg.SessionID, msg.Mode, msg.RequireWinlogon))
+	logInfo(fmt.Sprintf("companion: start-live-session recebido (sessão %s, mode %s, requireWinlogon %v, adminControl %v)", msg.SessionID, msg.Mode, msg.RequireWinlogon, msg.AdminControl))
 	if msg.RequireWinlogon {
 		if err := requireWinlogonDesktopFn(); err != nil {
 			return pipeMessage{RequestID: msg.RequestID, Error: err.Error()}
@@ -276,6 +295,13 @@ func companionStartLiveSession(msg pipeMessage, cfg *Config) pipeMessage {
 	// (tela de login) -- reanexa à desktop de input a cada frame.
 	if !startLiveSessionFn(msg.SessionID, msg.Mode, msg.CompanionToken, cfg.ServerURL, companionSystemMode) {
 		return pipeMessage{RequestID: msg.RequestID, Error: fmt.Sprintf("sessão %s %s", msg.SessionID, liveSessionAlreadyActiveMsg)}
+	}
+	if msg.AdminControl {
+		// Controle de janela elevada: input SYSTEM liberado na desktop
+		// Default/Winlogon (systemAdminInputAllowed). Sem winlogonGuard --
+		// segurar a área de trabalho AQUI é o objetivo, não a anomalia que o
+		// guard existe pra encerrar.
+		markLiveSessionAdminControlFn(msg.SessionID)
 	}
 	if msg.RequireWinlogon {
 		// Logo depois do start: o WS ainda está discando, nenhum input
@@ -378,6 +404,50 @@ func systemInputAllowedCached() error {
 		systemInputCache.err, systemInputCache.at = systemInputAllowed(), now
 	}
 	return systemInputCache.err
+}
+
+// systemAdminInputAllowed: gate da sessão adminControl (janela elevada na área
+// de trabalho do usuário logado). Diferente de systemInputAllowed (tela de
+// login/bloqueio), aqui o input SYSTEM é liberado na desktop do console
+// ENQUANTO ELA É A "Default" -- janela elevada normal (Gerenciador de Tarefas,
+// diálogo de desinstalação, app como administrador). O secure desktop
+// (Winlogon: UAC, Ctrl+Alt+Del) fica de FORA de propósito (decisão do André,
+// 21/12/2026, mantida): adminControl não dá input na tela de UAC/Ctrl+Alt+Del.
+// Só é alcançado pelo caminho de input, que já é Normal-only
+// (handleLiveSessionInput). Guarda: desktop ativa legível e == "Default", E
+// usuário logado no console (adminControl é pras janelas DELE).
+func systemAdminInputAllowed() error {
+	name, err := activeDesktopNameFn()
+	if err != nil {
+		return fmt.Errorf("desktop ativa não lida: %w", err)
+	}
+	if !strings.EqualFold(name, "Default") {
+		return fmt.Errorf("desktop ativa é %q, não Default (secure desktop fora do adminControl)", name)
+	}
+	if !ownSessionHasUserFn() {
+		return errors.New("sem usuário logado no console (adminControl exige usuário logado)")
+	}
+	return nil
+}
+
+var systemAdminInputCache struct {
+	mu  sync.Mutex
+	at  time.Time
+	err error
+}
+
+// systemAdminInputAllowedCachedFn: indireção testável de systemAdminInputAllowedCached.
+var systemAdminInputAllowedCachedFn = systemAdminInputAllowedCached
+
+// systemAdminInputAllowedCached: mesma estratégia de systemInputAllowedCached
+// (mouse gera dezenas de eventos por segundo), cache separado.
+func systemAdminInputAllowedCached() error {
+	systemAdminInputCache.mu.Lock()
+	defer systemAdminInputCache.mu.Unlock()
+	if now := time.Now(); now.Sub(systemAdminInputCache.at) >= systemInputCacheTTL {
+		systemAdminInputCache.err, systemAdminInputCache.at = systemAdminInputAllowed(), now
+	}
+	return systemAdminInputCache.err
 }
 
 // ensureWinlogonDesktopActive: nil só se a desktop de input ativa é a
