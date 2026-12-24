@@ -26,7 +26,7 @@ router.get('/:id', asyncHandler(async (req, res) => {
 }));
 
 // GET /api/machines/:id/aloha — ultimo scan de C:\Bootdrv
-router.get('/:id/aloha', asyncHandler(async (req, res) => {
+router.get('/:id/aloha', adminAuth, asyncHandler(async (req, res) => {
   const scan = await db.getLastAlohaScan(req.params.id);
   if (!scan) return res.json(null);
   try {
@@ -55,14 +55,46 @@ router.get('/:id/metrics', asyncHandler(async (req, res) => {
 }));
 
 // GET /api/machines/:id/events
-router.get('/:id/events', asyncHandler(async (req, res) => {
+router.get('/:id/events', adminAuth, asyncHandler(async (req, res) => {
   const limit = parseInt(req.query.limit) || 100;
   res.json(await db.getEvents(req.params.id, limit));
 }));
 
+// Campos de `commands.params` que nunca podem sair numa resposta de leitura:
+// companionToken/dashboardToken dão acesso de bearer ao relay da sessão ao
+// vivo (ver liveSessionRelay), e o corpo de um script run_powershell pode
+// carregar uma URL assinada (`sig=`). redactCommandParams tira isso ANTES de
+// responder, defesa em profundidade além do adminAuth (a rota não tem nenhum
+// consumidor legítimo hoje, mas um futuro painel de histórico não deve ver o
+// segredo).
+const SENSITIVE_PARAM_KEYS = ['companionToken', 'dashboardToken', 'token', 'sas_token', 'sasToken'];
+// Qualquer valor que carregue uma assinatura de acesso (SAS do Azure, chave de
+// conta) nunca pode sair — pega campos futuros que não estão na lista acima,
+// como o sas_token do dr-setup (SAS de escrita do storage de backup da frota).
+const SIGNED_SECRET_RE = /(?:[?&]sig=|SharedAccessSignature|AccountKey=)/i;
+function scrubSecretString(value) {
+  return (typeof value === 'string' && SIGNED_SECRET_RE.test(value)) ? '[omitido]' : value;
+}
+function redactCommandParams(row) {
+  // `result` é a saída do comando (stdout de run_powershell etc.) — pode conter
+  // segredo e NÃO tem consumidor nesta rota, então nunca é devolvido.
+  const { result, ...rest } = row;
+  void result;
+  if (typeof rest.params !== 'string') return rest;
+  let obj;
+  try { obj = JSON.parse(rest.params); } catch { return { ...rest, params: scrubSecretString(rest.params) }; }
+  if (!obj || typeof obj !== 'object') return rest;
+  for (const key of SENSITIVE_PARAM_KEYS) delete obj[key];
+  for (const key of Object.keys(obj)) {
+    obj[key] = (key === 'script') ? '[omitido]' : scrubSecretString(obj[key]);
+  }
+  return { ...rest, params: JSON.stringify(obj) };
+}
+
 // GET /api/machines/:id/commands
-router.get('/:id/commands', asyncHandler(async (req, res) => {
-  res.json(await db.getCommandHistory(req.params.id));
+router.get('/:id/commands', adminAuth, asyncHandler(async (req, res) => {
+  const rows = await db.getCommandHistory(req.params.id);
+  res.json(rows.map(redactCommandParams));
 }));
 
 // ── Helpers for POST /:id/commands ───────────────────────────────────────────

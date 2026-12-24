@@ -60,7 +60,7 @@ export const api = {
   getMachines: ()         => request('GET',  '/api/machines'),
   getMachine:  (id)       => request('GET',  `/api/machines/${id}`),
   getMetrics:  (id, h=24) => request('GET',  `/api/machines/${id}/metrics?hours=${h}`),
-  getEvents:   (id)       => request('GET',  `/api/machines/${id}/events`),
+  getEvents:   (id)       => request('GET',  `/api/machines/${id}/events`, null, { admin: true }),
   updateMachine:  (id, data) => request('PUT',    `/api/machines/${id}`, data),
   deleteMachine:  (id)       => request('DELETE', `/api/machines/${id}`),
 
@@ -90,7 +90,7 @@ export const api = {
   updateMachineNow:  (id)   => request('POST', `/api/update/machine/${id}`, {}, { admin: true }),
 
   // Win Events
-  getWinEvents:      (id, scope = 'focused') => request('GET', `/api/machines/${id}/win-events?scope=${scope}`),
+  getWinEvents:      (id, scope = 'focused') => request('GET', `/api/machines/${id}/win-events?scope=${scope}`, null, { admin: true }),
   markWinEventsRead: (id)                    => request('PUT', `/api/machines/${id}/win-events/read`),
 
   // Insights
@@ -101,7 +101,7 @@ export const api = {
   // Aloha BOH scan
   aloha: {
     scan:         (id) => request('POST', `/api/machines/${id}/commands`, { type: 'aloha-scan', params: {} }),
-    getLatest:    (id) => request('GET',  `/api/machines/${id}/aloha`),
+    getLatest:    (id) => request('GET',  `/api/machines/${id}/aloha`, null, { admin: true }),
     triggerIndex:   (id) => request('POST', `/api/aloha/${id}/index/trigger`),
     triggerHistory: (id) => request('POST', `/api/aloha/${id}/history/trigger`),
     indexStatus:    (id) => request('GET',  `/api/aloha/${id}/index/status`),

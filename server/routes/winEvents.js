@@ -5,6 +5,7 @@ const router  = express.Router();
 const db      = require('../db-pg');
 const { broadcast } = require('../services/websocket');
 const { asyncHandler } = require('../middleware/asyncHandler');
+const { adminAuth }    = require('../middleware/adminAuth');
 
 // POST /api/win-events  — receives events from agent
 router.post('/win-events', asyncHandler(async (req, res) => {
@@ -52,7 +53,7 @@ router.post('/win-events', asyncHandler(async (req, res) => {
 }));
 
 // GET /api/machines/:id/win-events?scope=focused|broad
-router.get('/machines/:id/win-events', asyncHandler(async (req, res) => {
+router.get('/machines/:id/win-events', adminAuth, asyncHandler(async (req, res) => {
   const { id }    = req.params;
   const { scope } = req.query;
   try {
