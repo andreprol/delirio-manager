@@ -80,16 +80,23 @@ var (
 // conexão (progresso/done/erro de download), concorrente com os frames de
 // vídeo do loop principal. Todos os outros tipos de mensagem a ignoram.
 func handleLiveSessionInput(data []byte, mode string, sessionID string, w frameWriter) {
+	msg, err := parseInputMessage(data)
+	if err != nil {
+		logWarn(fmt.Sprintf("companion: input inválido recebido: %v", err))
+		return
+	}
+	// Ligar/desligar a webcam é observação (igual ver a tela), então é o único
+	// comando aceito também em Shadow — ANTES da trava de modo. Teclado e mouse
+	// continuam só no Normal, logo abaixo.
+	if isWebcamControl(msg.Type) {
+		applyWebcamControl(msg.Type, sessionID, w)
+		return
+	}
 	if mode != liveSessionNormalMode {
 		// Já logado 1x por readLiveSessionInput (mode é fixo pra conexão
 		// inteira, ver comentário lá) — aqui só recusa, sem logar de novo
 		// por mensagem, senão uma sessão não-normal inundaria companion.log
 		// na taxa de mensagens da WS.
-		return
-	}
-	msg, err := parseInputMessage(data)
-	if err != nil {
-		logWarn(fmt.Sprintf("companion: input inválido recebido: %v", err))
 		return
 	}
 	dispatchLiveSessionInput(msg, sessionID, w)

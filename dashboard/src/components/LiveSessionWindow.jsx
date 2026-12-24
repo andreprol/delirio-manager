@@ -124,6 +124,12 @@ export function LiveSessionWindow() {
   const handleMachineAnswered = useCallback(() => { reopensWithoutAnswerRef.current = 0 }, [])
   const [recordingSecs, setRecordingSecs] = useState(0)
   const canvasRef = useRef(null)
+  // Webcam da máquina remota: webcamRequested = o operador pediu ver;
+  // webcamState = o que a máquina reportou (on/off/in-use/no-camera/error).
+  const webcamCanvasRef = useRef(null)
+  const [webcamRequested, setWebcamRequested] = useState(false)
+  const [webcamState, setWebcamState] = useState(null)
+  const handleWebcamStatus = useCallback((msg) => { setWebcamState(msg?.state || null) }, [])
   const mediaRecorderRef = useRef(null)
   const recordingTimerRef = useRef(null)
   const startedAtRef = useRef(null)
@@ -576,16 +582,18 @@ export function LiveSessionWindow() {
     return () => { currentWaitingTokenRef.current = null }
   }, [])
 
-  const { sendInput, sendMouseEvent, sendMouseWheel, sendKeyEvent, sendClipboardPaste, sendFileTransfer, sendFileDownload, sendListRemoteDir, sendBrowseRemoteFolder, abandonBrowseRemoteFolder, sendClipboardGetFile, sendClipboardGetSequence, reconnect } = useLiveSession({
+  const { sendInput, sendWebcamControl, sendMouseEvent, sendMouseWheel, sendKeyEvent, sendClipboardPaste, sendFileTransfer, sendFileDownload, sendListRemoteDir, sendBrowseRemoteFolder, abandonBrowseRemoteFolder, sendClipboardGetFile, sendClipboardGetSequence, reconnect } = useLiveSession({
     serverUrl: session?.serverUrl,
     sessionId: session?.sessionId,
     dashboardToken: session?.dashboardToken,
     mode: session?.mode,
     canvasRef,
+    webcamCanvasRef,
     onStatusChange: handleStatusChange,
     onFileTransferStatus: handleFileTransferStatus,
     onSessionInfo: handleSessionInfo,
     onCaptureStatus: handleCaptureStatus,
+    onWebcamStatus: handleWebcamStatus,
     onMachineAnswered: handleMachineAnswered,
     onRemoteDirListing: handleRemoteDirListing,
     onClipboardFileResult: handleClipboardFileResult,
@@ -1252,6 +1260,15 @@ export function LiveSessionWindow() {
     setInputLocked(next)
   }
 
+  // Liga/desliga o visor da webcam remota. Funciona nos dois modos (ver câmera
+  // é observação). O estado real (on/em uso/sem câmera) vem por webcam-status.
+  function toggleWebcam() {
+    const next = !webcamRequested
+    setWebcamRequested(next)
+    sendWebcamControl(next)
+    if (!next) setWebcamState('off')
+  }
+
   // status !== 'reconnecting' (não status === 'connected': 'connecting' é
   // o handshake inicial, onde sendInput/sendMouseEvent já no-opam sozinhos
   // via ws.readyState !== OPEN — sem bug nenhum ali, então sem motivo pra
@@ -1604,6 +1621,14 @@ export function LiveSessionWindow() {
           {recording ? '⏹ Parar gravação' : '⏺ Gravar'}
         </button>
         <button
+          className={`btn ${webcamRequested ? 'btn-danger' : 'btn-secondary'}`}
+          onClick={toggleWebcam}
+          disabled={ending || status !== 'connected'}
+          title={status !== 'connected' ? 'Sem conexão com a sessão ao vivo' : 'Mostra a webcam da máquina remota, se houver'}
+        >
+          {webcamRequested ? '📷 Ocultar webcam' : '📷 Ver webcam'}
+        </button>
+        <button
           className={`btn ${areaSelecting ? 'btn-danger' : 'btn-secondary'}`}
           onClick={toggleAreaSelecting}
           disabled={ending}
@@ -1692,6 +1717,15 @@ export function LiveSessionWindow() {
           A máquina está ligada, mas não respondeu ao pedido de acesso em {maxReopensWithoutAnswer} tentativas. Feche esta janela e abra de novo; se repetir, reinicie a máquina.
         </div>
       )}
+      {webcamRequested && (webcamState === 'in-use' || webcamState === 'no-camera' || webcamState === 'error') && (
+        <div role="status" style={{ padding: '8px 16px', color: '#f59e0b', borderBottom: '1px solid #1e1e30' }}>
+          {webcamState === 'in-use'
+            ? 'A webcam dessa máquina já está sendo usada por outro programa.'
+            : webcamState === 'no-camera'
+              ? 'Nenhuma webcam encontrada nessa máquina.'
+              : 'Não foi possível abrir a webcam dessa máquina.'}
+        </div>
+      )}
       <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', overflow: 'auto' }}>
         <div style={{ position: 'relative', display: 'inline-block' }}>
           <canvas
@@ -1702,6 +1736,16 @@ export function LiveSessionWindow() {
             onMouseUp={handleMouseUp}
             onMouseMove={handleMouseMove}
           />
+          {webcamRequested && webcamState === 'on' && (
+            <div style={{ position: 'absolute', top: 8, right: 8, border: '2px solid #22c55e', borderRadius: 6, overflow: 'hidden', background: '#000', boxShadow: '0 2px 8px rgba(0,0,0,0.5)' }}>
+              <canvas
+                data-testid="webcam-canvas"
+                ref={webcamCanvasRef}
+                style={{ display: 'block', width: 240, height: 'auto' }}
+              />
+              <div style={{ position: 'absolute', bottom: 2, left: 4, fontSize: 10, color: '#22c55e', textShadow: '0 1px 2px #000' }}>webcam</div>
+            </div>
+          )}
           {areaSelecting && selectionRect && (
             <div
               data-testid="area-selection-rect"

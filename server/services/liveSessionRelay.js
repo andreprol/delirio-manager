@@ -447,8 +447,28 @@ function routeMessage(sessionId, origin, data, isBinary = false) {
   // undefined, string vazia — bloqueia o repasse. Esta é a linha que garante
   // que Shadow nunca vira controle remoto por engano de código em outro lugar
   // do projeto, mesmo que o dashboard mande input por bug.
-  if (session.mode !== MODE_NORMAL) return;
+  if (session.mode !== MODE_NORMAL) {
+    // Exceção estrita em Shadow: só webcam-start/webcam-stop passam — observar
+    // a câmera é como ver a tela. Teclado, mouse e arquivo seguem bloqueados.
+    if (!isBinary && isWebcamControlMessage(data)) {
+      safeSend(session.companionWs, data, isBinary);
+    }
+    return;
+  }
   safeSend(session.companionWs, data, isBinary);
+}
+
+// isWebcamControlMessage: true só para {"type":"webcam-start"|"webcam-stop"}.
+// Tolera data como Buffer ou string; qualquer coisa que não seja um desses dois
+// JSONs (binário, outro tipo, texto inválido) devolve false.
+function isWebcamControlMessage(data) {
+  let obj;
+  try {
+    obj = JSON.parse(typeof data === 'string' ? data : data.toString('utf8'));
+  } catch {
+    return false;
+  }
+  return obj && (obj.type === 'webcam-start' || obj.type === 'webcam-stop');
 }
 
 // true se `ws` ainda é o socket anexado pro seu papel nesta sessão — usado

@@ -55,6 +55,19 @@ describe('liveSessionRelay', () => {
     expect(companionWs._sent).toHaveLength(0);
   });
 
+  it('Shadow: webcam-start/stop do dashboard SÃO repassados (observar câmera é como ver a tela)', () => {
+    registerSession('s1', { machineId: 'm1', mode: 'shadow', companionToken: 'tok-abc', dashboardToken: 'dash-abc' });
+    const companionWs = fakeSocket();
+    getSession('s1').companionWs = companionWs;
+
+    routeMessage('s1', 'dashboard', JSON.stringify({ type: 'webcam-start' }));
+    routeMessage('s1', 'dashboard', JSON.stringify({ type: 'webcam-stop' }));
+    // mouse no meio continua bloqueado em Shadow
+    routeMessage('s1', 'dashboard', JSON.stringify({ type: 'mousemove', x: 1, y: 2 }));
+
+    expect(companionWs._sent).toHaveLength(2);
+  });
+
   it('frame de vídeo do companion é sempre repassado pro dashboard, nos dois modos', () => {
     registerSession('s1', { machineId: 'm1', mode: 'shadow', companionToken: 'tok-abc', dashboardToken: 'dash-abc' });
     const dashboardWs = fakeSocket();

@@ -546,6 +546,10 @@ func runLiveSessionLoop(sessionID, wsURL, mode string, stopCh <-chan struct{}, s
 	defer releaseLocalInputLockForSession(sessionID)
 	defer readerDone.Wait()
 	defer conn.Close()
+	// Desliga a webcam (se ligada) ANTES de fechar a conexão — registrado por
+	// último, roda primeiro (LIFO), então o status "off" ainda alcança o
+	// painel e a câmera é liberada quando a sessão cai.
+	defer stopWebcamForSession(sessionID)
 
 	// writer embrulha conn num safeConn (wsconn_windows.go) — a partir da
 	// transferência de arquivo, DUAS goroutines escrevem na mesma conexão:

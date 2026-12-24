@@ -16,7 +16,7 @@ const (
 	ServiceName        = "DelirioAgent"
 	ServiceDisplayName = "Delirio Manager Agent"
 	ServiceDescription = "Agente de monitoramento Delirio Tropical. Coleta metricas do sistema e executa comandos remotos autorizados pelo servidor central."
-	Version            = "1.10.14" // Acesso Remoto: imagem de quem trabalha por Area de Trabalho Remota (captura GDI sem GetDIBits)
+	Version            = "1.10.15" // Acesso Remoto: ver webcam da maquina remota (Media Foundation), shadow e normal
 )
 
 func main() {

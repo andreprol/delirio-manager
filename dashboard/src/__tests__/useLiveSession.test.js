@@ -1,6 +1,18 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { renderHook, act } from '@testing-library/react'
-import { useLiveSession, buildLiveSessionWsUrl, scaleInputCoordinate } from '../hooks/useLiveSession'
+import { useLiveSession, buildLiveSessionWsUrl, scaleInputCoordinate, isWebcamFrameHeader } from '../hooks/useLiveSession'
+
+describe('isWebcamFrameHeader', () => {
+  it('reconhece quadro de webcam pelo carimbo WCAM', () => {
+    expect(isWebcamFrameHeader(new Uint8Array([0x57, 0x43, 0x41, 0x4D, 0xff, 0xd8]))).toBe(true)
+  })
+  it('quadro de tela (JPEG FFD8) não é webcam', () => {
+    expect(isWebcamFrameHeader(new Uint8Array([0xff, 0xd8, 0xff, 0xe0]))).toBe(false)
+  })
+  it('cabeçalho curto demais não quebra', () => {
+    expect(isWebcamFrameHeader(new Uint8Array([0x57, 0x43]))).toBe(false)
+  })
+})
 
 describe('buildLiveSessionWsUrl', () => {
   it('troca https por wss e http por ws, monta query string', () => {

@@ -22,6 +22,18 @@ export function scaleInputCoordinate(clientX, clientY, rect, frameWidth, frameHe
   return { x, y }
 }
 
+// Carimbo de 4 bytes ("WCAM") que o agent põe na frente de cada quadro de
+// WEBCAM (agent/webcam_windows.go, webcamFrameMagic). O quadro de TELA é JPEG
+// cru (começa com 0xFF 0xD8), então os dois nunca se confundem no mesmo WS.
+export const WEBCAM_FRAME_MAGIC = [0x57, 0x43, 0x41, 0x4D]
+export function isWebcamFrameHeader(bytes) {
+  if (!bytes || bytes.length < WEBCAM_FRAME_MAGIC.length) return false
+  for (let i = 0; i < WEBCAM_FRAME_MAGIC.length; i++) {
+    if (bytes[i] !== WEBCAM_FRAME_MAGIC[i]) return false
+  }
+  return true
+}
+
 const RECONNECT_DELAY_MS = 3000
 // RECONNECT_DELAY_MAX_MS limita o backoff exponencial do retry infinito —
 // achado 🟡 do code-reviewer: sem teto, uma queda prolongada (deploy,
@@ -92,7 +104,7 @@ const WRONG_SERVER_RETRY_DELAY_MS = 250
 // isso sendInput também recusa (defesa em profundidade, mesmo princípio do
 // relay no servidor — liveSessionRelay.routeMessage nunca repassa input em
 // Shadow mesmo que o dashboard mande por engano/bug).
-export function useLiveSession({ serverUrl, sessionId, dashboardToken, mode, canvasRef, onStatusChange, onFileTransferStatus, onSessionInfo, onCaptureStatus, onMachineAnswered, onRemoteDirListing, onClipboardFileResult, onClipboardSequenceResult, onRemoteFolderPickResult }) {
+export function useLiveSession({ serverUrl, sessionId, dashboardToken, mode, canvasRef, webcamCanvasRef, onStatusChange, onFileTransferStatus, onSessionInfo, onCaptureStatus, onWebcamStatus, onMachineAnswered, onRemoteDirListing, onClipboardFileResult, onClipboardSequenceResult, onRemoteFolderPickResult }) {
   const wsRef = useRef(null)
   const reconnectAttemptsRef = useRef(0)
   // Zerado só por mensagem recebida, não no onopen: o servidor errado também
@@ -137,7 +149,7 @@ export function useLiveSession({ serverUrl, sessionId, dashboardToken, mode, can
     onStatusChange?.(status)
   }, [onStatusChange])
 
-  const drawFrame = useCallback(async (data) => {
+  const drawFrameTo = useCallback(async (data, targetRef, isScreen) => {
     if (!(data instanceof Blob)) return
     // try/catch em volta de createImageBitmap: achado real em produção
     // (André, 11/11/2026) -- um bug no relay (ver liveSessionRelay.js,
@@ -162,8 +174,10 @@ export function useLiveSession({ serverUrl, sessionId, dashboardToken, mode, can
     // pra eliminar) E bitmap.close() nunca rodaria, vazando o recurso do
     // ImageBitmap decodificado com sucesso.
     try {
-      frameSizeRef.current = { width: bitmap.width, height: bitmap.height }
-      const canvas = canvasRef.current
+      // frameSizeRef guia o escalonamento do input do mouse -- só a TELA conta,
+      // nunca a webcam (que não recebe clique).
+      if (isScreen) frameSizeRef.current = { width: bitmap.width, height: bitmap.height }
+      const canvas = targetRef?.current
       if (canvas) {
         if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
           canvas.width = bitmap.width
@@ -177,7 +191,25 @@ export function useLiveSession({ serverUrl, sessionId, dashboardToken, mode, can
     } finally {
       bitmap.close?.()
     }
-  }, [canvasRef])
+  }, [])
+
+  // routeBinaryFrame separa quadro de TELA (JPEG cru) de quadro de WEBCAM
+  // (carimbo WCAM) na MESMA conexão. O sniff de 4 bytes é barato; webcam só
+  // chega quando o operador liga.
+  const routeBinaryFrame = useCallback(async (blob) => {
+    if (!(blob instanceof Blob)) return
+    let head
+    try {
+      head = new Uint8Array(await blob.slice(0, WEBCAM_FRAME_MAGIC.length).arrayBuffer())
+    } catch {
+      return
+    }
+    if (isWebcamFrameHeader(head)) {
+      if (webcamCanvasRef) drawFrameTo(blob.slice(WEBCAM_FRAME_MAGIC.length), webcamCanvasRef, false)
+      return
+    }
+    drawFrameTo(blob, canvasRef, true)
+  }, [drawFrameTo, canvasRef, webcamCanvasRef])
 
   const connect = useCallback(() => {
     if (!mountedRef.current) return
@@ -218,6 +250,10 @@ export function useLiveSession({ serverUrl, sessionId, dashboardToken, mode, can
           // capture-status: a captura na máquina está sem imagem (toda preta
           // ou só falhando), com o motivo -- ver agent/livecapture_windows.go.
           else if (msg.type === 'capture-status') onCaptureStatus?.(msg)
+          // webcam-status: estado da webcam da máquina remota (on/off/in-use/
+          // no-camera/error) -- ver agent/webcam_controller_windows.go. O
+          // painel liga/desliga o visor e mostra o aviso de "em uso".
+          else if (msg.type === 'webcam-status') onWebcamStatus?.(msg)
           // companion-reconnecting/-reconnected: o companion caiu de forma
           // inesperada mas o relay dá uma folga antes de matar a sessão de
           // vez (liveSessionRelay.js, companionLostGraceMs) -- o socket
@@ -259,7 +295,7 @@ export function useLiveSession({ serverUrl, sessionId, dashboardToken, mode, can
         } catch { /* mensagem de texto nao-JSON, ignora */ }
         return
       }
-      drawFrame(e.data)
+      routeBinaryFrame(e.data)
     }
     ws.onclose = (event) => {
       if (!mountedRef.current) return
@@ -302,7 +338,7 @@ export function useLiveSession({ serverUrl, sessionId, dashboardToken, mode, can
       setTimeout(() => { if (mountedRef.current) connect() }, delay)
     }
     ws.onerror = () => { ws.close() }
-  }, [serverUrl, sessionId, dashboardToken, drawFrame, notifyStatus, onFileTransferStatus, onSessionInfo, onCaptureStatus, onMachineAnswered, onRemoteDirListing, onClipboardFileResult, onClipboardSequenceResult, onRemoteFolderPickResult])
+  }, [serverUrl, sessionId, dashboardToken, routeBinaryFrame, notifyStatus, onFileTransferStatus, onSessionInfo, onCaptureStatus, onWebcamStatus, onMachineAnswered, onRemoteDirListing, onClipboardFileResult, onClipboardSequenceResult, onRemoteFolderPickResult])
 
   useEffect(() => {
     mountedRef.current = true
@@ -351,6 +387,16 @@ export function useLiveSession({ serverUrl, sessionId, dashboardToken, mode, can
     const ws = wsRef.current
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(msg))
+    }
+  }, [])
+
+  // sendWebcamControl liga/desliga a webcam remota. SEM a trava de modo do
+  // sendInput: ver câmera é observação, liberada também em Shadow (o relay e o
+  // companion aplicam a mesma exceção).
+  const sendWebcamControl = useCallback((on) => {
+    const ws = wsRef.current
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: on ? 'webcam-start' : 'webcam-stop' }))
     }
   }, [])
 
@@ -463,5 +509,5 @@ export function useLiveSession({ serverUrl, sessionId, dashboardToken, mode, can
     sendInput({ type: 'clipboard-get-sequence', requestId: clipboardSequenceRequestIdRef.current })
   }, [sendInput])
 
-  return { sendInput, sendMouseEvent, sendMouseWheel, sendKeyEvent, sendClipboardPaste, sendFileTransfer, sendFileDownload, sendListRemoteDir, sendBrowseRemoteFolder, abandonBrowseRemoteFolder, sendClipboardGetFile, sendClipboardGetSequence, reconnect }
+  return { sendInput, sendWebcamControl, sendMouseEvent, sendMouseWheel, sendKeyEvent, sendClipboardPaste, sendFileTransfer, sendFileDownload, sendListRemoteDir, sendBrowseRemoteFolder, abandonBrowseRemoteFolder, sendClipboardGetFile, sendClipboardGetSequence, reconnect }
 }
