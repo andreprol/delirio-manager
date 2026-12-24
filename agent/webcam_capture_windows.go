@@ -113,7 +113,10 @@ func hrOK(hr uintptr) bool { return int32(hr) >= 0 }
 func webcamErrorForHRESULT(hr uintptr) error {
 	switch uint32(hr) {
 	case hrAccessDenied, hrSharingViolation, hrMFDeviceInvalidated, hrMFHWStartStreaming:
-		return errWebcamInUse
+		// Embrulha o HRESULT no sentinela: errors.Is(err, errWebcamInUse)
+		// segue verdadeiro (o estado "em uso" continua), mas o log mostra qual
+		// HRESULT disparou — essencial pra distinguir disputa real de self-contention.
+		return fmt.Errorf("%w (HRESULT 0x%08X)", errWebcamInUse, uint32(hr))
 	default:
 		return fmt.Errorf("media foundation: HRESULT 0x%08X", uint32(hr))
 	}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -66,18 +67,36 @@ func statusState(m recMsg) string {
 	return x["state"]
 }
 
-func withFakeWebcam(t *testing.T, cap webcamCapturer, err error) {
+// withFakeWebcam troca a captura por uma falsa, encurta o intervalo de quadro e
+// devolve o contador de aberturas da câmera (pra provar que duas sessões abrem
+// UMA só). Reseta o hub no fim.
+func withFakeWebcam(t *testing.T, cap webcamCapturer, err error) *int32 {
 	t.Helper()
-	orig := newWebcamCapturerFn
-	newWebcamCapturerFn = func() (webcamCapturer, error) { return cap, err }
+	origFn := newWebcamCapturerFn
+	origInterval := webcamFrameInterval
+	var opens int32
+	newWebcamCapturerFn = func() (webcamCapturer, error) {
+		atomic.AddInt32(&opens, 1)
+		return cap, err
+	}
+	webcamFrameInterval = 5 * time.Millisecond
 	t.Cleanup(func() {
-		newWebcamCapturerFn = orig
-		webcamMu.Lock()
-		for id := range webcamSessions {
-			delete(webcamSessions, id)
-		}
-		webcamMu.Unlock()
+		newWebcamCapturerFn = origFn
+		webcamFrameInterval = origInterval
+		webcamHubInst.mu.Lock()
+		webcamHubInst.writers = map[string]frameWriter{}
+		webcamHubInst.running = false
+		webcamHubInst.state = ""
+		webcamHubInst.done = nil
+		webcamHubInst.mu.Unlock()
 	})
+	return &opens
+}
+
+func hubWriterCount() int {
+	webcamHubInst.mu.Lock()
+	defer webcamHubInst.mu.Unlock()
+	return len(webcamHubInst.writers)
 }
 
 func TestWebcamStartSendsOnThenFrames(t *testing.T) {
@@ -106,6 +125,77 @@ func TestWebcamStartSendsOnThenFrames(t *testing.T) {
 	}
 }
 
+// panicCapturer: CaptureJPEG estoura, como um syscall COM/Media Foundation que
+// dá panic. Prova que runGuarded recupera -- sem o recover, o panic na goroutine
+// derruba o binário de teste (e o processo do agent) inteiro.
+type panicCapturer struct{ closed int32 }
+
+func (p *panicCapturer) CaptureJPEG() ([]byte, error) { panic("boom na captura da webcam") }
+func (p *panicCapturer) Close()                        { atomic.AddInt32(&p.closed, 1) }
+
+func TestWebcamPanicRecoversAndResetsHub(t *testing.T) {
+	withFakeWebcam(t, &panicCapturer{}, nil)
+	w := newRecWriter()
+
+	applyWebcamControl("webcam-start", "sess-panic", w)
+
+	// Recuperado: writer recebe "error" (não trava), hub volta a running=false
+	// sem writers -- pronto pra um webcam-start novo.
+	if st := statusState(w.waitFor(t, "status error após panic", func(m recMsg) bool { return statusState(m) == webcamStateError })); st != webcamStateError {
+		t.Fatalf("status após panic = %q, quer %q", st, webcamStateError)
+	}
+	deadline := time.After(2 * time.Second)
+	for {
+		webcamHubInst.mu.Lock()
+		running, n := webcamHubInst.running, len(webcamHubInst.writers)
+		webcamHubInst.mu.Unlock()
+		if !running && n == 0 {
+			return
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("hub não resetou após panic: running=%v writers=%d", running, n)
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+}
+
+// Regressão da auto-contenção (DANIELA-ESC, 23/12): duas sessões ao vivo pra uma
+// máquina têm que compartilhar UM capturer, nunca abrir a câmera duas vezes.
+func TestWebcamTwoSessionsShareOneCapturer(t *testing.T) {
+	fake := &fakeWebcamCapturer{}
+	opens := withFakeWebcam(t, fake, nil)
+	w1, w2 := newRecWriter(), newRecWriter()
+
+	applyWebcamControl("webcam-start", "sA", w1)
+	w1.waitFor(t, "on A", func(m recMsg) bool { return statusState(m) == webcamStateOn })
+	applyWebcamControl("webcam-start", "sB", w2)
+	w2.waitFor(t, "on B", func(m recMsg) bool { return statusState(m) == webcamStateOn })
+	w1.waitFor(t, "quadro A", func(m recMsg) bool { return m.kind == websocket.BinaryMessage })
+	w2.waitFor(t, "quadro B", func(m recMsg) bool { return m.kind == websocket.BinaryMessage })
+
+	if o := atomic.LoadInt32(opens); o != 1 {
+		t.Fatalf("câmera aberta %d vezes com 2 sessões, quer 1 (auto-contenção)", o)
+	}
+
+	stopWebcamForSession("sA") // para uma: a outra continua vendo
+	w2.waitFor(t, "quadro B pós-stop A", func(m recMsg) bool { return m.kind == websocket.BinaryMessage })
+	fake.mu.Lock()
+	closedAfterOne := fake.closed
+	fake.mu.Unlock()
+	if closedAfterOne != 0 {
+		t.Errorf("câmera fechada cedo (%d) com 1 sessão ainda vendo", closedAfterOne)
+	}
+
+	stopWebcamForSession("sB") // para a última: fecha
+	fake.mu.Lock()
+	closed := fake.closed
+	fake.mu.Unlock()
+	if closed != 1 {
+		t.Errorf("câmera fechada %d vezes, quer 1", closed)
+	}
+}
+
 func TestWebcamStartInUseReportsAndRegistersNothing(t *testing.T) {
 	withFakeWebcam(t, nil, errWebcamInUse)
 	w := newRecWriter()
@@ -115,17 +205,20 @@ func TestWebcamStartInUseReportsAndRegistersNothing(t *testing.T) {
 	if st != webcamStateInUse {
 		t.Fatalf("status = %q, quer in-use", st)
 	}
-	webcamMu.Lock()
-	_, ok := webcamSessions["sess-2"]
-	webcamMu.Unlock()
-	if ok {
-		t.Error("sessão de webcam não devia ter sido registrada quando a câmera está em uso")
+	// Espera a geração falha limpar o writer.
+	deadline := time.After(2 * time.Second)
+	for hubWriterCount() != 0 {
+		select {
+		case <-deadline:
+			t.Fatal("writer não foi limpo após falha de abertura (câmera em uso)")
+		case <-time.After(5 * time.Millisecond):
+		}
 	}
 }
 
 func TestWebcamStartIsIdempotent(t *testing.T) {
 	fake := &fakeWebcamCapturer{}
-	withFakeWebcam(t, fake, nil)
+	opens := withFakeWebcam(t, fake, nil)
 	w := newRecWriter()
 
 	applyWebcamControl("webcam-start", "sess-3", w)
@@ -133,12 +226,11 @@ func TestWebcamStartIsIdempotent(t *testing.T) {
 	applyWebcamControl("webcam-start", "sess-3", w) // 2ª vez: não abre outra câmera
 	stopWebcamForSession("sess-3")
 
-	// Só uma sessão/câmera deve ter existido.
-	webcamMu.Lock()
-	n := len(webcamSessions)
-	webcamMu.Unlock()
-	if n != 0 {
-		t.Errorf("sobraram %d sessões de webcam após o stop", n)
+	if o := atomic.LoadInt32(opens); o != 1 {
+		t.Errorf("câmera aberta %d vezes, quer 1 (start idempotente)", o)
+	}
+	if n := hubWriterCount(); n != 0 {
+		t.Errorf("sobraram %d writers de webcam após o stop", n)
 	}
 }
 
