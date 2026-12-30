@@ -3,11 +3,15 @@
 const { app, BrowserWindow, ipcMain, shell, dialog, clipboard, nativeImage } = require('electron')
 const path = require('path')
 const fs   = require('fs')
+const os   = require('os')
 const { spawn, execFile } = require('child_process')
 const { StringDecoder } = require('string_decoder')
 const readline = require('readline')
 const { isInsideSensitiveDir } = require('./sensitiveDirGuard')
 const { countVisibleNormalWindows } = require('./liveSessionRegistry')
+const { withHostname } = require('./userAgent')
+
+app.userAgentFallback = withHostname(app.userAgentFallback, os.hostname())
 
 const CONFIG_PATH = path.join(app.getPath('userData'), 'config.json')
 const IS_DEV      = process.env.NODE_ENV === 'development' || !app.isPackaged

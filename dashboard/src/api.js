@@ -21,7 +21,8 @@ export function getInternalApiKey() {
   return internalApiKey
 }
 
-// X-Admin-Secret — protege /api/watchlist e /api/live/* (acesso remoto).
+// X-Admin-Secret — protege comandos, edição de máquinas, configurações,
+// /api/watchlist e /api/live/* (acesso remoto).
 let adminSecret = ''
 
 export function setAdminSecret(secret) {
@@ -30,6 +31,15 @@ export function setAdminSecret(secret) {
 
 export function getAdminSecret() {
   return adminSecret
+}
+
+// O texto do servidor ("X-Admin-Secret inválido...") não diz a quem usa o que fazer.
+// Só troca a recusa do adminAuth: outros 401 (chave interna) mantêm o texto original.
+function adminSecretMessage(status, serverError) {
+  if (status !== 401 || !serverError?.startsWith('X-Admin-Secret')) return null
+  return adminSecret
+    ? 'Admin secret errado. Confira em ⚙ Config.'
+    : 'Este PC não tem o admin secret. Digite em ⚙ Config e salve.'
 }
 
 async function request(method, path, body, { authed = false, admin = false } = {}) {
@@ -47,7 +57,7 @@ async function request(method, path, body, { authed = false, admin = false } = {
   }
   if (!res.ok) {
     const errData = await res.json().catch(() => ({ error: res.statusText }))
-    const ex = new Error(errData.error || `HTTP ${res.status}`)
+    const ex = new Error(adminSecretMessage(res.status, errData.error) || errData.error || `HTTP ${res.status}`)
     ex.detail = errData.detail || null
     throw ex
   }
@@ -61,15 +71,15 @@ export const api = {
   getMachine:  (id)       => request('GET',  `/api/machines/${id}`),
   getMetrics:  (id, h=24) => request('GET',  `/api/machines/${id}/metrics?hours=${h}`),
   getEvents:   (id)       => request('GET',  `/api/machines/${id}/events`, null, { admin: true }),
-  updateMachine:  (id, data) => request('PUT',    `/api/machines/${id}`, data),
-  deleteMachine:  (id)       => request('DELETE', `/api/machines/${id}`),
+  updateMachine:  (id, data) => request('PUT',    `/api/machines/${id}`, data, { admin: true }),
+  deleteMachine:  (id)       => request('DELETE', `/api/machines/${id}`, null, { admin: true }),
 
   // Wake-on-LAN: o servidor escolhe o relay (mesma rede do alvo)
-  wakeMachine: (id) => request('POST', `/api/machines/${id}/wol`),
+  wakeMachine: (id) => request('POST', `/api/machines/${id}/wol`, null, { admin: true }),
 
   // Commands
   sendCommand: (id, type, params, confirm) =>
-    request('POST', `/api/machines/${id}/commands`, { type, params, confirm }),
+    request('POST', `/api/machines/${id}/commands`, { type, params, confirm }, { admin: true }),
 
   // Alerts
   getAlerts:    ()     => request('GET',    '/api/alerts'),
@@ -100,7 +110,7 @@ export const api = {
 
   // Aloha BOH scan
   aloha: {
-    scan:         (id) => request('POST', `/api/machines/${id}/commands`, { type: 'aloha-scan', params: {} }),
+    scan:         (id) => request('POST', `/api/machines/${id}/commands`, { type: 'aloha-scan', params: {} }, { admin: true }),
     getLatest:    (id) => request('GET',  `/api/machines/${id}/aloha`, null, { admin: true }),
     triggerIndex:   (id) => request('POST', `/api/aloha/${id}/index/trigger`),
     triggerHistory: (id) => request('POST', `/api/aloha/${id}/history/trigger`),
@@ -147,7 +157,7 @@ export const api = {
 
   // Settings
   getSettings:    ()     => request('GET', '/api/settings'),
-  updateSettings: (data) => request('PUT', '/api/settings', data),
+  updateSettings: (data) => request('PUT', '/api/settings', data, { admin: true }),
 
   // RH -- Relogios e Funcionarios
   rh: {

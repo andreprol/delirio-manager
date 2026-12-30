@@ -1,5 +1,5 @@
 import { render, screen, fireEvent, act } from '@testing-library/react'
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { MachineCard } from '../components/MachineCard'
 
 // Mocks dos sub-componentes que fazem chamadas de rede
@@ -405,4 +405,49 @@ describe('MachineCard — selo IPBan', () => {
       expect(screen.queryByTestId('ipban-badge')).toBeNull()
     }
   )
+})
+
+// ── Recusa do servidor no menu do botão direito ───────────────────────────────
+
+describe('MachineCard — erro ao mover, renomear e excluir', () => {
+  const falha = () => vi.fn().mockRejectedValue(new Error('Este PC não tem o admin secret'))
+
+  beforeEach(() => {
+    vi.spyOn(window, 'alert').mockImplementation(() => {})
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+  })
+  afterEach(() => vi.restoreAllMocks())
+
+  function openMenu(props) {
+    render(<MachineCard machine={makeMachine()} groupsList={[{ name: 'Tijuca' }]}
+      onCommand={noop} onWol={noop} onMoveToGroup={noop} onDeleteMachine={noop} onRenameMachine={noop} {...props} />)
+    fireEvent.contextMenu(screen.getByText('PC-BOH'))
+  }
+
+  it('mover avisa o erro', async () => {
+    openMenu({ onMoveToGroup: falha() })
+    await act(async () => { fireEvent.click(screen.getByText('Tijuca')) })
+    expect(window.alert).toHaveBeenCalledWith('Erro: Este PC não tem o admin secret')
+  })
+
+  it('excluir avisa o erro', async () => {
+    openMenu({ onDeleteMachine: falha() })
+    await act(async () => { fireEvent.click(screen.getByText(/Excluir máquina/)) })
+    expect(window.alert).toHaveBeenCalledWith('Erro: Este PC não tem o admin secret')
+  })
+
+  it('renomear avisa o erro', async () => {
+    openMenu({ onRenameMachine: falha() })
+    fireEvent.click(screen.getByText(/Renomear máquina/))
+    const input = screen.getByDisplayValue('PC-BOH')
+    fireEvent.change(input, { target: { value: 'Novo nome' } })
+    await act(async () => { fireEvent.keyDown(input, { key: 'Enter' }) })
+    expect(window.alert).toHaveBeenCalledWith('Erro: Este PC não tem o admin secret')
+  })
+
+  it('sem erro não avisa nada', async () => {
+    openMenu({ onMoveToGroup: vi.fn().mockResolvedValue() })
+    await act(async () => { fireEvent.click(screen.getByText('Tijuca')) })
+    expect(window.alert).not.toHaveBeenCalled()
+  })
 })

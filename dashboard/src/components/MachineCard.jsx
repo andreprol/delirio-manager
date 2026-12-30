@@ -63,6 +63,11 @@ export function MachineCard({ machine, onCommand, onWol, onMoveToGroup, onDelete
     if (editingName) nameInputRef.current?.focus()
   }, [editingName])
 
+  async function runMenuAction(action) {
+    try { await action() }
+    catch (err) { alert(`Erro: ${err.message}`) }
+  }
+
   function startRename() {
     setNameInput(machine.displayName || machine.hostname)
     setEditingName(true)
@@ -72,7 +77,7 @@ export function MachineCard({ machine, onCommand, onWol, onMoveToGroup, onDelete
   function confirmRename() {
     const name = nameInput.trim()
     if (name && name !== (machine.displayName || machine.hostname)) {
-      onRenameMachine?.(machine.id, name)
+      runMenuAction(() => onRenameMachine?.(machine.id, name))
     }
     setEditingName(false)
   }
@@ -539,7 +544,7 @@ export function MachineCard({ machine, onCommand, onWol, onMoveToGroup, onDelete
         {groupsList.map(g => (
           <button key={g.name}
             className={`ctx-item ${machine.location === g.name ? 'ctx-active' : ''}`}
-            onClick={() => { onMoveToGroup(machine.id, g.name); setContextMenu(null) }}>
+            onClick={() => { runMenuAction(() => onMoveToGroup(machine.id, g.name)); setContextMenu(null) }}>
             {machine.location === g.name && '✓ '}{g.name}
           </button>
         ))}
@@ -549,7 +554,7 @@ export function MachineCard({ machine, onCommand, onWol, onMoveToGroup, onDelete
         <button className="ctx-item ctx-remove"
           onClick={() => {
             if (window.confirm(`Excluir "${machine.displayName || machine.id}" do sistema?\n\nEsta ação remove a máquina permanentemente.`)) {
-              onDeleteMachine?.(machine.id)
+              runMenuAction(() => onDeleteMachine?.(machine.id))
               setContextMenu(null)
             }
           }}>

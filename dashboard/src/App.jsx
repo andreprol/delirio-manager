@@ -818,7 +818,7 @@ function SettingsModal({ currentUrl, currentInternalKey, currentAdminSecret, onS
         />
 
         <label className="form-label" style={{ marginTop: 10 }}>
-          Admin secret (protege Watchlist e Acesso Remoto)
+          Admin secret (protege comandos, máquinas, configurações, Watchlist e Acesso Remoto)
         </label>
         <input
           className="form-input"
@@ -840,7 +840,7 @@ function SettingsModal({ currentUrl, currentInternalKey, currentAdminSecret, onS
             {testing ? 'Testando...' : 'Testar conexao'}
           </button>
           <button className="btn btn-primary" onClick={() => onSave(url, internalKey, adminSecretInput)}>
-            Salvar URL
+            Salvar
           </button>
           <button className="btn btn-secondary" onClick={onClose}>
             Cancelar
