@@ -201,6 +201,12 @@ export const api = {
     remove:    (id)            => request('DELETE', `/api/watchlist/${id}`, null, { admin: true }),
   },
 
+  // Comandos de instalação (agente e painel) — o texto fica só no banco do servidor
+  installCommands: {
+    list: ()             => request('GET', '/api/install-commands', null, { admin: true }),
+    save: (key, command) => request('PUT', `/api/install-commands/${key}`, { command }, { admin: true }),
+  },
+
   // Sessão ao vivo (acesso remoto) — start/stop; o stream em si é WebSocket direto
   // (ver dashboard/src/hooks/useLiveSession.js), não passa por aqui.
   live: {

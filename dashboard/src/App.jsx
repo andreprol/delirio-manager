@@ -15,6 +15,7 @@ import { ReportModule } from './components/ReportModule'
 import { WatchlistModule } from './components/WatchlistModule'
 import { PontoRemotoModule } from './components/PontoRemotoModule'
 import { IpBlockModule } from './components/IpBlockModule'
+import { InstallCommandsModal } from './components/InstallCommandsModal'
 import { api, setServerUrl, getServerUrl, setInternalApiKey, setAdminSecret } from './api'
 
 function fmtAge(min) {
@@ -77,6 +78,7 @@ export default function App() {
   const [showWatchlist,  setShowWatchlist]  = useState(false)
   const [showPontoRemoto, setShowPontoRemoto] = useState(false)
   const [showIpBlock, setShowIpBlock] = useState(false)
+  const [showInstallCommands, setShowInstallCommands] = useState(false)
   const [biosState,    setBiosState]    = useState(null) // null | 'loading' | 'done' | 'error'
   const [biosSavePath, setBiosSavePath] = useState(null)
   const [newOfflineAlert, setNewOfflineAlert] = useState(null)
@@ -659,7 +661,13 @@ export default function App() {
 
       {/* Rodape */}
       <footer className="statusbar">
-        <span>{machines.length} maquinas | {groupsList.length} localidades</span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+          <span>{machines.length} maquinas | {groupsList.length} localidades</span>
+          {/* No rodapé porque a barra de cima já passa da largura de um monitor comum */}
+          <button className="btn btn-secondary" onClick={() => setShowInstallCommands(true)} title="Comandos para instalar o agente e o Delirio Manager em outro PC">
+            📋 Comandos de instalação
+          </button>
+        </div>
         {lastUpdate && (
           <span>Atualizado: {lastUpdate.toLocaleTimeString('pt-BR')}</span>
         )}
@@ -726,6 +734,7 @@ export default function App() {
       {showWatchlist && <WatchlistModule onClose={() => setShowWatchlist(false)} />}
       {showPontoRemoto && <PontoRemotoModule onClose={() => setShowPontoRemoto(false)} />}
       {showIpBlock && <IpBlockModule onClose={() => setShowIpBlock(false)} />}
+      {showInstallCommands && <InstallCommandsModal onClose={() => setShowInstallCommands(false)} />}
       <UpdateToast />
     </div>
   )
