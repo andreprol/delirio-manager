@@ -95,8 +95,18 @@ function scoreRelay(relay, targetIps) {
   return other ? { score: 1, matchedIp: other } : { score: 0, matchedIp: null };
 }
 
+// PC que fica na casa de alguem, embora esteja no grupo do escritorio: marcado
+// com machines.subnet = 'domestica' (PUT /api/machines/:id). A /24 nao basta,
+// porque duas casas podem ter a mesma faixa de fabrica do roteador (192.168.0.x).
+const HOME_NETWORK = 'domestica';
+
+function isHomeNetwork(machine) {
+  const mark = String((machine && machine.subnet) || '');
+  return mark.normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim().toLowerCase() === HOME_NETWORK;
+}
+
 function isCandidate(m, t) {
-  return m.id !== t.id && m.status === 'online' && m.location === t.location;
+  return m.id !== t.id && m.status === 'online' && m.location === t.location && !isHomeNetwork(m);
 }
 
 function bestRelay(t, machines, targetIps) {
@@ -110,7 +120,7 @@ function bestRelay(t, machines, targetIps) {
 }
 
 function planWol(target, machines) {
-  if (!target) return null;
+  if (!target || isHomeNetwork(target)) return null;
   const t = withMetrics(target, machines);
   const targetIps = lanIpv4s(t);
   const best = targetIps.length > 0 ? bestRelay(t, machines, targetIps) : null;
@@ -148,6 +158,7 @@ async function wakeMachine(targetId) {
   const target = await db.getMachineById(targetId);
   if (!target) throw new WolError('NOT_FOUND', 'Maquina nao encontrada');
   if (target.status === 'online') throw new WolError('ALREADY_ONLINE', 'Maquina ja esta ligada');
+  if (isHomeNetwork(target)) throw new WolError('HOME_NETWORK', 'Maquina em rede domestica');
   if (!target.mac) throw new WolError('NO_MAC', 'Maquina sem MAC cadastrado');
   const machines = await db.getAllMachines();
   if (lanIpv4s(withMetrics(target, machines)).length === 0) {
@@ -165,4 +176,4 @@ async function wakeMachine(targetId) {
   return { commandId, relayId: relay.id };
 }
 
-module.exports = { sameSubnet24, planWol, pickWolRelay, wakeMachine, markWolTesting, WolError };
+module.exports = { sameSubnet24, planWol, pickWolRelay, wakeMachine, markWolTesting, isHomeNetwork, WolError };

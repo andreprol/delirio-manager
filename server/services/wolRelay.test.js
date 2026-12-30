@@ -10,7 +10,7 @@ jest.mock('../db-pg', () => ({
 jest.mock('./websocket', () => ({ broadcast: jest.fn() }));
 
 const db = require('../db-pg');
-const { sameSubnet24, planWol, pickWolRelay, wakeMachine, WolError } = require('./wolRelay');
+const { sameSubnet24, planWol, pickWolRelay, wakeMachine, isHomeNetwork, WolError } = require('./wolRelay');
 
 const mk = (over) => ({
   id: 'x', status: 'online', location: 'Escritorio', ip_interno: '192.168.17.20',
@@ -239,5 +239,47 @@ describe('wakeMachine: broadcast', () => {
     await wakeMachine('kione');
     expect(db.createCommand).toHaveBeenCalledWith('ESC-02', 'wol',
       { mac: t.mac, targetId: 'kione', broadcast: '192.168.17.255' });
+  });
+});
+
+// PC na casa de alguem, mas no grupo do escritorio: marca machines.subnet = 'domestica'.
+// Duas casas podem usar a mesma /24 de fabrica do roteador (192.168.0.x).
+describe('rede domestica', () => {
+  const casaA = (over) => mk({ id: 'casa-a', ip_interno: '192.168.0.18', ...over });
+  const casaB = (over) => mk({ id: 'casa-b', ip_interno: '192.168.0.100', ...over });
+  const off = { status: 'offline' };
+  const marca = { subnet: 'domestica' };
+
+  it('duas casas com a mesma /24: nenhuma e relay da outra', () => {
+    expect(planWol(casaB({ ...off, ...marca }), [casaA(marca)])).toBeNull();
+    expect(planWol(casaA({ ...off, ...marca }), [casaB(marca)])).toBeNull();
+  });
+  it('relay domestico nao liga PC sem marca na mesma /24', () => {
+    expect(planWol(casaB(off), [casaA(marca)])).toBeNull();
+  });
+  it('alvo domestico nao recebe pacote de PC sem marca na mesma /24', () => {
+    expect(planWol(casaB({ ...off, ...marca }), [casaA()])).toBeNull();
+  });
+  it('pula o domestico e usa o proximo relay valido', () => {
+    const outro = mk({ id: 'esc', ip_interno: '192.168.0.50' });
+    expect(planWol(casaB(off), [casaA(marca), outro]).relay.id).toBe('esc');
+  });
+  it('sem marca (vazio, nulo ou outro texto) o relay continua igual', () => {
+    for (const subnet of ['', null, undefined, '192.168.0.0/24']) {
+      expect(planWol(casaB({ ...off, subnet }), [casaA({ subnet })]).relay.id).toBe('casa-a');
+    }
+  });
+  it('isHomeNetwork aceita variacao de caixa, espaco e acento', () => {
+    for (const subnet of ['domestica', ' Domestica ', 'DOMÉSTICA']) expect(isHomeNetwork({ subnet })).toBe(true);
+    for (const m of [{}, { subnet: null }, { subnet: 'loja' }, null]) expect(isHomeNetwork(m)).toBe(false);
+  });
+  it('wakeMachine em alvo domestico => HOME_NETWORK, sem criar comando nem marcar teste', async () => {
+    jest.clearAllMocks();
+    const alvo = casaB({ ...off, ...marca });
+    db.getMachineById.mockResolvedValue(alvo);
+    db.getAllMachines.mockResolvedValue([alvo, casaA()]);
+    await expect(wakeMachine('casa-b')).rejects.toMatchObject({ code: 'HOME_NETWORK' });
+    expect(db.createCommand).not.toHaveBeenCalled();
+    expect(db.setWolStatus).not.toHaveBeenCalled();
   });
 });

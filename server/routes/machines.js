@@ -3,7 +3,7 @@
 const express        = require('express');
 const router         = express.Router();
 const db             = require('../db-pg');
-const { markWolTesting, wakeMachine, WolError } = require('../services/wolRelay');
+const { markWolTesting, wakeMachine, isHomeNetwork, WolError } = require('../services/wolRelay');
 const { adminAuth }  = require('../middleware/adminAuth');
 const { asyncHandler } = require('../middleware/asyncHandler');
 
@@ -112,6 +112,20 @@ function getCriticalCheckError(machine, type, confirm) {
   return null;
 }
 
+// Dashboard antigo (antes da 1.0.143) escolhe o relay sozinho e chama esta rota
+// direto, sem planWol: confere quem envia e quem recebe.
+async function getHomeNetworkError(machine, type, params) {
+  if (type !== 'wol') return null;
+  const targetId = params?.targetId;
+  const target   = targetId ? await db.getMachineById(targetId) : null;
+  if (!isHomeNetwork(machine) && !isHomeNetwork(target)) return null;
+  return { error: WOL_MESSAGES.HOME_NETWORK, code: 'HOME_NETWORK' };
+}
+
+async function getBlockError(machine, { type, params, confirm }) {
+  return getCriticalCheckError(machine, type, confirm) || getHomeNetworkError(machine, type, params);
+}
+
 // POST /api/machines/:id/commands
 // Envia um comando para a maquina (reboot, shutdown, wol, cancel-shutdown)
 router.post('/:id/commands', asyncHandler(async (req, res) => {
@@ -125,9 +139,9 @@ router.post('/:id/commands', asyncHandler(async (req, res) => {
     return res.status(400).json({ error: `Tipo invalido. Permitidos: ${allowed.join(', ')}` });
   }
 
-  // Protecao para maquinas criticas: bloqueia reboot/shutdown sem confirmacao
-  const critError = getCriticalCheckError(machine, type, req.body.confirm);
-  if (critError) return res.status(409).json(critError);
+  // Maquina critica: reboot/shutdown so com confirmacao. Rede domestica: sem WoL.
+  const blockError = await getBlockError(machine, req.body);
+  if (blockError) return res.status(409).json(blockError);
 
   try {
     const commandId = await db.createCommand(machine.id, type, params || {});
@@ -150,6 +164,7 @@ const WOL_MESSAGES = {
   NO_MAC:         'MAC ainda não registrado — aguarde o próximo heartbeat',
   NO_TARGET_IP:   'IP de rede local ainda não registrado',
   ALREADY_ONLINE: 'Máquina já está online',
+  HOME_NETWORK:   'Máquina em rede doméstica: não dá para usar Wake-on-LAN',
 };
 
 // POST /api/machines/:id/wol
