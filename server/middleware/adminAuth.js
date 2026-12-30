@@ -11,6 +11,8 @@
 const crypto = require('crypto');
 const fs     = require('fs');
 const path   = require('path');
+const logger = require('../services/logger');
+const { clientIp } = require('../services/clientIp');
 
 function loadAdminSecret() {
   if (process.env.ADMIN_SECRET) return process.env.ADMIN_SECRET;
@@ -32,7 +34,21 @@ function safeSecretEqual(a, b) {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
+// Mostra qual PC está com o dashboard sem senha (o User-Agent do Electron traz
+// a versão). Nunca registrar o valor recebido: pode ser a senha certa com erro
+// de digitação.
+function logRefusal(req) {
+  logger.warn('adminAuth recusou', {
+    method: req.method,
+    path:   `${req.baseUrl}${req.path}`,
+    ip:     clientIp(req),
+    agent:  String(req.headers['user-agent'] || '').slice(0, 200),
+    reason: req.headers['x-admin-secret'] ? 'senha errada' : 'sem senha',
+  });
+}
+
 function rejectUnauthorized(req, res) {
+  logRefusal(req);
   const respond = () => res.status(401).json({ error: 'X-Admin-Secret inválido ou não configurado' });
   // req.complete: true quando a mensagem inteira já chegou -- a maioria das
   // rotas protegidas por adminAuth tem corpo pequeno/já consumido por um

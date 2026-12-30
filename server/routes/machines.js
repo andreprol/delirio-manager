@@ -128,7 +128,7 @@ async function getBlockError(machine, { type, params, confirm }) {
 
 // POST /api/machines/:id/commands
 // Envia um comando para a maquina (reboot, shutdown, wol, cancel-shutdown)
-router.post('/:id/commands', asyncHandler(async (req, res) => {
+router.post('/:id/commands', adminAuth, asyncHandler(async (req, res) => {
   const machine = await db.getMachineById(req.params.id);
   if (!machine) return res.status(404).json({ error: 'Maquina nao encontrada' });
 
@@ -169,7 +169,7 @@ const WOL_MESSAGES = {
 
 // POST /api/machines/:id/wol
 // O servidor escolhe o relay (mesmo grupo + mesma /24 do alvo) e envia o magic packet
-router.post('/:id/wol', asyncHandler(async (req, res) => {
+router.post('/:id/wol', adminAuth, asyncHandler(async (req, res) => {
   try {
     const { commandId, relayId } = await wakeMachine(req.params.id);
     res.status(201).json({ commandId, relayId, targetId: req.params.id });
@@ -182,7 +182,7 @@ router.post('/:id/wol', asyncHandler(async (req, res) => {
 
 // PUT /api/machines/:id
 // Atualiza nome, localidade, critica
-router.put('/:id', asyncHandler(async (req, res) => {
+router.put('/:id', adminAuth, asyncHandler(async (req, res) => {
   const machine = await db.getMachineById(req.params.id);
   if (!machine) return res.status(404).json({ error: 'Maquina nao encontrada' });
 
@@ -200,7 +200,7 @@ router.put('/:id', asyncHandler(async (req, res) => {
 }));
 
 // DELETE /api/machines/:id
-router.delete('/:id', asyncHandler(async (req, res) => {
+router.delete('/:id', adminAuth, asyncHandler(async (req, res) => {
   const machine = await db.getMachineById(req.params.id);
   if (!machine) return res.status(404).json({ error: 'Maquina nao encontrada' });
   await db.deleteMachine(req.params.id);

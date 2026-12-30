@@ -4,6 +4,7 @@ const express = require('express');
 const router  = express.Router();
 const path    = require('path');
 const fs      = require('fs');
+const { adminAuth } = require('../middleware/adminAuth');
 
 const CONFIG_PATH = path.join(__dirname, '..', 'config.json');
 
@@ -53,7 +54,7 @@ function applyInsightsSettings(cfg, ins) {
 }
 
 // PUT /api/settings — atualiza configurações
-router.put('/', (req, res) => {
+router.put('/', adminAuth, (req, res) => {
   try {
     const cfg = loadConfig();
 

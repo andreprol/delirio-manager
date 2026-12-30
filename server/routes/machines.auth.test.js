@@ -8,6 +8,8 @@
  * run_powershell (às vezes uma URL assinada). Estes testes travam dois
  * comportamentos: exigir X-Admin-Secret e nunca devolver token/script.
  *
+ * Desde 30/12/2026 trava também as rotas que ALTERAM a máquina.
+ *
  * Sem Postgres: db-pg é mockado (mesmo padrão de healthz.test.js).
  */
 
@@ -19,11 +21,22 @@ jest.mock('../db-pg', () => ({
   getMachineById:    jest.fn(),
   getMetrics:        jest.fn(),
   getAllMachines:    jest.fn(),
+  createCommand:     jest.fn(),
+  addEvent:          jest.fn(),
+  updateMachine:     jest.fn(),
+  deleteMachine:     jest.fn(),
+}));
+jest.mock('../services/wolRelay', () => ({
+  WolError:       class WolError extends Error {},
+  wakeMachine:    jest.fn(),
+  markWolTesting: jest.fn(),
+  isHomeNetwork:  () => false,
 }));
 
 const express = require('express');
 const request = require('supertest');
 const db      = require('../db-pg');
+const { wakeMachine } = require('../services/wolRelay');
 
 const SECRET = 'segredo-123'; // senha de teste da allowlist de tools/dados-sensiveis.cjs
 const auth = { 'X-Admin-Secret': SECRET };
@@ -47,6 +60,33 @@ describe.each([
   });
   it('401 com segredo errado', async () => {
     expect((await request(app).get(url).set('X-Admin-Secret', 'errado')).status).toBe(401);
+  });
+});
+
+// 30/12/2026: estas rotas aceitavam qualquer requisição da internet.
+describe.each([
+  ['reiniciar',   'post',   '/api/machines/m1/commands', { type: 'reboot' },       201, () => db.createCommand],
+  ['desligar',    'post',   '/api/machines/m1/commands', { type: 'shutdown' },     201, () => db.createCommand],
+  ['desinstalar', 'post',   '/api/machines/m1/commands', { type: 'uninstall' },    201, () => db.createCommand],
+  ['ligar',       'post',   '/api/machines/m1/wol',      undefined,                201, () => wakeMachine],
+  ['editar',      'put',    '/api/machines/m1',          { displayName: 'Caixa' }, 200, () => db.updateMachine],
+  ['excluir',     'delete', '/api/machines/m1',          undefined,                200, () => db.deleteMachine],
+])('%s exige X-Admin-Secret', (_label, method, url, body, okStatus, efeito) => {
+  beforeEach(() => {
+    db.getMachineById.mockResolvedValue({ id: 'm1', critica: 0 });
+    db.createCommand.mockResolvedValue(1);
+    wakeMachine.mockResolvedValue({ commandId: 1, relayId: 'r1' });
+  });
+  const send = (headers) => request(app)[method](url).set(headers).send(body);
+
+  it.each([['sem senha', {}], ['senha errada', { 'X-Admin-Secret': 'errado' }]])('401 %s e nada acontece', async (_l, headers) => {
+    expect((await send(headers)).status).toBe(401);
+    expect(efeito()).not.toHaveBeenCalled();
+    expect(db.getMachineById).not.toHaveBeenCalled();
+  });
+  it('com a senha certa funciona', async () => {
+    expect((await send(auth)).status).toBe(okStatus);
+    expect(efeito()).toHaveBeenCalledTimes(1);
   });
 });
 

@@ -28,6 +28,9 @@ jest.mock('../services/wolRelay', () => {
 const db = require('../db-pg');
 const { WolError, wakeMachine, markWolTesting } = require('../services/wolRelay');
 
+const SECRET = 'segredo-123'; // senha de teste da allowlist de tools/dados-sensiveis.cjs
+process.env.ADMIN_SECRET = SECRET;
+
 function makeApp() {
   const app = express();
   app.use(express.json());
@@ -40,7 +43,7 @@ describe('POST /api/machines/:id/wol', () => {
 
   it('201 com commandId, relayId e targetId', async () => {
     wakeMachine.mockResolvedValue({ commandId: 7, relayId: 'relay-1' });
-    const res = await request(makeApp()).post('/api/machines/alvo-1/wol');
+    const res = await request(makeApp()).post('/api/machines/alvo-1/wol').set('X-Admin-Secret', SECRET);
     expect(res.status).toBe(201);
     expect(res.body).toEqual({ commandId: 7, relayId: 'relay-1', targetId: 'alvo-1' });
     expect(wakeMachine).toHaveBeenCalledWith('alvo-1');
@@ -54,14 +57,14 @@ describe('POST /api/machines/:id/wol', () => {
     ['HOME_NETWORK', 'Máquina em rede doméstica: não dá para usar Wake-on-LAN'],
   ])('409 para %s com a mensagem acordada', async (code, msg) => {
     wakeMachine.mockRejectedValue(new WolError(code, 'texto interno do servico'));
-    const res = await request(makeApp()).post('/api/machines/alvo-1/wol');
+    const res = await request(makeApp()).post('/api/machines/alvo-1/wol').set('X-Admin-Secret', SECRET);
     expect(res.status).toBe(409);
     expect(res.body).toEqual({ error: msg, code });
   });
 
   it('404 para NOT_FOUND', async () => {
     wakeMachine.mockRejectedValue(new WolError('NOT_FOUND', 'Maquina nao encontrada'));
-    const res = await request(makeApp()).post('/api/machines/x/wol');
+    const res = await request(makeApp()).post('/api/machines/x/wol').set('X-Admin-Secret', SECRET);
     expect(res.status).toBe(404);
     expect(res.body.code).toBe('NOT_FOUND');
     expect(res.body.error).toBeTruthy();
@@ -69,7 +72,7 @@ describe('POST /api/machines/:id/wol', () => {
 
   it('erro inesperado nao vira 409 (propaga como 500)', async () => {
     wakeMachine.mockRejectedValue(new Error('db caiu'));
-    const res = await request(makeApp()).post('/api/machines/x/wol');
+    const res = await request(makeApp()).post('/api/machines/x/wol').set('X-Admin-Secret', SECRET);
     expect(res.status).toBe(500);
   });
 });
@@ -78,7 +81,7 @@ describe('POST /api/machines/:id/wol', () => {
 // o 'wol' direto por esta rota, sem passar pelo planWol.
 describe('POST /api/machines/:id/commands com type wol', () => {
   const body = { type: 'wol', params: { mac: 'AA:BB:CC:DD:EE:FF', targetId: 'alvo-1' } };
-  const post = (payload) => request(makeApp()).post('/api/machines/relay-1/commands').send(payload);
+  const post = (payload) => request(makeApp()).post('/api/machines/relay-1/commands').set('X-Admin-Secret', SECRET).send(payload);
 
   beforeEach(() => {
     jest.clearAllMocks();

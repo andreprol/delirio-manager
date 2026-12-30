@@ -78,8 +78,8 @@ POST   /api/machines/:id/events   Windows Event Log batch upload
 GET    /health                    Health check
 GET    /api/machines              List machines with latest metrics
 GET    /api/machines/:id          Single machine details
-PUT    /api/machines/:id          Update display name, location, critical flag
-POST   /api/machines/:id/commands Send command (reboot, shutdown, wol, uninstall)
+PUT    /api/machines/:id          Update display name, location, critical flag (X-Admin-Secret)
+POST   /api/machines/:id/commands Send command (reboot, shutdown, wol, uninstall) (X-Admin-Secret)
 GET    /api/machines/:id/metrics  Metrics history (up to 168h)
 GET    /api/machines/:id/events   Internal events log
 GET    /api/machines/:id/win-events   Windows Event Log
