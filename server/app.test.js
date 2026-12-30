@@ -910,6 +910,25 @@ describe('POST /api/rh/clock/:ip/mark-new', () => {
   });
 });
 
+describe('GET /api/install-commands', () => {
+  it('está montada e exige X-Admin-Secret', async () => {
+    await request(app).get('/api/install-commands').expect(401);
+  });
+});
+
+describe('GET /downloads/dashboard', () => {
+  afterEach(() => jest.dontMock('./services/dashboardInstaller'));
+
+  it('pergunta qual é o instalador atual da pasta de updates; 404 se não houver', async () => {
+    const findDashboardInstaller = jest.fn(() => null);
+    jest.resetModules();
+    jest.doMock('./services/dashboardInstaller', () => ({ findDashboardInstaller }));
+    const res = await require('supertest')(require('./app')).get('/downloads/dashboard');
+    expect(res.status).toBe(404);
+    expect(findDashboardInstaller).toHaveBeenCalledWith(expect.stringMatching(/dashboard-updates$/));
+  });
+});
+
 describe('feature flag FEATURE_LIVE_ACCESS', () => {
   const ORIGINAL = process.env.FEATURE_LIVE_ACCESS;
   afterEach(() => {

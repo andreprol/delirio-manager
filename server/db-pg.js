@@ -1497,6 +1497,23 @@ async function deleteWatchlistKeyword(id) {
   await getPool().query('DELETE FROM watchlist_keywords WHERE id = $1', [id]);
 }
 
+// ── Comandos de instalação ────────────────────────────────────────────────────
+
+async function getInstallCommands() {
+  const { rows } = await getPool().query('SELECT key, command, updated_at FROM install_commands');
+  return rows;
+}
+
+async function saveInstallCommand(key, command) {
+  const { rows } = await getPool().query(
+    `INSERT INTO install_commands (key, command) VALUES ($1, $2)
+     ON CONFLICT (key) DO UPDATE SET command = EXCLUDED.command, updated_at = now()
+     RETURNING key, command, updated_at`,
+    [key, command]
+  );
+  return rows[0];
+}
+
 // ── Activity log (acesso remoto) ──────────────────────────────────────────────
 
 async function insertActivityLog(machineId, windowTitle, processName) {
@@ -2877,6 +2894,7 @@ module.exports = {
   updateMachineDRStatus, insertDRBackup, getDRHistory, getDROverview, getMachinesDRDue,
   createWatchlistKeyword, getWatchlistKeywords, getActiveWatchlistKeywords,
   setWatchlistKeywordActive, deleteWatchlistKeyword,
+  getInstallCommands, saveInstallCommand,
   insertActivityLog, getActivityLog, purgeActivityLog,
   createLiveSession, getLiveSession, endLiveSession, setLiveSessionRecorded,
   registerRef1, getMaxRef1,

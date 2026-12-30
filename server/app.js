@@ -29,6 +29,9 @@ const pontoRemotoRoutes = require('./routes/pontoRemoto');
 const meuPcRoutes = require('./routes/meuPc');
 const healthzRoutes    = require('./routes/healthz');
 const ipBlockRoutes    = require('./routes/ipBlock');
+const installCommandsRoutes = require('./routes/installCommands');
+
+const { findDashboardInstaller } = require('./services/dashboardInstaller');
 
 const logger  = require('./services/logger');
 const VERSION = '1.0.0';
@@ -154,6 +157,7 @@ app.use('/api/relatorio', relatorioRoutes);
 app.use('/api/zamak',     zamakRoutes);
 app.use('/api/admin',     adminRoutes);
 app.use('/api/healthz',   healthzRoutes);
+app.use('/api/install-commands', installCommandsRoutes);
 
 if (process.env.FEATURE_LIVE_ACCESS === 'true') {
   // Ingestão do companion (agente, uma máquina por vez) — auth por token de
@@ -217,7 +221,7 @@ if (process.env.FEATURE_PONTO_REMOTO === 'true') {
 
 app.get('/downloads/dashboard', (req, res) => {
   try {
-    const installer = fs.readdirSync(DASHBOARD_UPDATES_DIR).find(f => f.endsWith('.exe'));
+    const installer = findDashboardInstaller(DASHBOARD_UPDATES_DIR);
     if (!installer) return res.status(404).json({ error: 'Installer nao encontrado' });
     res.download(path.join(DASHBOARD_UPDATES_DIR, installer));
   } catch (err) {
