@@ -30,8 +30,7 @@ Quando cai, o RDP dela para de conectar e ela depende do André pra religar. At�
 - Dashboard Electron em modo limitado (descartado: instalador grande e risco de levar o
   `X-Admin-Secret` pro PC dela).
 - Assinar o `.exe` com certificado de código (fica o aviso do SmartScreen, ver Restrições).
-- Fechar a rota aberta `POST /api/machines/:id/commands` (hoje sem autenticação nenhuma). É trabalho
-  separado, logo depois deste; mexe no dashboard também.
+- Exigir senha em `POST /api/machines/:id/commands`. Era trabalho separado; feito em 30/12/2026 (`fafa5cbd`).
 
 ## Anti-objetivos (falha mesmo que "funcione")
 
